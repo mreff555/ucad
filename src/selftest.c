@@ -102,17 +102,33 @@ static void test_font(void)
     int width = 0;
     int height = 0;
     expect(ucad_font_atlas(&atlas, &width, &height), "atlas allocates");
-    expect(width == 128 && height == 64, "atlas size");
-    int col = (int)'A' % 16;
-    int row = (int)'A' / 16;
-    int ink = (row * 8) * width + col * 8 + 2;
-    int blank = (row * 8) * width + col * 8 + 0;
-    expect(atlas[ink] == 255 && atlas[blank] == 0, "A bitmap matches font8x8");
+    expect(width >= 256 && height >= 256, "atlas is high resolution");
+    int solid = 0;
+    int edge = 0;
+    size_t count = (size_t)width * (size_t)height;
+    for (size_t i = 0; i < count; i++) {
+        if (atlas[i] > 200) {
+            solid++;
+        }
+        if (atlas[i] >= 8 && atlas[i] <= 247) {
+            edge++;
+        }
+    }
+    expect(solid > 100 && edge > 100, "glyphs are antialiased");
     ucad_font_atlas_free(atlas);
     UcadGlyph glyphs[4];
     UcadColor color = {1, 1, 1, 1};
     expect(ucad_text_glyphs(glyphs, 4, 0, 0, 1.0f, color, "Ab") == 2, "two glyphs");
-    expect(near(ucad_text_width("Ab", 2.0f), 32.0), "text width is 8 pixels times scale");
+    expect(ucad_text_glyphs(glyphs, 4, 0, 0, 1.0f, color, " ") == 0, "space has no quad");
+    expect(ucad_text_glyphs(glyphs, 4, 0, 0, 1.0f, color, ".") == 1, "period has a quad");
+    expect(ucad_text_width(" ", 1.0f) > 0.0f, "space still advances");
+    expect(ucad_text_width("i", 1.0f) < ucad_text_width("M", 1.0f), "advances are proportional");
+    expect(ucad_text_width("Ab", 1.0f) > ucad_text_width("A", 1.0f), "width accumulates advances");
+    expect(near(ucad_text_width("\x80", 1.0f), ucad_text_width("?", 1.0f)), "unknown bytes use question mark");
+    expect(ucad_text_glyphs(glyphs, 4, 10.0f, 20.0f, 2.0f, color, "A") == 1, "A is one quad");
+    expect(glyphs[0].w > 1.0f && glyphs[0].h > 1.0f, "A has area");
+    expect(glyphs[0].y > 18.0f && glyphs[0].y + glyphs[0].h < 38.0f, "A sits in the line box");
+    expect(glyphs[0].u0 >= 0.0f && glyphs[0].u1 <= 1.0f && glyphs[0].u0 < glyphs[0].u1, "A uvs stay inside the atlas");
 }
 
 struct Visit {

@@ -2,7 +2,7 @@
 
 A small 2D CAD shell. The drawing model is still a foundation: a window, a dark editor frame, a pan/zoom grid, and a text command line. DXF comes later.
 
-The program is C. It does not use a GUI toolkit, a font library, or a GPU abstraction library. macOS draws with Metal. Linux and Windows draw with Vulkan, loaded at runtime (`libvulkan.so.1` or `vulkan-1.dll`) so the executable does not link the loader. Both backends speak one C API and upload the same quad, line, and glyph records. Shaders are compiled inside the process: Metal from source, Vulkan from SPIR-V 1.3 built by `src/spirv.c`.
+The program is C. It does not use a GUI toolkit, FreeType, or a GPU abstraction library. UI text is IBM Plex Sans, licensed under the SIL Open Font License 1.1 (`src/third_party/IBMPlexSans-OFL.txt`), rasterized at startup into a grayscale atlas by the vendored public-domain `stb_truetype`. macOS draws with Metal. Linux and Windows draw with Vulkan, loaded at runtime (`libvulkan.so.1` or `vulkan-1.dll`) so the executable does not link the loader. Both backends speak one C API and upload the same quad, line, and glyph records. Shaders are compiled inside the process: Metal from source, Vulkan from SPIR-V 1.3 built by `src/spirv.c`.
 
 World space is Y-up. The framebuffer is Y-down, origin at the top left. One NDC formula is shared. Metal uses +1 for the Y sign (NDC Y up). Vulkan uses -1 (NDC Y down).
 

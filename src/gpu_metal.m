@@ -172,8 +172,8 @@ static int upload_font(UcadGpu *gpu)
     }
     ucad_font_atlas_free(pixels);
     MTLSamplerDescriptor *sampler = [[MTLSamplerDescriptor alloc] init];
-    sampler.minFilter = MTLSamplerMinMagFilterNearest;
-    sampler.magFilter = MTLSamplerMinMagFilterNearest;
+    sampler.minFilter = MTLSamplerMinMagFilterLinear;
+    sampler.magFilter = MTLSamplerMinMagFilterLinear;
     sampler.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler.tAddressMode = MTLSamplerAddressModeClampToEdge;
     gpu->sampler = [gpu->device newSamplerStateWithDescriptor:sampler];
