@@ -3174,6 +3174,17 @@ static void test_layers(void)
     ucad_layer_set_off(&drawing, 1, 1);
     ucad_layer_set_color(&drawing, 1, 1);
     ucad_layer_set_current(&drawing, 1);
+    expect(ucad_layer_set_ltype(&drawing, 1, "dashed") == 1 && drawing.layers[1].ltype >= 0 &&
+               strcmp(drawing.layers[1].ltype_name, "DASHED") == 0,
+           "dashed is a layer default");
+    expect(ucad_layer_set_lineweight(&drawing, 1, 50) == 1 && drawing.layers[1].lineweight == 50,
+           "0.50 mm is a layer default");
+    drawing.modified = 0;
+    expect(ucad_layer_set_ltype(&drawing, 1, "dash") == 1 && !drawing.modified,
+           "the same linetype does not dirty the drawing");
+    expect(ucad_layer_set_ltype(&drawing, 1, "no-such") == 0 && !drawing.modified, "an unknown linetype is rejected");
+    expect(ucad_layer_set_lineweight(&drawing, 1, 27) == 0 && drawing.layers[1].lineweight == 50,
+           "a nonstandard lineweight is rejected");
     char error[256];
     int unwritten = 0;
     expect(ucad_dxf_save(&drawing, "/tmp/ucad-layers.dxf", &unwritten, error, sizeof error), "the layer table saves");
@@ -3187,8 +3198,33 @@ static void test_layers(void)
         }
     }
     expect(walls > 0 && loaded.layers[walls].off && loaded.layers[walls].color == 1 && loaded.current_layer == walls &&
-               strcmp(loaded.layers[0].name, "0") == 0,
-           "off, color, and the active layer survive");
+               strcmp(loaded.layers[0].name, "0") == 0 && strcmp(loaded.layers[walls].ltype_name, "DASHED") == 0 &&
+               loaded.layers[walls].ltype >= 0 && loaded.layers[walls].lineweight == 50,
+           "off, color, linetype, lineweight, and the active layer survive");
+    expect(ucad_drawing_add_line(&loaded, 0.0, 0.0, 10.0, 0.0) && loaded.entities[0].ltype == -1 &&
+               loaded.entities[0].weight == -1,
+           "a new line keeps the layer linetype and lineweight");
+    loaded.entities[0].layer = walls;
+    ucad_layer_set_off(&loaded, walls, 0);
+    UcadView stroke_view;
+    ucad_view_init(&stroke_view, 10.0);
+    UcadViewport stroke_vp = {0.0f, 0.0f, 400.0f, 300.0f};
+    UcadFrame stroke;
+    memset(&stroke, 0, sizeof stroke);
+    ucad_drawing_draw(&stroke, &stroke_view, stroke_vp, &loaded);
+    expect(stroke.line_count >= 2 && stroke.tri_count == 0, "a dashed layer default breaks the stroke");
+    ucad_frame_free(&stroke);
+    expect(ucad_layer_set_ltype(&loaded, walls, "continuous") == 1, "continuous clears the pattern");
+    memset(&stroke, 0, sizeof stroke);
+    ucad_drawing_draw(&stroke, &stroke_view, stroke_vp, &loaded);
+    expect(stroke.line_count == 1 && stroke.tri_count == 0, "continuous is one hairline");
+    ucad_frame_free(&stroke);
+    loaded.lwdisplay = 1;
+    expect(ucad_layer_set_lineweight(&loaded, walls, 50) == 1, "the loaded layer can take a lineweight");
+    memset(&stroke, 0, sizeof stroke);
+    ucad_drawing_draw(&stroke, &stroke_view, stroke_vp, &loaded);
+    expect(stroke.line_count == 0 && stroke.tri_count == 2, "the layer lineweight is drawn when display is on");
+    ucad_frame_free(&stroke);
     ucad_drawing_free(&loaded);
     ucad_drawing_free(&drawing);
     remove("/tmp/ucad-layers.dxf");
@@ -3232,6 +3268,18 @@ static void test_layers(void)
     shell.command_len = 5;
     ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
     expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_LAYERS, "layer does not add a second card");
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 't');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ype <Continuous>: ") == 0, "lt completes to ltype");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED && strcmp(shell.command, "ltype ") == 0,
+           "tab on lt writes ltype");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 'w');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "eight <Default>: ") == 0, "lw completes to lweight");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     snprintf(shell.command, sizeof shell.command, "help");
     shell.command_len = 4;
     ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
@@ -3342,6 +3390,60 @@ static void test_layers(void)
     ucad_aci_rgb(5, &red, &green, &blue);
     expect(red == 0 && green == 0 && blue == 255, "ACI 5 is blue");
 
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.ltype_x + 4.0f, row2 + 4.0f, &hit) &&
+               hit.part == UCAD_LAYER_LTYPE && hit.row == 2,
+           "the linetype column is a click target");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 14.0);
+    expect(shell.palette_on == 2 && shell.palette_layer == 2, "the linetype list is open");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.pal_kind == 2 && geom.pal_rows >= 3, "the linetype list has the built-in patterns");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.pal_grid_x + 8.0f, geom.pal_grid_y + geom.pal_cell + 2.0f,
+                          &hit) &&
+               hit.part == UCAD_LAYER_CHOICE && hit.value == 1,
+           "the dashed row is a choice");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 14.2);
+    expect(!shell.palette_on && strcmp(drawing.layers[2].ltype_name, "DASHED") == 0,
+           "the list sets the layer linetype");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.weight_x + 4.0f, row2 + 4.0f, &hit) &&
+               hit.part == UCAD_LAYER_LWEIGHT && hit.row == 2,
+           "the lineweight column is a click target");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 14.4);
+    expect(shell.palette_on == 3, "the lineweight list is open");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    int weight_row = ucad_lineweight_choice_selected(&drawing, 2);
+    expect(weight_row == 0 && geom.pal_rows >= 25, "default is the first lineweight");
+    int half_mm = -1;
+    for (int i = 0; i < geom.pal_rows; i++) {
+        char label[64];
+        ucad_lineweight_choice_text(&drawing, 2, i, label, sizeof label);
+        if (strcmp(label, "0.50 mm") == 0) {
+            half_mm = i;
+        }
+    }
+    expect(half_mm > 0, "0.50 mm is one of the standard weights");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.pal_grid_x + 8.0f,
+                          geom.pal_grid_y + (float)half_mm * geom.pal_cell + 2.0f, &hit) &&
+               hit.part == UCAD_LAYER_CHOICE && hit.value == half_mm,
+           "a lineweight row is a choice");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 14.6);
+    expect(!shell.palette_on && drawing.layers[2].lineweight == 50, "the list sets the layer lineweight");
+    ucad_layer_set_current(&drawing, 2);
+    snprintf(shell.command, sizeof shell.command, "ltype dotted");
+    shell.command_len = (int)strlen(shell.command);
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Linetype Dotted") == 0 && strcmp(drawing.layers[2].ltype_name, "DOT") == 0,
+           "ltype sets the current layer");
+    snprintf(shell.command, sizeof shell.command, "lweight default");
+    shell.command_len = (int)strlen(shell.command);
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Lineweight Default") == 0 && drawing.layers[2].lineweight == -3,
+           "lweight default restores the layer default");
+    snprintf(shell.command, sizeof shell.command, "linetype continuous");
+    shell.command_len = (int)strlen(shell.command);
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Linetype Continuous") == 0 && drawing.layers[2].ltype < 0,
+           "linetype is the long name");
+
     ucad_shell_show_style(&shell);
     ucad_panel_geometry(&shell, &layout, &drawing, &geom);
     expect(geom.ncard == 2, "style and layers can both be open");
@@ -3438,6 +3540,21 @@ static void test_layers(void)
         }
         expect(name_glyphs == 16, "the manager draws thirteen characters and an ellipsis");
         expect(hex_glyphs >= 7, "the swatch is followed by a smaller hex code");
+        int type_glyphs = 0;
+        int weight_glyphs = 0;
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            if (!same_rgb(glyph.color, 0x8A8A8A) || glyph.y < row2 - 1.0f || glyph.y >= row2 + boxes.row_h) {
+                continue;
+            }
+            if (glyph.x >= boxes.ltype_x - 1.0f && glyph.x < boxes.ltype_x + boxes.ltype_w) {
+                type_glyphs++;
+            }
+            if (glyph.x >= boxes.weight_x - 1.0f && glyph.x < boxes.weight_x + boxes.weight_w) {
+                weight_glyphs++;
+            }
+        }
+        expect(type_glyphs >= 8 && weight_glyphs >= 5, "the row shows the linetype and lineweight defaults");
         ucad_frame_free(&frame);
         ucad_jobs_destroy(jobs);
     }
@@ -3508,6 +3625,733 @@ static void test_layers(void)
     ucad_drawing_free(&drawing);
 }
 
+static const char *stored_text(const UcadDrawing *drawing, int index)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return "";
+    }
+    int at = drawing->entities[index].text0;
+    if (!drawing->strings || at < 0 || at >= drawing->string_len) {
+        return "";
+    }
+    return drawing->strings + at;
+}
+
+static void test_line_labels(void)
+{
+    const double pi = 3.141592653589793;
+    UcadDrawing drawing;
+    UcadView view;
+    UcadTuning tune;
+    UcadShell shell;
+    ucad_drawing_init(&drawing);
+    ucad_view_init(&view, 32.0);
+    view.center_x = 2.0;
+    view.center_y = 0.0;
+    view.target_center_x = 2.0;
+    view.target_center_y = 0.0;
+    ucad_tuning_default(&tune);
+    ucad_shell_init(&shell);
+    expect(shell.label_entity == -1 && shell.label_line == -1 && shell.label_phase == 0,
+           "no label is selected at startup");
+
+    char ghost[80];
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ine <x,y>: ") == 0, "l still completes to line");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "yer") == 0, "la still completes to layer");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_text(&shell, 'b');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "el") == 0, "lab completes to label");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab on lab is handled");
+    expect(strcmp(shell.command, "label ") == 0, "tab on lab writes label");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "a line for the label");
+    expect(!ucad_line_label_set(&drawing, 0, "", 0.5, 0.0, 1.0), "empty text is not a label");
+    expect(!ucad_line_label_set(&drawing, 0, "\n", 0.5, 0.0, 1.0), "a newline is not a label");
+    expect(ucad_line_label_at(&drawing, 2.0, 0.0, 0.2) < 0, "a line with no text is not a label hit");
+    expect(ucad_line_label_set(&drawing, 0, "A\n1", 0.5, 0.0, 0.0), "a label is stored");
+    expect(strcmp(stored_text(&drawing, 0), "A1") == 0, "newlines are removed from the label");
+    expect(near(drawing.entities[0].u3, 0.5) && near(drawing.entities[0].u4, 0.0) &&
+               near(drawing.entities[0].u2, 1.0),
+           "the label starts at the center, on the line, one unit high");
+    drawing.modified = 0;
+    expect(ucad_line_label_set(&drawing, 0, "A1", 0.5, 0.0, 1.0) && !drawing.modified,
+           "an unchanged label does not dirty the drawing");
+    expect(!ucad_line_label_set(&drawing, 0, "A1", NAN, 0.0, 1.0) && !drawing.modified &&
+               strcmp(stored_text(&drawing, 0), "A1") == 0,
+           "a non-finite position is rejected");
+    expect(ucad_line_label_set(&drawing, 0, "A1", 2.0, -1.5, 1.0) && near(drawing.entities[0].u3, 1.0) &&
+               near(drawing.entities[0].u4, -1.5),
+           "along is clamped and a negative side is kept");
+    expect(ucad_line_label_set(&drawing, 0, "A1", 0.5, 0.0, 1.0), "the label returns to the center");
+
+    double x = 0.0;
+    double y = 0.0;
+    double angle = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    expect(ucad_line_label_geom(&drawing, 0, &x, &y, &angle, &width, &height), "the label has a box");
+    expect(near(x, 2.0) && near(y, 0.0) && height > 0.0 && width > 0.0, "the box is centered on the line");
+    expect(near(angle, 0.0), "text on a left-to-right line runs right");
+    expect(fabs(cos(angle) * 1.0 + sin(angle) * 0.0 - 1.0) < 1.0e-6, "the label is parallel to the line");
+    expect(near(ucad_line_label_default_side(&drawing, 0, 1.0), 0.75),
+           "the default gap sits above a left-to-right line");
+
+    double pad = 6.0 / 32.0;
+    expect(ucad_line_label_at(&drawing, 2.0, 0.0, pad) == 0, "the center of the text is a hit");
+    expect(ucad_line_label_at(&drawing, 0.2, 0.0, pad) < 0 && ucad_line_at(&drawing, 0.2, 0.0, pad) == 0,
+           "the line can be picked beyond the text");
+    expect(ucad_line_label_at(&drawing, 2.0, 3.0, pad) < 0, "a point off the text misses");
+
+    expect(ucad_line_label_move(&drawing, 0, 3.2, 1.2, 32.0, 6.0), "the label moves along and aside");
+    expect(near(drawing.entities[0].u3, 0.8) && near(drawing.entities[0].u4, 1.2),
+           "left of travel is the positive side");
+    expect(ucad_line_label_move(&drawing, 0, 1.0, -1.2, 32.0, 6.0), "the label crosses the line");
+    expect(near(drawing.entities[0].u3, 0.25) && near(drawing.entities[0].u4, -1.2),
+           "the other side is negative");
+    expect(ucad_line_label_move(&drawing, 0, 10.0, 0.0, 32.0, 6.0) && near(drawing.entities[0].u3, 1.0) &&
+               near(drawing.entities[0].u4, 0.0),
+           "a point past the end clamps along and snaps onto the line");
+    drawing.modified = 0;
+    expect(!ucad_line_label_move(&drawing, 0, 10.0, 0.0, 32.0, 6.0) && !drawing.modified,
+           "dragging to the same place does not dirty the drawing");
+    expect(ucad_line_label_move(&drawing, 0, 2.02, 0.05, 32.0, 6.0) && near(drawing.entities[0].u3, 0.5) &&
+               near(drawing.entities[0].u4, 0.0),
+           "a near miss snaps back to the center and onto the line");
+    expect(ucad_line_label_move(&drawing, 0, 2.0, 0.80, 32.0, 6.0) && near(drawing.entities[0].u3, 0.5) &&
+               near(drawing.entities[0].u4, 0.75),
+           "a point near the margin snaps to the gap");
+    expect(ucad_line_label_move(&drawing, 0, 2.0, -0.70, 32.0, 6.0) && near(drawing.entities[0].u4, -0.75),
+           "the opposite margin snaps too");
+
+    snprintf(shell.last_command, sizeof shell.last_command, "zoom");
+    shell.last_len = 4;
+    shell.label_phase = 1;
+    shell.command_open = 0;
+    expect(ucad_shell_key(&shell, UCAD_KEY_RETURN, 1) == UCAD_SHELL_HANDLED && shell.label_phase == 0 &&
+               strcmp(shell.status, "*Cancel*") == 0 && strcmp(shell.last_command, "zoom") == 0,
+           "enter while choosing a line cancels and does not repeat");
+    snprintf(shell.command, sizeof shell.command, "label");
+    shell.command_len = 5;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.label_phase == 1 && strcmp(shell.status, "Select a line:") == 0, "label asks for a line");
+    UcadViewport pick = {0.0f, 0.0f, 800.0f, 600.0f};
+    ucad_shell_label_press(&shell, &drawing, &view, pick, 400.0, 100.0);
+    expect(shell.label_phase == 1 && strcmp(shell.status, "No line") == 0, "a missed pick stays on the line prompt");
+    ucad_shell_label_press(&shell, &drawing, &view, pick, 400.0, 300.0);
+    expect(shell.label_phase == 2 && shell.label_line == 0 && shell.command_open &&
+               strcmp(shell.status, "Enter label text:") == 0,
+           "a line pick asks for the text");
+    shell.command_len = 2;
+    shell.caret = 2;
+    snprintf(shell.command, sizeof shell.command, "He");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED && strcmp(shell.command, "He") == 0,
+           "tab does not complete label text");
+    snprintf(shell.command, sizeof shell.command, "Ab C");
+    shell.command_len = 4;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.label_phase == 0 && strcmp(shell.status, "Label") == 0 && shell.label_entity == 0 &&
+               strcmp(stored_text(&drawing, 0), "Ab C") == 0 && near(drawing.entities[0].u3, 0.5) &&
+               near(drawing.entities[0].u4, 0.75) && strcmp(shell.last_command, "label") == 0,
+           "enter places the text at the center, just off the line");
+    snprintf(shell.command, sizeof shell.command, "label");
+    shell.command_len = 5;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    ucad_shell_label_press(&shell, &drawing, &view, pick, 400.0, 300.0);
+    shell.command[0] = 0;
+    shell.command_len = 0;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && strcmp(stored_text(&drawing, 0), "Ab C") == 0 &&
+               strcmp(shell.last_command, "label") == 0,
+           "a blank label cancels and keeps the previous text");
+
+    shell.label_phase = 2;
+    shell.label_entity = 0;
+    ucad_shell_label_press(&shell, &drawing, &view, pick, 400.0, 300.0);
+    expect(shell.label_phase == 2 && shell.label_entity == 0, "text entry ignores a viewport click");
+    shell.label_phase = 0;
+    expect(ucad_line_label_set(&drawing, 0, "Ab C", 0.5, 0.0, 1.0), "the drag starts on the stroke");
+    ucad_shell_label_press(&shell, &drawing, &view, pick, 400.0, 300.0);
+    expect(shell.label_entity == 0 && shell.label_drag, "a click selects the label and starts a drag");
+    ucad_shell_label_drag(&shell, &drawing, &view, pick, 400.0, 268.0);
+    expect(drawing.entities[0].u4 > 0.5 && near(drawing.entities[0].u3, 0.5),
+           "the drag stays on the axis and moves to one side");
+    ucad_shell_label_drag(&shell, &drawing, &view, pick, 400.0, 332.0);
+    expect(drawing.entities[0].u4 < -0.5, "the drag reaches the other side");
+    ucad_shell_label_release(&shell);
+    expect(!shell.label_drag && shell.label_entity == 0, "releasing keeps the selection");
+    ucad_shell_label_press(&shell, &drawing, &view, pick, 400.0, 100.0);
+    expect(shell.label_entity == -1 && !shell.label_drag, "a miss clears the selection");
+    shell.label_entity = 0;
+    expect(ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED && shell.label_entity == -1 &&
+               strcmp(shell.status, "*Cancel*") == 0,
+           "escape clears the selection");
+
+    snprintf(shell.command, sizeof shell.command, "label");
+    shell.command_len = 5;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "ppu");
+    shell.command_len = 3;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.label_phase == 0 && strstr(shell.status, "Pixels per unit") != NULL,
+           "a typed command leaves the line prompt and runs");
+
+    expect(ucad_line_label_set(&drawing, 0, "Wall A", 0.25, -0.4, 1.25), "a placed label keeps its offset");
+    drawing.entities[0].color = 1;
+    drawing.layers[0].color = 1;
+    double min_x = 0.0;
+    double min_y = 0.0;
+    double max_x = 0.0;
+    double max_y = 0.0;
+    expect(ucad_line_label_set(&drawing, 0, "Wall A", 0.5, 3.0, 1.25) &&
+               ucad_drawing_bounds(&drawing, &min_x, &min_y, &max_x, &max_y) && max_y > 2.0,
+           "extents include the label");
+    expect(ucad_line_label_set(&drawing, 0, "Wall A", 0.25, -0.4, 1.25), "the saved label is off center");
+    expect(ucad_line_label_geom(&drawing, 0, &x, &y, &angle, &width, &height), "the saved label has an anchor");
+    view.center_x = x;
+    view.center_y = y;
+    view.target_center_x = x;
+    view.target_center_y = y;
+    shell.label_entity = 0;
+    UcadLayout layout;
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, 0.0f);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "label scene jobs");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, x, y, 1, 60.0, "test", &drawing);
+        int red = 0;
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            if (same_rgb(glyph.color, 0xFF0000) && fabsf(glyph.angle) < 0.05f) {
+                red++;
+            }
+        }
+        expect(red >= 5, "the label is drawn in the line color, parallel to the line");
+        int box = 0;
+        for (int i = 0; i < frame.line_count; i++) {
+            if (same_rgb(frame.lines[i].color, 0x007ACC)) {
+                box++;
+            }
+        }
+        expect(box == 4, "the selected label has a box");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+
+    char error[256];
+    int unwritten = 0;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-label.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "the labeled line saves");
+    FILE *fp = fopen("/tmp/ucad-label.dxf", "rb");
+    expect(fp != NULL, "the label file opens");
+    if (fp) {
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            long bytes = ftell(fp);
+            if (bytes > 0 && bytes < 1000000 && fseek(fp, 0, SEEK_SET) == 0) {
+                char *dump = malloc((size_t)bytes + 1);
+                expect(dump != NULL, "the label file fits in memory");
+                if (dump && fread(dump, 1, (size_t)bytes, fp) == (size_t)bytes) {
+                    dump[bytes] = 0;
+                    expect(strstr(dump, "APPID") != NULL && strstr(dump, "UCAD") != NULL &&
+                               strstr(dump, "\n1001\n") != NULL,
+                           "the label is UCAD extended data with an application id");
+                }
+                free(dump);
+            }
+        }
+        fclose(fp);
+    }
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-label.dxf", error, sizeof error), "the labeled line loads");
+    expect(loaded.ent_count >= 1 && loaded.entities[0].kind == UCAD_ENT_LINE && loaded.entities[0].color == 1 &&
+               strcmp(stored_text(&loaded, 0), "Wall A") == 0 && near(loaded.entities[0].u3, 0.25) &&
+               near(loaded.entities[0].u4, -0.4) && near(loaded.entities[0].u2, 1.25),
+           "text, position, height, and color survive the round trip");
+    ucad_drawing_free(&loaded);
+    remove("/tmp/ucad-label.dxf");
+
+    UcadDrawing turned_lines;
+    ucad_drawing_init(&turned_lines);
+    expect(ucad_drawing_add_line(&turned_lines, 4.0, 0.0, 0.0, 0.0) &&
+               near(ucad_line_label_default_side(&turned_lines, 0, 1.0), -0.75) &&
+               ucad_line_label_set(&turned_lines, 0, "A1", 0.5, 0.0, 1.0) &&
+               ucad_line_label_geom(&turned_lines, 0, &x, &y, &angle, &width, &height) && near(angle, 0.0),
+           "right-to-left text stays upright");
+    expect(ucad_line_label_set(&turned_lines, 0, "A1", 0.5, ucad_line_label_default_side(&turned_lines, 0, 1.0), 1.0) &&
+               ucad_line_label_geom(&turned_lines, 0, &x, &y, &angle, &width, &height) && near(y, 0.75),
+           "the right-to-left gap sits above the stroke");
+    expect(ucad_drawing_add_line(&turned_lines, 0.0, 0.0, 0.0, 4.0) &&
+               ucad_line_label_set(&turned_lines, 1, "A1", 0.5, 0.0, 1.0) &&
+               ucad_line_label_geom(&turned_lines, 1, &x, &y, &angle, &width, &height) && near(angle, pi / 2.0),
+           "text on an upward line runs up");
+    expect(ucad_drawing_add_line(&turned_lines, 0.0, 4.0, 0.0, 0.0) &&
+               ucad_line_label_set(&turned_lines, 2, "A1", 0.5, 0.0, 1.0) &&
+               ucad_line_label_geom(&turned_lines, 2, &x, &y, &angle, &width, &height) && near(angle, pi / 2.0),
+           "text on a downward line stays upright");
+    expect(ucad_drawing_add_line(&turned_lines, 0.0, 0.0, 3.0, 4.0) &&
+               ucad_line_label_set(&turned_lines, 3, "A1", 0.5, 0.0, 1.0) &&
+               ucad_line_label_geom(&turned_lines, 3, &x, &y, &angle, &width, &height),
+           "a diagonal line has a label");
+    expect(fabs(cos(angle) * 0.6 + sin(angle) * 0.8 - 1.0) < 1.0e-6 && cos(angle) >= -1.0e-9,
+           "diagonal text stays parallel and readable");
+    ucad_drawing_free(&turned_lines);
+
+    UcadDrawing edges;
+    ucad_drawing_init(&edges);
+    expect(ucad_drawing_add_line(&edges, 0.0, 0.0, 0.0, 0.0) && !ucad_line_label_set(&edges, 0, "A1", 0.5, 0.0, 1.0),
+           "a zero-length line has no label");
+    expect(ucad_drawing_add_line(&edges, 0.0, 0.0, 4.0, 0.0), "a line that can be hidden");
+    edges.entities[1].block_owned = 1;
+    expect(!ucad_line_label_set(&edges, 1, "A1", 0.5, 0.0, 1.0) && ucad_line_at(&edges, 2.0, 0.0, 0.2) < 0,
+           "a block-owned line is not labeled or picked");
+    edges.entities[1].block_owned = 0;
+    expect(ucad_line_label_set(&edges, 1, "A1", 0.5, 0.0, 1.0), "the line can be labeled once it is model space");
+    int hidden = ucad_layer_add(&edges);
+    edges.entities[1].layer = hidden;
+    ucad_layer_set_off(&edges, hidden, 1);
+    expect(ucad_line_label_at(&edges, 2.0, 0.0, 0.2) < 0 && ucad_line_at(&edges, 2.0, 0.0, 0.2) < 0,
+           "an off layer is not selectable");
+    ucad_layer_set_off(&edges, hidden, 0);
+    edges.layers[hidden].frozen = 1;
+    expect(ucad_line_label_at(&edges, 2.0, 0.0, 0.2) < 0, "a frozen layer is not selectable");
+    edges.layers[hidden].frozen = 0;
+    expect(ucad_drawing_add_line(&edges, 0.0, 0.0, 4.0, 0.0) && ucad_line_label_set(&edges, 2, "B2", 0.5, 0.0, 1.0) &&
+               ucad_line_label_at(&edges, 2.0, 0.0, 0.2) == 2,
+           "the later label wins the pick");
+    char long_text[301];
+    memset(long_text, 'B', 300);
+    long_text[300] = 0;
+    expect(ucad_line_label_set(&edges, 2, long_text, 0.5, 0.0, 1.0) && strlen(stored_text(&edges, 2)) == 255,
+           "a label stops at the extended-data limit");
+    ucad_drawing_free(&edges);
+
+    UcadDrawing styled;
+    ucad_drawing_init(&styled);
+    styled.styles = calloc(1, sizeof(UcadStyle));
+    expect(styled.styles != NULL, "a style table");
+    if (styled.styles) {
+        styled.style_count = 1;
+        styled.style_cap = 1;
+        snprintf(styled.styles[0].name, sizeof styled.styles[0].name, "STANDARD");
+        styled.styles[0].height = 2.5;
+        styled.styles[0].width = 1.0;
+        expect(ucad_drawing_add_line(&styled, 0.0, 0.0, 2.0, 0.0) &&
+                   ucad_line_label_set(&styled, 0, "H", 0.5, 0.0, 0.0) && near(styled.entities[0].u2, 2.5),
+               "a positive style height is the default label height");
+        styled.styles[0].height = 0.0;
+        expect(ucad_drawing_add_line(&styled, 0.0, 1.0, 2.0, 1.0) &&
+                   ucad_line_label_set(&styled, 1, "H", 0.5, 0.0, 0.0) && near(styled.entities[1].u2, 1.0),
+               "a zero style height falls back to one unit");
+    }
+    ucad_drawing_free(&styled);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = 4;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, " label ") != NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help lists label and still fits");
+    ucad_drawing_free(&drawing);
+}
+
+static void test_units(void)
+{
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    expect(drawing.lunits == 2 && drawing.luprec == 4 && drawing.aunits == 0 && drawing.auprec == 0 &&
+               near(drawing.angbase, 0.0) && !drawing.angdir && !drawing.lightingunits && !drawing.insunits &&
+               !drawing.modified,
+           "a new drawing uses AutoCAD unit defaults");
+    expect(ucad_units_set_lunits(&drawing, 2) && !drawing.modified, "the same linear format does not change the drawing");
+    expect(!ucad_units_set_lunits(&drawing, 0) && !ucad_units_set_lunits(&drawing, 6) && drawing.lunits == 2,
+           "linear format stays in 1 to 5");
+    expect(!ucad_units_set_angle_deg(&drawing, 360.0) && !ucad_units_set_angle_deg(&drawing, -1.0),
+           "the custom angle stays inside 0.0 to 359.9");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 4.0), "a line for the units test");
+    drawing.modified = 0;
+    expect(ucad_units_set_insunits(&drawing, 4) && drawing.modified && drawing.insunits == 4,
+           "insertion scale accepts millimeters");
+    expect(drawing.entities && near(drawing.entities[0].x2, 10.0) && near(drawing.entities[0].y2, 4.0),
+           "changing units does not rescale geometry");
+    expect(ucad_units_set_lunits(&drawing, 4) && ucad_units_set_luprec(&drawing, 4) &&
+               ucad_units_set_aunits(&drawing, 4) && ucad_units_set_auprec(&drawing, 2) &&
+               ucad_units_set_angle_deg(&drawing, 90.0) && ucad_units_set_angdir(&drawing, 1) &&
+               ucad_units_set_lighting(&drawing, 2) && ucad_units_set_insunits(&drawing, 21),
+           "the unit fields accept AutoCAD values");
+    char text[64];
+    ucad_units_value_text(&drawing, UCAD_UNITS_LTYPE, text, sizeof text);
+    expect(strcmp(text, "Architectural") == 0, "architectural is the linear label");
+    ucad_units_value_text(&drawing, UCAD_UNITS_LPREC, text, sizeof text);
+    expect(strcmp(text, "0'-0 1/16\"") == 0, "architectural precision lists the fraction");
+    ucad_units_value_text(&drawing, UCAD_UNITS_ATYPE, text, sizeof text);
+    expect(strcmp(text, "Surveyor's Units") == 0, "surveyor's units is the angle label");
+    ucad_units_value_text(&drawing, UCAD_UNITS_BASE, text, sizeof text);
+    expect(strcmp(text, "North") == 0, "90 degrees is north");
+    ucad_units_angle_text(drawing.angbase, text, sizeof text);
+    expect(strcmp(text, "90.0") == 0, "the custom angle shows one decimal");
+    ucad_units_value_text(&drawing, UCAD_UNITS_INSUNITS, text, sizeof text);
+    expect(strcmp(text, "US Survey Feet") == 0, "insertion scale 21 is US survey feet");
+    ucad_units_value_text(&drawing, UCAD_UNITS_LIGHTING, text, sizeof text);
+    expect(strcmp(text, "Lux") == 0, "lighting 2 is lux");
+    ucad_units_choice_text(UCAD_UNITS_MENU_APREC, 0, 4, text, sizeof text);
+    expect(strcmp(text, "0.0000") == 0, "decimal degrees list four places");
+    ucad_units_choice_text(UCAD_UNITS_MENU_INS, 0, 0, text, sizeof text);
+    expect(strcmp(text, "Unitless") == 0, "unitless is the first insertion scale");
+    ucad_units_choice_text(UCAD_UNITS_MENU_LIGHT, 0, 0, text, sizeof text);
+    expect(strcmp(text, "Generic") == 0, "generic is a lighting choice");
+
+    char error[128];
+    int unwritten = 0;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-units.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "the unit header saves");
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-units.dxf", error, sizeof error), "the unit header loads");
+    expect(loaded.lunits == 4 && loaded.luprec == 4 && loaded.aunits == 4 && loaded.auprec == 2 && loaded.angdir == 1 &&
+               loaded.lightingunits == 2 && loaded.insunits == 21 && near(loaded.angbase * (180.0 / 3.141592653589793), 90.0),
+           "unit header values round trip");
+    expect(loaded.entities && near(loaded.entities[0].x2, 10.0), "the line length survives the unit header");
+    ucad_drawing_free(&loaded);
+    remove("/tmp/ucad-units.dxf");
+
+    drawing.modified = 0;
+    expect(ucad_units_set_lunits(&drawing, 2) && drawing.modified, "decimal is a real change from architectural");
+    drawing.modified = 0;
+    UcadShell shell;
+    UcadView view;
+    UcadTuning tune;
+    ucad_shell_init(&shell);
+    ucad_view_init(&view, 16.0);
+    ucad_tuning_default(&tune);
+    snprintf(shell.command, sizeof shell.command, "units");
+    shell.command_len = 5;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_UNITS && strcmp(shell.status, "Drawing Units") == 0,
+           "units opens the drawing units card");
+    expect(ucad_units_row_count(0) == 6, "five sections start folded under the title");
+    UcadLayout layout;
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    UcadPanelGeom geom;
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.ncard == 1 && geom.cards[0].kind == UCAD_CARD_UNITS, "the units card is in the column");
+    UcadUnitsBoxes boxes;
+    ucad_units_boxes(1.0f, geom.cards[0].x, &boxes);
+    float length_y = geom.cards[0].y + boxes.pad + boxes.row_h;
+    UcadPanelHit hit;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, length_y + 2.0f, &hit) &&
+               hit.part == UCAD_UNITS_LENGTH,
+           "the length header is a hit");
+    ucad_units_click(&shell, &drawing, &hit);
+    expect((shell.units_open & UCAD_UNITS_OPEN_LENGTH) && ucad_units_row_count(shell.units_open) == 8,
+           "length unfolds type and precision");
+    float type_y = length_y + boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 6.0f, type_y + 2.0f, &hit) &&
+               hit.part == UCAD_UNITS_LTYPE,
+           "the type box is a hit");
+    ucad_units_click(&shell, &drawing, &hit);
+    expect(shell.units_menu == UCAD_UNITS_MENU_LTYPE, "the type arrow opens the list");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.units_menu && geom.menu_rows >= 5, "the linear list shows every format");
+
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "units card jobs");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        int veil = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x1E1E1E) && rect.color.a > 0.90f && rect.color.a < 1.0f &&
+                rect.x >= geom.menu_x - 1.0f && rect.y >= geom.menu_y - 1.0f) {
+                veil++;
+            }
+        }
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (same_rgb(tri.color, 0x1E1E1E) && tri.color.a > 0.90f && tri.color.a < 1.0f) {
+                veil++;
+            }
+        }
+        expect(veil > 0, "the dropdown is 95 percent opaque");
+        float arrow = boxes.arrow;
+        float arrow_x = boxes.box_x + boxes.box_w - 3.0f - arrow;
+        float box_y = type_y + boxes.text_h - boxes.value_h - 2.0f;
+        if (box_y < type_y) {
+            box_y = type_y;
+        }
+        float ay = box_y + (boxes.box_h - arrow) * 0.5f;
+        int chevron = 0;
+        float tip_y = -1.0e9f;
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (!same_rgb(tri.color, 0xC5C5C5)) {
+                continue;
+            }
+            float xs[3] = {tri.x0, tri.x1, tri.x2};
+            float ys[3] = {tri.y0, tri.y1, tri.y2};
+            int inside = 1;
+            for (int v = 0; v < 3; v++) {
+                if (xs[v] < arrow_x - 0.5f || xs[v] > arrow_x + arrow + 0.5f || ys[v] < ay - 0.5f ||
+                    ys[v] > ay + arrow + 0.5f) {
+                    inside = 0;
+                }
+            }
+            if (!inside) {
+                continue;
+            }
+            chevron++;
+            for (int v = 0; v < 3; v++) {
+                if (ys[v] > tip_y) {
+                    tip_y = ys[v];
+                }
+            }
+        }
+        float tip_min_x = 1.0e9f;
+        float tip_max_x = -1.0e9f;
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (!same_rgb(tri.color, 0xC5C5C5)) {
+                continue;
+            }
+            float xs[3] = {tri.x0, tri.x1, tri.x2};
+            float ys[3] = {tri.y0, tri.y1, tri.y2};
+            for (int v = 0; v < 3; v++) {
+                if (fabsf(ys[v] - tip_y) > 0.05f) {
+                    continue;
+                }
+                if (xs[v] < arrow_x - 0.5f || xs[v] > arrow_x + arrow + 0.5f) {
+                    continue;
+                }
+                if (xs[v] < tip_min_x) {
+                    tip_min_x = xs[v];
+                }
+                if (xs[v] > tip_max_x) {
+                    tip_max_x = xs[v];
+                }
+            }
+        }
+        expect(chevron >= 4 && tip_max_x - tip_min_x < arrow / 16.0f, "the downward chevron joins at the tip");
+        int angle_row = -1;
+        int open_rows = ucad_units_row_count(shell.units_open);
+        for (int i = 0; i < open_rows; i++) {
+            if (ucad_units_row_kind(shell.units_open, i) == UCAD_UNITS_ANGLE) {
+                angle_row = i;
+            }
+        }
+        float angle_y = geom.cards[0].y + boxes.pad + (float)angle_row * boxes.row_h;
+        float twist_x = geom.cards[0].x + boxes.pad;
+        float twist = boxes.text_h;
+        int right_chevron = 0;
+        float tip_x = -1.0e9f;
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (!same_rgb(tri.color, 0xC5C5C5)) {
+                continue;
+            }
+            float xs[3] = {tri.x0, tri.x1, tri.x2};
+            float ys[3] = {tri.y0, tri.y1, tri.y2};
+            int inside = 1;
+            for (int v = 0; v < 3; v++) {
+                if (xs[v] < twist_x - 0.5f || xs[v] > twist_x + twist + 0.5f || ys[v] < angle_y - 0.5f ||
+                    ys[v] > angle_y + twist + 0.5f) {
+                    inside = 0;
+                }
+            }
+            if (!inside) {
+                continue;
+            }
+            right_chevron++;
+            for (int v = 0; v < 3; v++) {
+                if (xs[v] > tip_x) {
+                    tip_x = xs[v];
+                }
+            }
+        }
+        float tip_min_y = 1.0e9f;
+        float tip_max_y = -1.0e9f;
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (!same_rgb(tri.color, 0xC5C5C5)) {
+                continue;
+            }
+            float xs[3] = {tri.x0, tri.x1, tri.x2};
+            float ys[3] = {tri.y0, tri.y1, tri.y2};
+            for (int v = 0; v < 3; v++) {
+                if (fabsf(xs[v] - tip_x) > 0.05f) {
+                    continue;
+                }
+                if (ys[v] < angle_y - 0.5f || ys[v] > angle_y + twist + 0.5f) {
+                    continue;
+                }
+                if (ys[v] < tip_min_y) {
+                    tip_min_y = ys[v];
+                }
+                if (ys[v] > tip_max_y) {
+                    tip_max_y = ys[v];
+                }
+            }
+        }
+        expect(angle_row > 0 && right_chevron >= 4 && tip_max_y - tip_min_y < twist / 16.0f,
+               "the right-pointing chevron joins at the tip");
+        int value_glyphs = 0;
+        int menu_glyphs = 0;
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            if (same_rgb(glyph.color, 0x8A8A8A) && glyph.x >= boxes.box_x && glyph.x < boxes.box_x + boxes.box_w &&
+                glyph.y >= type_y - 1.0f && glyph.y < type_y + boxes.row_h) {
+                value_glyphs++;
+            }
+            if (same_rgb(glyph.color, 0xCCCCCC) && glyph.x >= geom.menu_x && glyph.y >= geom.menu_y &&
+                glyph.y < geom.menu_y + geom.menu_h) {
+                menu_glyphs++;
+            }
+        }
+        expect(value_glyphs >= 7, "the current value is the smaller gray text");
+        expect(menu_glyphs >= 8, "the dropdown lists the choices");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.menu_x + 8.0f, geom.menu_list_y + 2.0f, &hit) &&
+               hit.part == UCAD_UNITS_CHOICE && hit.value == 0,
+           "the first linear choice is architectural");
+    ucad_units_click(&shell, &drawing, &hit);
+    expect(!shell.units_menu && drawing.lunits == 4 && drawing.modified, "the list sets the linear format");
+
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    int dir_row = -1;
+    int folded = ucad_units_row_count(shell.units_open);
+    for (int i = 0; i < folded; i++) {
+        if (ucad_units_row_kind(shell.units_open, i) == UCAD_UNITS_DIR) {
+            dir_row = i;
+        }
+    }
+    expect(dir_row > 0, "direction stays a folded header");
+    float dir_y = geom.cards[0].y + boxes.pad + (float)dir_row * boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, dir_y + 2.0f, &hit) &&
+               hit.part == UCAD_UNITS_DIR,
+           "the direction header is a hit");
+    ucad_units_click(&shell, &drawing, &hit);
+    expect(shell.units_open & UCAD_UNITS_OPEN_DIR, "direction unfolds");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    int custom_row = -1;
+    int rows = ucad_units_row_count(shell.units_open);
+    for (int i = 0; i < rows; i++) {
+        if (ucad_units_row_kind(shell.units_open, i) == UCAD_UNITS_CUSTOM) {
+            custom_row = i;
+        }
+    }
+    expect(custom_row > 0, "custom angle is a direction row");
+    float custom_y = geom.cards[0].y + boxes.pad + (float)custom_row * boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 6.0f, custom_y + 2.0f, &hit) &&
+               hit.part == UCAD_UNITS_CUSTOM,
+           "the custom angle box is a hit");
+    ucad_units_click(&shell, &drawing, &hit);
+    expect(shell.units_edit && strcmp(shell.units_text, "90.0") == 0, "custom angle edits the current degrees");
+    ucad_units_input(&shell, &drawing, UCAD_KEY_BACKSPACE, 0, 0);
+    ucad_units_input(&shell, &drawing, UCAD_KEY_BACKSPACE, 0, 0);
+    ucad_units_input(&shell, &drawing, UCAD_KEY_BACKSPACE, 0, 0);
+    ucad_units_input(&shell, &drawing, UCAD_KEY_BACKSPACE, 0, 0);
+    ucad_units_input(&shell, &drawing, 0, '4', 1);
+    ucad_units_input(&shell, &drawing, 0, '5', 1);
+    ucad_units_input(&shell, &drawing, UCAD_KEY_RETURN, 0, 0);
+    expect(!shell.units_edit && near(drawing.angbase * (180.0 / 3.141592653589793), 45.0), "45 degrees is stored");
+    ucad_units_value_text(&drawing, UCAD_UNITS_BASE, text, sizeof text);
+    expect(strcmp(text, "Custom") == 0, "a non-cardinal base angle is custom");
+
+    snprintf(shell.command, sizeof shell.command, "-units");
+    shell.command_len = (int)strlen(shell.command);
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 1 && strstr(shell.status, "Scientific") != NULL && strstr(shell.status, "<4>:") != NULL,
+           "-units asks for the linear format");
+    snprintf(shell.command, sizeof shell.command, "9");
+    shell.command_len = 1;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 1 && drawing.lunits == 4, "a linear choice outside 1 to 5 asks again");
+    snprintf(shell.command, sizeof shell.command, "2");
+    shell.command_len = 1;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 2 && drawing.lunits == 2, "choice 2 is decimal");
+    snprintf(shell.command, sizeof shell.command, "");
+    shell.command_len = 0;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 3 && drawing.luprec == 4, "enter keeps the linear precision");
+    snprintf(shell.command, sizeof shell.command, "2");
+    shell.command_len = 1;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 4 && drawing.aunits == 1, "angular choice 2 is degrees minutes seconds");
+    snprintf(shell.command, sizeof shell.command, "0");
+    shell.command_len = 1;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 5 && drawing.auprec == 0, "angular precision accepts 0");
+    snprintf(shell.command, sizeof shell.command, "180");
+    shell.command_len = 3;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 6 && strstr(shell.status, "clockwise") != NULL, "-units asks about clockwise");
+    ucad_units_value_text(&drawing, UCAD_UNITS_BASE, text, sizeof text);
+    expect(strcmp(text, "West") == 0, "180 degrees is west");
+    snprintf(shell.command, sizeof shell.command, "y");
+    shell.command_len = 1;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.units_phase == 0 && drawing.angdir == 1 && strcmp(shell.status, "Units updated") == 0,
+           "-units stores clockwise");
+
+    ucad_shell_text(&shell, '-');
+    char ghost[80];
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "units") == 0, "- completes to -units");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'u');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "nits") == 0, "u completes to units");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    snprintf(shell.command, sizeof shell.command, "line");
+    shell.command_len = 4;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    snprintf(shell.command, sizeof shell.command, "u");
+    shell.command_len = 1;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Nothing to undo.") == 0,
+           "u during line is still undo");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = 4;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 1000.0f, 800.0f);
+    expect(strstr(shell.status, " units") != NULL && strstr(shell.status, "-units") != NULL &&
+               strlen(shell.status) + 1 < sizeof shell.status,
+           "help lists units and still fits");
+
+    UcadDocs tabs;
+    ucad_docs_init(&tabs, 16.0);
+    expect(ucad_docs_add(&tabs) == 1, "a second drawing tab");
+    expect(ucad_drawing_add_line(&tabs.items[0].drawing, 0.0, 0.0, 4.0, 1.0) &&
+               ucad_drawing_add_line(&tabs.items[0].drawing, 2.0, 3.0, 8.0, 5.0),
+           "two lines share one tab");
+    expect(ucad_units_set_lunits(&tabs.items[0].drawing, 1) && ucad_units_set_aunits(&tabs.items[0].drawing, 3) &&
+               ucad_units_set_insunits(&tabs.items[0].drawing, 6),
+           "the first tab accepts its own units");
+    expect(tabs.items[1].drawing.lunits == 2 && !tabs.items[1].drawing.aunits && !tabs.items[1].drawing.insunits,
+           "the other tab keeps its own units");
+    expect(tabs.items[0].drawing.lunits == 1 && tabs.items[0].drawing.aunits == 3 &&
+               tabs.items[0].drawing.insunits == 6 && near(tabs.items[0].drawing.entities[0].x2, 4.0) &&
+               near(tabs.items[0].drawing.entities[1].x2, 8.0),
+           "every object in the tab uses that tab's units and keeps its coordinates");
+    ucad_docs_free(&tabs);
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -3525,6 +4369,8 @@ int ucad_self_test(void)
     test_snap();
     test_tabs();
     test_layers();
+    test_line_labels();
+    test_units();
     if (!ucad_gpu_self_test()) {
         fprintf(stderr, "fail: gpu self-test\n");
         g_failed = 1;

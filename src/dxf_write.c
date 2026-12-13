@@ -579,6 +579,32 @@ static void write_tolerance(Writer *w, const UcadDrawing *drawing, const UcadEnt
     emit_real(w, 21, sin(rad));
 }
 
+static void write_line_label(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    const char *text = ent_str(drawing, entity->text0);
+    if (!text[0]) {
+        return;
+    }
+    char buf[256];
+    int n = 0;
+    for (int i = 0; text[i] && n < 255; i++) {
+        char ch = text[i];
+        if (ch == '\n' || ch == '\r') {
+            continue;
+        }
+        buf[n++] = ch;
+    }
+    buf[n] = 0;
+    if (!buf[0]) {
+        return;
+    }
+    emit_pair(w, 1001, "UCAD");
+    emit_pair(w, 1000, buf);
+    emit_real(w, 1040, entity->u3);
+    emit_real(w, 1040, entity->u4);
+    emit_real(w, 1040, entity->u2);
+}
+
 static void write_entity(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity)
 {
     if (w->failed || entity->kind == UCAD_ENT_NONE) {
@@ -590,6 +616,7 @@ static void write_entity(Writer *w, const UcadDrawing *drawing, const UcadEntity
         emit_common(w, drawing, entity);
         emit_xyz(w, 10, entity->x, 20, entity->y, 30, entity->z);
         emit_xyz(w, 11, entity->x2, 21, entity->y2, 31, entity->z2);
+        write_line_label(w, drawing, entity);
         break;
     case UCAD_ENT_POINT:
         emit_pair(w, 0, "POINT");
@@ -679,6 +706,20 @@ static void write_header(Writer *w, const UcadDrawing *drawing)
     emit_pair(w, 1, "AC1015");
     emit_pair(w, 9, "$INSUNITS");
     emit_int(w, 70, drawing->insunits);
+    emit_pair(w, 9, "$LUNITS");
+    emit_int(w, 70, drawing->lunits);
+    emit_pair(w, 9, "$LUPREC");
+    emit_int(w, 70, drawing->luprec);
+    emit_pair(w, 9, "$AUNITS");
+    emit_int(w, 70, drawing->aunits);
+    emit_pair(w, 9, "$AUPREC");
+    emit_int(w, 70, drawing->auprec);
+    emit_pair(w, 9, "$ANGBASE");
+    emit_real(w, 50, drawing->angbase);
+    emit_pair(w, 9, "$ANGDIR");
+    emit_int(w, 70, drawing->angdir ? 1 : 0);
+    emit_pair(w, 9, "$LIGHTINGUNITS");
+    emit_int(w, 70, drawing->lightingunits);
     emit_pair(w, 9, "$CLAYER");
     emit_pair(w, 8, layer_name(drawing, drawing->current_layer));
     emit_pair(w, 9, "$LTSCALE");
@@ -803,10 +844,22 @@ static void write_styles(Writer *w, const UcadDrawing *drawing)
     emit_pair(w, 0, "ENDTAB");
 }
 
+static void write_appids(Writer *w)
+{
+    emit_pair(w, 0, "TABLE");
+    emit_pair(w, 2, "APPID");
+    emit_int(w, 70, 1);
+    emit_pair(w, 0, "APPID");
+    emit_pair(w, 2, "UCAD");
+    emit_int(w, 70, 0);
+    emit_pair(w, 0, "ENDTAB");
+}
+
 static void write_tables(Writer *w, const UcadDrawing *drawing)
 {
     emit_pair(w, 0, "SECTION");
     emit_pair(w, 2, "TABLES");
+    write_appids(w);
     write_layers(w, drawing);
     write_ltypes(w, drawing);
     write_styles(w, drawing);

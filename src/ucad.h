@@ -259,9 +259,24 @@ typedef struct UcadShell {
     /* 1 asks for a LAYDEL name. 2 asks Yes/No before deleting a layer that has objects. */
     int layer_delete_phase;
     int layer_delete_index;
+    /* Line label. -1 is none. Phase 1 picks a line. Phase 2 reads the text. */
+    int label_entity;
+    int label_drag;
+    int label_phase;
+    int label_line;
+    /* Drawing units. units_open bits expand a section. units_menu is the dropdown.
+       units_edit types the custom angle. units_phase is the -UNITS prompt. */
+    int units_open;
+    int units_menu;
+    int units_scroll;
+    int units_edit;
+    char units_text[32];
+    int units_len;
+    int units_caret;
+    int units_phase;
 } UcadShell;
 
-enum { UCAD_CARD_STYLE = 1, UCAD_CARD_LAYERS = 2 };
+enum { UCAD_CARD_STYLE = 1, UCAD_CARD_LAYERS = 2, UCAD_CARD_UNITS = 3 };
 
 enum {
     UCAD_PANEL_NONE = 0,
@@ -269,7 +284,44 @@ enum {
     UCAD_PANEL_DRAG = 2,
     UCAD_PANEL_CLOSE = 3,
     UCAD_PANEL_LINEWEIGHT = 4,
-    UCAD_PANEL_LAYER = 5
+    UCAD_PANEL_LAYER = 5,
+    UCAD_PANEL_UNITS = 6
+};
+
+enum {
+    UCAD_UNITS_LENGTH = 1,
+    UCAD_UNITS_ANGLE = 2,
+    UCAD_UNITS_INSERT = 3,
+    UCAD_UNITS_DIR = 4,
+    UCAD_UNITS_LIGHT = 5,
+    UCAD_UNITS_LTYPE = 6,
+    UCAD_UNITS_LPREC = 7,
+    UCAD_UNITS_ATYPE = 8,
+    UCAD_UNITS_APREC = 9,
+    UCAD_UNITS_INSUNITS = 10,
+    UCAD_UNITS_BASE = 11,
+    UCAD_UNITS_CUSTOM = 12,
+    UCAD_UNITS_LIGHTING = 13,
+    UCAD_UNITS_CHOICE = 14,
+    UCAD_UNITS_DISMISS = 15
+};
+
+enum {
+    UCAD_UNITS_OPEN_LENGTH = 1,
+    UCAD_UNITS_OPEN_ANGLE = 2,
+    UCAD_UNITS_OPEN_INSERT = 4,
+    UCAD_UNITS_OPEN_DIR = 8,
+    UCAD_UNITS_OPEN_LIGHT = 16
+};
+
+enum {
+    UCAD_UNITS_MENU_LTYPE = 1,
+    UCAD_UNITS_MENU_LPREC = 2,
+    UCAD_UNITS_MENU_ATYPE = 3,
+    UCAD_UNITS_MENU_APREC = 4,
+    UCAD_UNITS_MENU_INS = 5,
+    UCAD_UNITS_MENU_BASE = 6,
+    UCAD_UNITS_MENU_LIGHT = 7
 };
 
 enum {
@@ -281,7 +333,10 @@ enum {
     UCAD_LAYER_NAME = 6,
     UCAD_LAYER_COLOR = 7,
     UCAD_LAYER_SWATCH = 8,
-    UCAD_LAYER_DISMISS = 9
+    UCAD_LAYER_DISMISS = 9,
+    UCAD_LAYER_LTYPE = 10,
+    UCAD_LAYER_LWEIGHT = 11,
+    UCAD_LAYER_CHOICE = 12
 };
 
 typedef struct UcadPanelHit {
@@ -306,8 +361,24 @@ typedef struct UcadLayerBoxes {
     float bulb_x, bulb_w;
     float swatch_x, swatch_s;
     float hex_x, hex_w;
+    float ltype_x, ltype_w;
+    float weight_x, weight_w;
     float width;
 } UcadLayerBoxes;
+
+/* Shared column for every units value box. y of a row is computed by the caller. */
+typedef struct UcadUnitsBoxes {
+    float row_h;
+    float pad;
+    float text_scale;
+    float value_scale;
+    float text_h;
+    float value_h;
+    float indent;
+    float box_x, box_w, box_h;
+    float arrow;
+    float width;
+} UcadUnitsBoxes;
 
 typedef struct UcadCardGeom {
     int kind;
@@ -333,6 +404,16 @@ typedef struct UcadPanelGeom {
     float pal_cell, pal_gap;
     float pal_grid_x, pal_grid_y;
     float pal_header;
+    /* 1 is the color grid. 2 is the linetype list. 3 is the lineweight list. */
+    int pal_kind;
+    int pal_rows;
+    /* Units dropdown. menu_first is the first visible choice. */
+    int units_menu;
+    float menu_x, menu_y, menu_w, menu_h;
+    float menu_row_h;
+    int menu_rows;
+    int menu_first;
+    float menu_list_y;
 } UcadPanelGeom;
 
 typedef struct UcadSnap {
@@ -370,7 +451,16 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
                    float y, UcadPanelHit *hit);
 void ucad_shell_show_style(UcadShell *shell);
 void ucad_shell_show_layers(UcadShell *shell, const UcadDrawing *drawing);
+void ucad_shell_show_units(UcadShell *shell);
 void ucad_layer_boxes(float scale, float card_x, UcadLayerBoxes *out);
+void ucad_units_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+int ucad_units_row_count(int open_mask);
+int ucad_units_row_kind(int open_mask, int row);
+int ucad_units_menu_for(int kind);
+void ucad_units_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
+/* 1 when the custom-angle edit or an open dropdown consumed the key or text. */
+int ucad_units_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
+void ucad_units_scroll(UcadShell *shell, double dy);
 void ucad_layer_label(const char *name, char *out, size_t out_n);
 int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s);
 int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y);
@@ -386,9 +476,17 @@ void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float 
 void ucad_panel_reveal(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing);
 int ucad_shell_text(UcadShell *shell, unsigned codepoint);
 int ucad_shell_key(UcadShell *shell, int key, int pressed);
+/* Pick, drag, or release a line label. Screen coordinates. Drag stays on the line axis. */
+void ucad_shell_label_press(UcadShell *shell, UcadDrawing *drawing, const UcadView *view,
+                            UcadViewport viewport, double sx, double sy);
+void ucad_shell_label_drag(UcadShell *shell, UcadDrawing *drawing, const UcadView *view,
+                           UcadViewport viewport, double sx, double sy);
+void ucad_shell_label_release(UcadShell *shell);
 /*
  * Model space, in AutoCAD's sense. block_owned entities belong to a BLOCK.
- * LINE: (x,y)-(x2,y2). POINT: (x,y).
+ * LINE: (x,y)-(x2,y2). A label is text0, along u3 in [0,1], side u4 in world
+ * units (positive is left of travel), and height u2. Empty text is no label.
+ * POINT: (x,y).
  * CIRCLE: center (x,y), radius u0.
  * ARC: center (x,y), radius u0, start/end degrees u1/u2, counterclockwise.
  * ELLIPSE: center (x,y), major axis (x2,y2) relative to center, minor/major u0,
@@ -583,6 +681,13 @@ struct UcadDrawing {
     int pdmode;
     double pdsize;
     int insunits; /* $INSUNITS. Stored and written. Geometry stays in the file's numbers. */
+    int lunits; /* $LUNITS 1..5. Default 2, decimal. Geometry is not rescaled. */
+    int luprec; /* $LUPREC 0..8. Default 4. */
+    int aunits; /* $AUNITS 0..4. Default 0, decimal degrees. */
+    int auprec; /* $AUPREC 0..8. */
+    double angbase; /* $ANGBASE, radians counterclockwise from east. */
+    int angdir; /* $ANGDIR. 1 measures angles clockwise. */
+    int lightingunits; /* $LIGHTINGUNITS. 0 generic, 1 foot-candles, 2 lux. */
     int modified; /* Differs from the last successful save or load. */
     int untitled; /* "Drawing N" while name is empty. 0 is shown as Drawing 1. */
     char name[256];
@@ -624,6 +729,23 @@ int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1,
 int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
 int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
 int ucad_drawing_pop_line(UcadDrawing *drawing, double *x, double *y);
+/* 1 when the line keeps the label. along is clamped to [0,1]. height <= 0 uses the style or 1.
+   side is stored as given, including 0. */
+int ucad_line_label_set(UcadDrawing *drawing, int index, const char *text, double along, double side,
+                        double height);
+/* Signed offset for a new label: a quarter-height gap past the glyphs, on the readable side.
+   height <= 0 uses the style or 1. 0 when the line has no axis. */
+double ucad_line_label_default_side(const UcadDrawing *drawing, int index, double height);
+/* Anchor, baseline angle in radians, and the text box. 0 when the line has no label. */
+int ucad_line_label_geom(const UcadDrawing *drawing, int index, double *x, double *y, double *angle,
+                         double *width, double *height);
+/* Project the cursor onto the line. Within snap_px, along snaps to the center and the side snaps
+   to the gap, the stroke, or the opposite gap. */
+int ucad_line_label_move(UcadDrawing *drawing, int index, double wx, double wy, double pixels_per_unit,
+                         double snap_px);
+/* Last model-space hit, or -1. Hidden and block-owned entities are skipped. pad is world units. */
+int ucad_line_label_at(const UcadDrawing *drawing, double wx, double wy, double pad);
+int ucad_line_at(const UcadDrawing *drawing, double wx, double wy, double pad);
 /* add returns the new index, or -1. remove returns 1, 0 if it is the only layer, -1 if it has objects. */
 int ucad_layer_add(UcadDrawing *drawing);
 int ucad_layer_remove(UcadDrawing *drawing, int index);
@@ -638,6 +760,38 @@ int ucad_layer_rename(UcadDrawing *drawing, int index, const char *name);
 void ucad_layer_set_current(UcadDrawing *drawing, int index);
 void ucad_layer_set_off(UcadDrawing *drawing, int index, int off);
 void ucad_layer_set_color(UcadDrawing *drawing, int index, int aci);
+/* 1 when the layer keeps the linetype. continuous, dashed, and dotted are built in.
+   Any other name must already be in the drawing. */
+int ucad_layer_set_ltype(UcadDrawing *drawing, int index, const char *name);
+/* hundredths of a millimetre, or -3 for Default. 1 when the layer keeps that weight. */
+int ucad_layer_set_lineweight(UcadDrawing *drawing, int index, int hundredths);
+void ucad_layer_ltype_text(const UcadDrawing *drawing, int index, char *out, size_t out_n);
+void ucad_lineweight_text(int hundredths, char *out, size_t out_n);
+int ucad_ltype_choice_count(const UcadDrawing *drawing);
+void ucad_ltype_choice_text(const UcadDrawing *drawing, int choice, char *out, size_t out_n);
+int ucad_ltype_choice_selected(const UcadDrawing *drawing, int index);
+int ucad_layer_apply_ltype_choice(UcadDrawing *drawing, int index, int choice);
+int ucad_lineweight_choice_count(const UcadDrawing *drawing, int index);
+void ucad_lineweight_choice_text(const UcadDrawing *drawing, int index, int choice, char *out, size_t out_n);
+int ucad_lineweight_choice_selected(const UcadDrawing *drawing, int index);
+int ucad_layer_apply_lineweight_choice(UcadDrawing *drawing, int index, int choice);
+/* 1 when the drawing keeps the value. The same value does not mark the drawing changed.
+   Angle degrees are 0 through 359.9. angbase_deg accepts any finite angle and wraps it. */
+int ucad_units_set_lunits(UcadDrawing *drawing, int value);
+int ucad_units_set_luprec(UcadDrawing *drawing, int value);
+int ucad_units_set_aunits(UcadDrawing *drawing, int value);
+int ucad_units_set_auprec(UcadDrawing *drawing, int value);
+int ucad_units_set_insunits(UcadDrawing *drawing, int value);
+int ucad_units_set_lighting(UcadDrawing *drawing, int value);
+int ucad_units_set_angdir(UcadDrawing *drawing, int clockwise);
+int ucad_units_set_angle_deg(UcadDrawing *drawing, double degrees);
+int ucad_units_set_angbase_deg(UcadDrawing *drawing, double degrees);
+void ucad_units_angle_text(double angbase, char *out, size_t out_n);
+int ucad_units_choice_count(int menu);
+void ucad_units_choice_text(int menu, int type, int choice, char *out, size_t out_n);
+int ucad_units_choice_selected(const UcadDrawing *drawing, int menu);
+int ucad_units_apply_choice(UcadDrawing *drawing, int menu, int choice);
+void ucad_units_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
                        double from_x, double from_y, int have_from, double x, double y, UcadSnap *out);
 

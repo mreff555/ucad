@@ -91,6 +91,11 @@ typedef struct Scratch {
     int have_weight;
     int weight;
     double ltscale;
+    /* UCAD xdata on a LINE: the label, then along, side, and height. */
+    int xdata;
+    int xdata_n;
+    int have_label;
+    char label[256];
 } Scratch;
 
 typedef struct Xform {
@@ -301,6 +306,443 @@ void ucad_drawing_init(UcadDrawing *drawing)
     drawing->ltscale = 1.0;
     drawing->dimtxt = 0.18;
     drawing->dimscale = 1.0;
+    drawing->lunits = 2;
+    drawing->luprec = 4;
+}
+
+static int units_set_int(UcadDrawing *drawing, int *field, int value, int lo, int hi)
+{
+    if (!drawing || !field || value < lo || value > hi) {
+        return 0;
+    }
+    if (*field == value) {
+        return 1;
+    }
+    *field = value;
+    drawing->modified = 1;
+    return 1;
+}
+
+static double units_degrees(double radians)
+{
+    double deg = radians * (180.0 / k_pi);
+    deg = fmod(deg, 360.0);
+    if (deg < 0.0) {
+        deg += 360.0;
+    }
+    if (!(deg < 360.0)) {
+        deg = 0.0;
+    }
+    return deg;
+}
+
+static int units_base_index(double radians)
+{
+    double deg = units_degrees(radians);
+    static const double marks[] = {0.0, 90.0, 180.0, 270.0};
+    for (int i = 0; i < 4; i++) {
+        double delta = fabs(deg - marks[i]);
+        if (delta < 1e-3 || fabs(delta - 360.0) < 1e-3) {
+            return i;
+        }
+    }
+    return 4;
+}
+
+int ucad_units_set_lunits(UcadDrawing *drawing, int value)
+{
+    return units_set_int(drawing, drawing ? &drawing->lunits : NULL, value, 1, 5);
+}
+
+int ucad_units_set_luprec(UcadDrawing *drawing, int value)
+{
+    return units_set_int(drawing, drawing ? &drawing->luprec : NULL, value, 0, 8);
+}
+
+int ucad_units_set_aunits(UcadDrawing *drawing, int value)
+{
+    return units_set_int(drawing, drawing ? &drawing->aunits : NULL, value, 0, 4);
+}
+
+int ucad_units_set_auprec(UcadDrawing *drawing, int value)
+{
+    return units_set_int(drawing, drawing ? &drawing->auprec : NULL, value, 0, 8);
+}
+
+int ucad_units_set_insunits(UcadDrawing *drawing, int value)
+{
+    return units_set_int(drawing, drawing ? &drawing->insunits : NULL, value, 0, 21);
+}
+
+int ucad_units_set_lighting(UcadDrawing *drawing, int value)
+{
+    return units_set_int(drawing, drawing ? &drawing->lightingunits : NULL, value, 0, 2);
+}
+
+int ucad_units_set_angdir(UcadDrawing *drawing, int clockwise)
+{
+    return units_set_int(drawing, drawing ? &drawing->angdir : NULL, clockwise ? 1 : 0, 0, 1);
+}
+
+int ucad_units_set_angle_deg(UcadDrawing *drawing, double degrees)
+{
+    if (!drawing || !isfinite(degrees) || degrees < 0.0 || degrees > 359.9) {
+        return 0;
+    }
+    double current = units_degrees(drawing->angbase);
+    if (fabs(current - degrees) < 1e-4 || fabs(current - degrees - 360.0) < 1e-4) {
+        return 1;
+    }
+    drawing->angbase = degrees * (k_pi / 180.0);
+    drawing->modified = 1;
+    return 1;
+}
+
+int ucad_units_set_angbase_deg(UcadDrawing *drawing, double degrees)
+{
+    if (!drawing || !isfinite(degrees)) {
+        return 0;
+    }
+    degrees = fmod(degrees, 360.0);
+    if (degrees < 0.0) {
+        degrees += 360.0;
+    }
+    if (!(degrees < 359.95)) {
+        degrees = 0.0;
+    } else if (degrees > 359.9) {
+        degrees = 359.9;
+    }
+    return ucad_units_set_angle_deg(drawing, degrees);
+}
+
+void ucad_units_angle_text(double angbase, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    double deg = units_degrees(angbase);
+    if (deg > 359.9) {
+        deg = 0.0;
+    }
+    snprintf(out, out_n, "%.1f", deg);
+}
+
+static void units_copy(char *out, size_t out_n, const char *text)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    snprintf(out, out_n, "%s", text ? text : "");
+}
+
+static void units_places(char *out, size_t out_n, const char *head, int places, const char *tail)
+{
+    char body[64];
+    int len = snprintf(body, sizeof body, "%s0", head ? head : "");
+    if (places > 0 && len > 0 && (size_t)len + (size_t)places + 1 < sizeof body) {
+        body[len++] = '.';
+        for (int i = 0; i < places; i++) {
+            body[len++] = '0';
+        }
+        body[len] = 0;
+    }
+    snprintf(out, out_n, "%s%s", body, tail ? tail : "");
+}
+
+static void units_dms(char *out, size_t out_n, int places)
+{
+    if (places <= 0) {
+        units_copy(out, out_n, "0d");
+    } else if (places == 1) {
+        units_copy(out, out_n, "0d00'");
+    } else if (places == 2) {
+        units_copy(out, out_n, "0d00'00\"");
+    } else {
+        char frac[32];
+        frac[0] = '.';
+        int n = places - 2;
+        if (n > 16) {
+            n = 16;
+        }
+        for (int i = 0; i < n; i++) {
+            frac[i + 1] = '0';
+        }
+        frac[n + 1] = 0;
+        snprintf(out, out_n, "0d00'00%s\"", frac);
+    }
+}
+
+static const int k_ltype_order[] = {4, 2, 3, 5, 1};
+static const char *k_ltype_name[] = {"Architectural", "Decimal", "Engineering", "Fractional", "Scientific"};
+static const char *k_angle_name[] = {"Decimal Degrees", "Deg/Min/Sec", "Grads", "Radians", "Surveyor's Units"};
+static const char *k_base_name[] = {"East", "North", "West", "South", "Custom"};
+static const char *k_light_name[] = {"Generic", "Foot-Candles", "Lux"};
+static const int k_ins_order[] = {0, 1, 2, 21, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+_Static_assert(sizeof k_ins_order / sizeof k_ins_order[0] == 22, "insertion scale order");
+static const char *k_ins_name[] = {
+    "Unitless",        "Inches",     "Feet",         "Miles",        "Millimeters", "Centimeters",
+    "Meters",          "Kilometers", "Microinches",  "Mils",         "Yards",       "Angstroms",
+    "Nanometers",      "Microns",    "Decimeters",   "Decameters",   "Hectometers", "Gigameters",
+    "Astronomical Units", "Light Years", "Parsecs",  "US Survey Feet"};
+_Static_assert(sizeof k_ins_name / sizeof k_ins_name[0] == 22, "insertion scale names");
+
+static const char *units_ltype_name(int lunits)
+{
+    switch (lunits) {
+    case 1:
+        return "Scientific";
+    case 3:
+        return "Engineering";
+    case 4:
+        return "Architectural";
+    case 5:
+        return "Fractional";
+    default:
+        return "Decimal";
+    }
+}
+
+static void units_linear_prec(int lunits, int places, char *out, size_t out_n)
+{
+    if (places < 0) {
+        places = 0;
+    }
+    if (places > 8) {
+        places = 8;
+    }
+    if (lunits == 4) {
+        if (places <= 0) {
+            units_copy(out, out_n, "0'-0\"");
+        } else {
+            snprintf(out, out_n, "0'-0 1/%d\"", 1 << places);
+        }
+        return;
+    }
+    if (lunits == 5) {
+        if (places <= 0) {
+            units_copy(out, out_n, "0");
+        } else {
+            snprintf(out, out_n, "0 1/%d", 1 << places);
+        }
+        return;
+    }
+    if (lunits == 3) {
+        if (places <= 0) {
+            units_copy(out, out_n, "0'-0\"");
+        } else {
+            units_places(out, out_n, "0'-0", places, "\"");
+        }
+        return;
+    }
+    if (lunits == 1) {
+        units_places(out, out_n, "", places, "E+01");
+        return;
+    }
+    units_places(out, out_n, "", places, "");
+}
+
+static void units_angle_prec(int aunits, int places, char *out, size_t out_n)
+{
+    if (places < 0) {
+        places = 0;
+    }
+    if (places > 8) {
+        places = 8;
+    }
+    if (aunits == 1) {
+        units_dms(out, out_n, places);
+        return;
+    }
+    if (aunits == 4) {
+        char dms[48];
+        units_dms(dms, sizeof dms, places);
+        snprintf(out, out_n, "N %s E", dms);
+        return;
+    }
+    if (aunits == 2) {
+        units_places(out, out_n, "", places, "g");
+        return;
+    }
+    if (aunits == 3) {
+        units_places(out, out_n, "", places, "r");
+        return;
+    }
+    units_places(out, out_n, "", places, "");
+}
+
+int ucad_units_choice_count(int menu)
+{
+    if (menu == UCAD_UNITS_MENU_LTYPE || menu == UCAD_UNITS_MENU_ATYPE || menu == UCAD_UNITS_MENU_BASE) {
+        return 5;
+    }
+    if (menu == UCAD_UNITS_MENU_LPREC || menu == UCAD_UNITS_MENU_APREC) {
+        return 9;
+    }
+    if (menu == UCAD_UNITS_MENU_INS) {
+        return 22;
+    }
+    if (menu == UCAD_UNITS_MENU_LIGHT) {
+        return 3;
+    }
+    return 0;
+}
+
+void ucad_units_choice_text(int menu, int type, int choice, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    out[0] = 0;
+    if (menu == UCAD_UNITS_MENU_LTYPE && choice >= 0 && choice < 5) {
+        units_copy(out, out_n, k_ltype_name[choice]);
+        return;
+    }
+    if (menu == UCAD_UNITS_MENU_LPREC && choice >= 0 && choice <= 8) {
+        units_linear_prec(type >= 1 && type <= 5 ? type : 2, choice, out, out_n);
+        return;
+    }
+    if (menu == UCAD_UNITS_MENU_ATYPE && choice >= 0 && choice < 5) {
+        units_copy(out, out_n, k_angle_name[choice]);
+        return;
+    }
+    if (menu == UCAD_UNITS_MENU_APREC && choice >= 0 && choice <= 8) {
+        units_angle_prec(type >= 0 && type <= 4 ? type : 0, choice, out, out_n);
+        return;
+    }
+    if (menu == UCAD_UNITS_MENU_INS && choice >= 0 && choice < 22) {
+        int code = k_ins_order[choice];
+        units_copy(out, out_n, k_ins_name[code]);
+        return;
+    }
+    if (menu == UCAD_UNITS_MENU_BASE && choice >= 0 && choice < 5) {
+        units_copy(out, out_n, k_base_name[choice]);
+        return;
+    }
+    if (menu == UCAD_UNITS_MENU_LIGHT && choice >= 0 && choice < 3) {
+        units_copy(out, out_n, k_light_name[choice]);
+    }
+}
+
+int ucad_units_choice_selected(const UcadDrawing *drawing, int menu)
+{
+    int lunits = drawing ? drawing->lunits : 2;
+    int luprec = drawing ? drawing->luprec : 4;
+    int aunits = drawing ? drawing->aunits : 0;
+    int auprec = drawing ? drawing->auprec : 0;
+    int insunits = drawing ? drawing->insunits : 0;
+    int light = drawing ? drawing->lightingunits : 0;
+    if (menu == UCAD_UNITS_MENU_LTYPE) {
+        for (int i = 0; i < 5; i++) {
+            if (k_ltype_order[i] == lunits) {
+                return i;
+            }
+        }
+        return 1;
+    }
+    if (menu == UCAD_UNITS_MENU_LPREC) {
+        return luprec >= 0 && luprec <= 8 ? luprec : 4;
+    }
+    if (menu == UCAD_UNITS_MENU_ATYPE) {
+        return aunits >= 0 && aunits <= 4 ? aunits : 0;
+    }
+    if (menu == UCAD_UNITS_MENU_APREC) {
+        return auprec >= 0 && auprec <= 8 ? auprec : 0;
+    }
+    if (menu == UCAD_UNITS_MENU_INS) {
+        for (int i = 0; i < 22; i++) {
+            if (k_ins_order[i] == insunits) {
+                return i;
+            }
+        }
+        return 0;
+    }
+    if (menu == UCAD_UNITS_MENU_BASE) {
+        return units_base_index(drawing ? drawing->angbase : 0.0);
+    }
+    if (menu == UCAD_UNITS_MENU_LIGHT) {
+        return light >= 0 && light <= 2 ? light : 0;
+    }
+    return 0;
+}
+
+int ucad_units_apply_choice(UcadDrawing *drawing, int menu, int choice)
+{
+    if (!drawing) {
+        return 0;
+    }
+    if (menu == UCAD_UNITS_MENU_LTYPE) {
+        if (choice < 0 || choice >= 5) {
+            return 0;
+        }
+        return ucad_units_set_lunits(drawing, k_ltype_order[choice]);
+    }
+    if (menu == UCAD_UNITS_MENU_LPREC) {
+        return ucad_units_set_luprec(drawing, choice);
+    }
+    if (menu == UCAD_UNITS_MENU_ATYPE) {
+        return ucad_units_set_aunits(drawing, choice);
+    }
+    if (menu == UCAD_UNITS_MENU_APREC) {
+        return ucad_units_set_auprec(drawing, choice);
+    }
+    if (menu == UCAD_UNITS_MENU_INS) {
+        if (choice < 0 || choice >= 22) {
+            return 0;
+        }
+        return ucad_units_set_insunits(drawing, k_ins_order[choice]);
+    }
+    if (menu == UCAD_UNITS_MENU_BASE) {
+        static const double degrees[] = {0.0, 90.0, 180.0, 270.0};
+        if (choice < 0 || choice > 4) {
+            return 0;
+        }
+        if (choice == 4) {
+            return 1;
+        }
+        return ucad_units_set_angle_deg(drawing, degrees[choice]);
+    }
+    if (menu == UCAD_UNITS_MENU_LIGHT) {
+        return ucad_units_set_lighting(drawing, choice);
+    }
+    return 0;
+}
+
+void ucad_units_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    out[0] = 0;
+    int lunits = drawing && drawing->lunits >= 1 && drawing->lunits <= 5 ? drawing->lunits : 2;
+    int luprec = drawing && drawing->luprec >= 0 && drawing->luprec <= 8 ? drawing->luprec : 4;
+    int aunits = drawing && drawing->aunits >= 0 && drawing->aunits <= 4 ? drawing->aunits : 0;
+    int auprec = drawing && drawing->auprec >= 0 && drawing->auprec <= 8 ? drawing->auprec : 0;
+    int insunits = drawing ? drawing->insunits : 0;
+    int light = drawing ? drawing->lightingunits : 0;
+    if (kind == UCAD_UNITS_LTYPE) {
+        units_copy(out, out_n, units_ltype_name(lunits));
+    } else if (kind == UCAD_UNITS_LPREC) {
+        units_linear_prec(lunits, luprec, out, out_n);
+    } else if (kind == UCAD_UNITS_ATYPE) {
+        units_copy(out, out_n, k_angle_name[aunits]);
+    } else if (kind == UCAD_UNITS_APREC) {
+        units_angle_prec(aunits, auprec, out, out_n);
+    } else if (kind == UCAD_UNITS_INSUNITS) {
+        if (insunits >= 0 && insunits <= 21) {
+            units_copy(out, out_n, k_ins_name[insunits]);
+        } else {
+            snprintf(out, out_n, "%d", insunits);
+        }
+    } else if (kind == UCAD_UNITS_BASE) {
+        units_copy(out, out_n, k_base_name[units_base_index(drawing ? drawing->angbase : 0.0)]);
+    } else if (kind == UCAD_UNITS_CUSTOM) {
+        ucad_units_angle_text(drawing ? drawing->angbase : 0.0, out, out_n);
+    } else if (kind == UCAD_UNITS_LIGHTING) {
+        if (light < 0 || light > 2) {
+            light = 0;
+        }
+        units_copy(out, out_n, k_light_name[light]);
+    }
 }
 
 void ucad_drawing_free(UcadDrawing *drawing)
@@ -739,6 +1181,376 @@ static int find_ltype(const UcadDrawing *drawing, const char *name)
     return -1;
 }
 
+static int push_scalar(UcadDrawing *drawing, double value)
+{
+    if (!drawing ||
+        !grow_to((void **)&drawing->scalars, &drawing->scalar_cap, drawing->scalar_count + 1, DXF_MAX_SCALARS,
+                 sizeof(double))) {
+        return 0;
+    }
+    drawing->scalars[drawing->scalar_count++] = value;
+    return 1;
+}
+
+/* Create the pattern when the drawing does not already have that name. */
+static int ensure_ltype(UcadDrawing *drawing, const char *name, const double *dash, int ndash)
+{
+    int found = find_ltype(drawing, name);
+    if (found >= 0) {
+        return found;
+    }
+    int saved = drawing->scalar_count;
+    int dash0 = saved;
+    for (int i = 0; i < ndash; i++) {
+        if (!push_scalar(drawing, dash[i])) {
+            drawing->scalar_count = saved;
+            return -1;
+        }
+    }
+    if (!grow_to((void **)&drawing->ltypes, &drawing->ltype_cap, drawing->ltype_count + 1, DXF_MAX_LTYPES,
+                 sizeof(UcadLtype))) {
+        drawing->scalar_count = saved;
+        return -1;
+    }
+    UcadLtype *ltype = &drawing->ltypes[drawing->ltype_count];
+    memset(ltype, 0, sizeof *ltype);
+    copy_str(ltype->name, sizeof ltype->name, name);
+    ltype->dash0 = dash0;
+    ltype->ndash = ndash;
+    return drawing->ltype_count++;
+}
+
+static int ltype_alias(const char *name)
+{
+    if (!name || !name[0]) {
+        return -1;
+    }
+    if (same_text(name, "CONTINUOUS") || same_text(name, "SOLID") || same_text(name, "CONT")) {
+        return 0;
+    }
+    if (same_text(name, "DASHED") || same_text(name, "DASH")) {
+        return 1;
+    }
+    if (same_text(name, "DOT") || same_text(name, "DOTTED")) {
+        return 2;
+    }
+    return 3;
+}
+
+static int layer_is_continuous(const UcadLayer *layer)
+{
+    if (!layer || layer->ltype >= 0) {
+        return 0;
+    }
+    return !layer->ltype_name[0] || same_text(layer->ltype_name, "CONTINUOUS") ||
+           same_text(layer->ltype_name, "BYLAYER");
+}
+
+static const int k_lineweights[] = {0,   5,   9,   13,  15,  18,  20,  25,  30,  35,  40,  50,
+                                    53,  60,  70,  80,  90,  100, 106, 120, 140, 158, 200, 211};
+
+static int lineweight_known(int hundredths)
+{
+    if (hundredths == -3) {
+        return 1;
+    }
+    for (int i = 0; i < (int)(sizeof k_lineweights / sizeof k_lineweights[0]); i++) {
+        if (k_lineweights[i] == hundredths) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int ltype_builtin_name(const char *name)
+{
+    return !name || !name[0] || same_text(name, "CONTINUOUS") || same_text(name, "DASHED") || same_text(name, "DOT") ||
+           same_text(name, "BYLAYER") || same_text(name, "BYBLOCK");
+}
+
+static void pretty_ltype(const char *raw, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    if (!raw || !raw[0] || same_text(raw, "CONTINUOUS") || same_text(raw, "BYLAYER") || same_text(raw, "BYBLOCK")) {
+        snprintf(out, out_n, "Continuous");
+        return;
+    }
+    if (same_text(raw, "DASHED")) {
+        snprintf(out, out_n, "Dashed");
+        return;
+    }
+    if (same_text(raw, "DOT")) {
+        snprintf(out, out_n, "Dotted");
+        return;
+    }
+    copy_str(out, out_n, raw);
+}
+
+static int layer_ltype_raw(const UcadDrawing *drawing, int index, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        copy_str(out, out_n, "CONTINUOUS");
+        return 1;
+    }
+    const UcadLayer *layer = &drawing->layers[index];
+    if (layer->ltype >= 0 && layer->ltype < drawing->ltype_count && drawing->ltypes &&
+        drawing->ltypes[layer->ltype].name[0]) {
+        copy_str(out, out_n, drawing->ltypes[layer->ltype].name);
+        return 1;
+    }
+    if (layer->ltype_name[0] && !same_text(layer->ltype_name, "CONTINUOUS") &&
+        !same_text(layer->ltype_name, "BYLAYER") && !same_text(layer->ltype_name, "BYBLOCK")) {
+        copy_str(out, out_n, layer->ltype_name);
+        return 1;
+    }
+    copy_str(out, out_n, "CONTINUOUS");
+    return 1;
+}
+
+static int ltype_choice_raw(const UcadDrawing *drawing, int choice, char *out, size_t out_n)
+{
+    if (!out || out_n == 0 || choice < 0) {
+        return 0;
+    }
+    if (choice == 0) {
+        copy_str(out, out_n, "CONTINUOUS");
+        return 1;
+    }
+    if (choice == 1) {
+        copy_str(out, out_n, "DASHED");
+        return 1;
+    }
+    if (choice == 2) {
+        copy_str(out, out_n, "DOT");
+        return 1;
+    }
+    int extra = choice - 3;
+    if (!drawing || !drawing->ltypes) {
+        return 0;
+    }
+    for (int i = 0; i < drawing->ltype_count; i++) {
+        const char *name = drawing->ltypes[i].name;
+        if (ltype_builtin_name(name)) {
+            continue;
+        }
+        if (extra == 0) {
+            copy_str(out, out_n, name);
+            return 1;
+        }
+        extra--;
+    }
+    return 0;
+}
+
+int ucad_layer_set_ltype(UcadDrawing *drawing, int index, const char *name)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return 0;
+    }
+    int alias = ltype_alias(name);
+    if (alias < 0) {
+        return 0;
+    }
+    UcadLayer *layer = &drawing->layers[index];
+    if (alias == 0) {
+        if (layer_is_continuous(layer)) {
+            return 1;
+        }
+        layer->ltype = -1;
+        layer->ltype_name[0] = 0;
+        drawing->modified = 1;
+        return 1;
+    }
+    const char *stored = alias == 1 ? "DASHED" : "DOT";
+    if (alias == 3) {
+        int found = find_ltype(drawing, name);
+        if (found < 0 || !drawing->ltypes) {
+            return 0;
+        }
+        stored = drawing->ltypes[found].name;
+        if (layer->ltype == found && same_text(layer->ltype_name, stored)) {
+            return 1;
+        }
+        layer->ltype = found;
+        copy_str(layer->ltype_name, sizeof layer->ltype_name, stored);
+        drawing->modified = 1;
+        return 1;
+    }
+    /* AutoCAD acad.lin: DASHED is 0.5 on, 0.25 off. DOT is a point, then a 0.25 gap. */
+    const double dashed_pat[2] = {0.5, -0.25};
+    const double dotted_pat[2] = {0.0, -0.25};
+    int at = ensure_ltype(drawing, stored, alias == 1 ? dashed_pat : dotted_pat, 2);
+    if (at < 0) {
+        return 0;
+    }
+    if (layer->ltype == at && same_text(layer->ltype_name, stored)) {
+        return 1;
+    }
+    layer->ltype = at;
+    copy_str(layer->ltype_name, sizeof layer->ltype_name, stored);
+    drawing->modified = 1;
+    return 1;
+}
+
+int ucad_layer_set_lineweight(UcadDrawing *drawing, int index, int hundredths)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count || !lineweight_known(hundredths)) {
+        return 0;
+    }
+    if (drawing->layers[index].lineweight == hundredths) {
+        return 1;
+    }
+    drawing->layers[index].lineweight = hundredths;
+    drawing->modified = 1;
+    return 1;
+}
+
+void ucad_layer_ltype_text(const UcadDrawing *drawing, int index, char *out, size_t out_n)
+{
+    char raw[256];
+    layer_ltype_raw(drawing, index, raw, sizeof raw);
+    pretty_ltype(raw, out, out_n);
+}
+
+void ucad_lineweight_text(int hundredths, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    if (hundredths < 0) {
+        snprintf(out, out_n, "Default");
+        return;
+    }
+    snprintf(out, out_n, "%.2f mm", (double)hundredths / 100.0);
+}
+
+int ucad_ltype_choice_count(const UcadDrawing *drawing)
+{
+    int extra = 0;
+    if (drawing && drawing->ltypes) {
+        for (int i = 0; i < drawing->ltype_count; i++) {
+            if (!ltype_builtin_name(drawing->ltypes[i].name)) {
+                extra++;
+            }
+        }
+    }
+    return 3 + extra;
+}
+
+void ucad_ltype_choice_text(const UcadDrawing *drawing, int choice, char *out, size_t out_n)
+{
+    char raw[256];
+    if (!ltype_choice_raw(drawing, choice, raw, sizeof raw)) {
+        if (out && out_n) {
+            out[0] = 0;
+        }
+        return;
+    }
+    pretty_ltype(raw, out, out_n);
+}
+
+int ucad_ltype_choice_selected(const UcadDrawing *drawing, int index)
+{
+    char raw[256];
+    layer_ltype_raw(drawing, index, raw, sizeof raw);
+    int count = ucad_ltype_choice_count(drawing);
+    for (int i = 0; i < count; i++) {
+        char choice[256];
+        if (ltype_choice_raw(drawing, i, choice, sizeof choice) && same_text(raw, choice)) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+int ucad_layer_apply_ltype_choice(UcadDrawing *drawing, int index, int choice)
+{
+    char raw[256];
+    if (!ltype_choice_raw(drawing, choice, raw, sizeof raw)) {
+        return 0;
+    }
+    return ucad_layer_set_ltype(drawing, index, raw);
+}
+
+static int lineweight_choice_value(const UcadDrawing *drawing, int index, int choice)
+{
+    int standard = (int)(sizeof k_lineweights / sizeof k_lineweights[0]);
+    if (choice < 0) {
+        return -9999;
+    }
+    if (choice == 0) {
+        return -3;
+    }
+    if (choice <= standard) {
+        return k_lineweights[choice - 1];
+    }
+    if (drawing && drawing->layers && index >= 0 && index < drawing->layer_count && choice == standard + 1) {
+        int weight = drawing->layers[index].lineweight;
+        if (!lineweight_known(weight)) {
+            return weight;
+        }
+    }
+    return -9999;
+}
+
+int ucad_lineweight_choice_count(const UcadDrawing *drawing, int index)
+{
+    int count = 1 + (int)(sizeof k_lineweights / sizeof k_lineweights[0]);
+    if (drawing && drawing->layers && index >= 0 && index < drawing->layer_count &&
+        !lineweight_known(drawing->layers[index].lineweight)) {
+        count++;
+    }
+    return count;
+}
+
+void ucad_lineweight_choice_text(const UcadDrawing *drawing, int index, int choice, char *out, size_t out_n)
+{
+    int value = lineweight_choice_value(drawing, index, choice);
+    if (value == -9999) {
+        if (out && out_n) {
+            out[0] = 0;
+        }
+        return;
+    }
+    ucad_lineweight_text(value, out, out_n);
+}
+
+int ucad_lineweight_choice_selected(const UcadDrawing *drawing, int index)
+{
+    int weight = -3;
+    if (drawing && drawing->layers && index >= 0 && index < drawing->layer_count) {
+        weight = drawing->layers[index].lineweight;
+    }
+    int count = ucad_lineweight_choice_count(drawing, index);
+    for (int i = 0; i < count; i++) {
+        if (lineweight_choice_value(drawing, index, i) == weight) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+int ucad_layer_apply_lineweight_choice(UcadDrawing *drawing, int index, int choice)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return 0;
+    }
+    int value = lineweight_choice_value(drawing, index, choice);
+    if (value == -9999) {
+        return 0;
+    }
+    if (drawing->layers[index].lineweight == value) {
+        return 1;
+    }
+    return ucad_layer_set_lineweight(drawing, index, value);
+}
+
 static int find_style(const UcadDrawing *drawing, const char *name)
 {
     if (!drawing || !name || !name[0]) {
@@ -860,20 +1672,31 @@ static int add_scalar(DxfIn *in, UcadDrawing *drawing, double value)
     return 1;
 }
 
-static int intern(DxfIn *in, UcadDrawing *drawing, const char *text)
+static int intern_text(UcadDrawing *drawing, const char *text)
 {
+    if (!drawing) {
+        return -1;
+    }
     if (!text) {
         text = "";
     }
     int bytes = (int)strlen(text) + 1;
     if (!grow_to((void **)&drawing->strings, &drawing->string_cap, drawing->string_len + bytes, DXF_MAX_STRINGS,
                  1)) {
-        in->oom = 1;
         return -1;
     }
     int at = drawing->string_len;
     memcpy(drawing->strings + at, text, (size_t)bytes);
     drawing->string_len += bytes;
+    return at;
+}
+
+static int intern(DxfIn *in, UcadDrawing *drawing, const char *text)
+{
+    int at = intern_text(drawing, text);
+    if (at < 0 && in) {
+        in->oom = 1;
+    }
     return at;
 }
 
@@ -1040,6 +1863,43 @@ static void mtext_append(char *dst, int *len, int cap, const char *src)
 static int take_group(DxfIn *in, UcadDrawing *drawing, Scratch *scratch, int kind)
 {
     int code = in->code;
+    if (code == 1001) {
+        scratch->xdata = same_text(in->value, "UCAD");
+        scratch->xdata_n = 0;
+        if (scratch->xdata) {
+            scratch->have_label = 0;
+            scratch->label[0] = 0;
+        }
+        return 1;
+    }
+    if (code == 1000 && scratch->xdata) {
+        int n = 0;
+        const char *src = in->value;
+        for (int i = 0; src[i] && n < 255; i++) {
+            char ch = src[i];
+            if (ch == '\n' || ch == '\r') {
+                continue;
+            }
+            scratch->label[n++] = ch;
+        }
+        scratch->label[n] = 0;
+        scratch->have_label = scratch->label[0] != 0;
+        return 1;
+    }
+    if (code == 1040 && scratch->xdata) {
+        double value = num(in->value);
+        if (scratch->xdata_n == 0) {
+            scratch->u3 = value;
+        } else if (scratch->xdata_n == 1) {
+            scratch->u4 = value;
+        } else if (scratch->xdata_n == 2) {
+            scratch->u2 = value;
+        }
+        if (scratch->xdata_n < 3) {
+            scratch->xdata_n++;
+        }
+        return 1;
+    }
     if (code == 8) {
         scratch->layer = layer_index(in, drawing, in->value);
         return !in->oom;
@@ -1371,6 +2231,26 @@ static int commit_entity(DxfIn *in, UcadDrawing *drawing, Scratch *scratch, int 
         entity->u0 = scratch->u0;
         entity->u1 = scratch->u1;
         entity->u2 = scratch->have_sy ? scratch->u2 : 0.0;
+    } else if (kind == READ_LINE && scratch->have_label && scratch->label[0]) {
+        entity->text0 = intern(in, drawing, scratch->label);
+        if (entity->text0 < 0) {
+            return 0;
+        }
+        if (scratch->xdata_n < 1 || !isfinite(entity->u3)) {
+            entity->u3 = 0.5;
+        }
+        if (entity->u3 < 0.0) {
+            entity->u3 = 0.0;
+        }
+        if (entity->u3 > 1.0) {
+            entity->u3 = 1.0;
+        }
+        if (scratch->xdata_n < 2 || !isfinite(entity->u4)) {
+            entity->u4 = 0.0;
+        }
+        if (scratch->xdata_n < 3 || !(entity->u2 > 0.0) || !isfinite(entity->u2)) {
+            entity->u2 = 1.0;
+        }
     }
     return 1;
 }
@@ -3695,6 +4575,38 @@ static int parse_header(DxfIn *in, UcadDrawing *drawing)
             drawing->dimscale = num(in->value);
         } else if (same_text(name, "$INSUNITS") && in->code == 70) {
             drawing->insunits = atoi(in->value);
+        } else if (same_text(name, "$LUNITS") && in->code == 70) {
+            int value = atoi(in->value);
+            if (value >= 1 && value <= 5) {
+                drawing->lunits = value;
+            }
+        } else if (same_text(name, "$LUPREC") && in->code == 70) {
+            int value = atoi(in->value);
+            if (value >= 0 && value <= 8) {
+                drawing->luprec = value;
+            }
+        } else if (same_text(name, "$AUNITS") && in->code == 70) {
+            int value = atoi(in->value);
+            if (value >= 0 && value <= 4) {
+                drawing->aunits = value;
+            }
+        } else if (same_text(name, "$AUPREC") && in->code == 70) {
+            int value = atoi(in->value);
+            if (value >= 0 && value <= 8) {
+                drawing->auprec = value;
+            }
+        } else if (same_text(name, "$ANGBASE") && in->code == 50) {
+            double radians = num(in->value);
+            if (isfinite(radians)) {
+                drawing->angbase = radians;
+            }
+        } else if (same_text(name, "$ANGDIR") && in->code == 70) {
+            drawing->angdir = atoi(in->value) != 0;
+        } else if (same_text(name, "$LIGHTINGUNITS") && in->code == 70) {
+            int value = atoi(in->value);
+            if (value >= 0 && value <= 2) {
+                drawing->lightingunits = value;
+            }
         } else if (same_text(name, "$CLAYER") && in->code == 8) {
             copy_str(in->clayer, sizeof in->clayer, in->value);
         }
@@ -4515,6 +5427,388 @@ static int layer_hidden(const UcadDrawing *drawing, int layer)
         return 0;
     }
     return drawing->layers[layer].off || drawing->layers[layer].frozen;
+}
+
+static int label_axes(const UcadEntity *entity, double *x0, double *y0, double *dx, double *dy, double *nx,
+                      double *ny, double *len)
+{
+    double ax = 0.0;
+    double ay = 0.0;
+    double bx = 0.0;
+    double by = 0.0;
+    map_ocs(entity, entity->x, entity->y, entity->z, &ax, &ay);
+    map_ocs(entity, entity->x2, entity->y2, entity->z2, &bx, &by);
+    double vx = bx - ax;
+    double vy = by - ay;
+    double length = hypot(vx, vy);
+    if (!(length > 1.0e-12)) {
+        return 0;
+    }
+    *x0 = ax;
+    *y0 = ay;
+    *dx = vx / length;
+    *dy = vy / length;
+    /* Left of the direction of travel. */
+    *nx = -(*dy);
+    *ny = *dx;
+    *len = length;
+    return 1;
+}
+
+/* The readable baseline is travel, flipped so it does not run left or straight down. */
+static int label_flipped(double dx, double dy)
+{
+    return dx < -1.0e-12 || (fabs(dx) <= 1.0e-12 && dy < 0.0);
+}
+
+static double label_angle(double dx, double dy)
+{
+    double bx = dx;
+    double by = dy;
+    if (label_flipped(dx, dy)) {
+        bx = -bx;
+        by = -by;
+    }
+    return atan2(by, bx);
+}
+
+/* Middle alignment sits on the anchor, so the gap is half the height plus a quarter. */
+static double label_clearance(double height)
+{
+    return 0.75 * height;
+}
+
+/* Positive side is left of travel. The sign puts that gap on the readable side. */
+static double label_default_side(double dx, double dy, double height)
+{
+    double clearance = label_clearance(height);
+    return label_flipped(dx, dy) ? -clearance : clearance;
+}
+
+static double label_default_height(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (drawing && entity && drawing->styles && entity->style >= 0 && entity->style < drawing->style_count) {
+        double height = drawing->styles[entity->style].height;
+        if (height > 0.0 && isfinite(height)) {
+            return height;
+        }
+    }
+    if (drawing && drawing->styles) {
+        for (int i = 0; i < drawing->style_count; i++) {
+            double height = drawing->styles[i].height;
+            if (same_text(drawing->styles[i].name, "STANDARD") && height > 0.0 && isfinite(height)) {
+                return height;
+            }
+        }
+    }
+    return 1.0;
+}
+
+static int clean_label(const char *text, char *out)
+{
+    out[0] = 0;
+    if (!text) {
+        return 0;
+    }
+    int n = 0;
+    for (const char *p = text; *p && n < 255; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\n' || ch == '\r') {
+            continue;
+        }
+        out[n++] = (char)ch;
+    }
+    out[n] = 0;
+    return n > 0;
+}
+
+static int label_geom(const UcadDrawing *drawing, const UcadEntity *entity, double *x, double *y, double *angle,
+                      double *width, double *height)
+{
+    if (!drawing || !entity || entity->kind != UCAD_ENT_LINE || entity->block_owned) {
+        return 0;
+    }
+    const char *text = entity_string(drawing, entity->text0);
+    if (!text[0]) {
+        return 0;
+    }
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double nx = 0.0;
+    double ny = 0.0;
+    double len = 0.0;
+    if (!label_axes(entity, &x0, &y0, &dx, &dy, &nx, &ny, &len)) {
+        return 0;
+    }
+    double along = entity->u3;
+    double side = entity->u4;
+    if (!isfinite(along)) {
+        along = 0.5;
+    }
+    if (along < 0.0) {
+        along = 0.0;
+    }
+    if (along > 1.0) {
+        along = 1.0;
+    }
+    if (!isfinite(side)) {
+        side = 0.0;
+    }
+    double text_h = entity->u2 > 0.0 && isfinite(entity->u2) ? entity->u2 : label_default_height(drawing, entity);
+    double text_w = (double)ucad_text_width(text, 1.0f) * text_h / 8.0;
+    if (!(text_w > 0.0)) {
+        text_w = 0.6 * text_h * (double)strlen(text);
+    }
+    if (x) {
+        *x = x0 + along * dx * len + side * nx;
+    }
+    if (y) {
+        *y = y0 + along * dy * len + side * ny;
+    }
+    if (angle) {
+        *angle = label_angle(dx, dy);
+    }
+    if (width) {
+        *width = text_w;
+    }
+    if (height) {
+        *height = text_h;
+    }
+    return 1;
+}
+
+int ucad_line_label_set(UcadDrawing *drawing, int index, const char *text, double along, double side,
+                        double height)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return 0;
+    }
+    UcadEntity *entity = &drawing->entities[index];
+    if (entity->kind != UCAD_ENT_LINE || entity->block_owned) {
+        return 0;
+    }
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double nx = 0.0;
+    double ny = 0.0;
+    double len = 0.0;
+    if (!label_axes(entity, &x0, &y0, &dx, &dy, &nx, &ny, &len)) {
+        return 0;
+    }
+    char buf[256];
+    if (!clean_label(text, buf)) {
+        return 0;
+    }
+    if (!isfinite(along) || !isfinite(side) || !isfinite(height)) {
+        return 0;
+    }
+    if (along < 0.0) {
+        along = 0.0;
+    }
+    if (along > 1.0) {
+        along = 1.0;
+    }
+    if (!(height > 0.0)) {
+        height = label_default_height(drawing, entity);
+    }
+    const char *old = entity_string(drawing, entity->text0);
+    if (strcmp(old, buf) == 0 && fabs(entity->u3 - along) <= 1.0e-12 && fabs(entity->u4 - side) <= 1.0e-12 &&
+        fabs(entity->u2 - height) <= 1.0e-12) {
+        return 1;
+    }
+    int at = intern_text(drawing, buf);
+    if (at < 0) {
+        return 0;
+    }
+    entity->text0 = at;
+    entity->u3 = along;
+    entity->u4 = side;
+    entity->u2 = height;
+    drawing->modified = 1;
+    return 1;
+}
+
+double ucad_line_label_default_side(const UcadDrawing *drawing, int index, double height)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return 0.0;
+    }
+    const UcadEntity *entity = &drawing->entities[index];
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double nx = 0.0;
+    double ny = 0.0;
+    double len = 0.0;
+    if (!label_axes(entity, &x0, &y0, &dx, &dy, &nx, &ny, &len)) {
+        return 0.0;
+    }
+    (void)x0;
+    (void)y0;
+    (void)nx;
+    (void)ny;
+    (void)len;
+    if (!(height > 0.0) || !isfinite(height)) {
+        height = label_default_height(drawing, entity);
+    }
+    return label_default_side(dx, dy, height);
+}
+
+int ucad_line_label_geom(const UcadDrawing *drawing, int index, double *x, double *y, double *angle, double *width,
+                         double *height)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return 0;
+    }
+    return label_geom(drawing, &drawing->entities[index], x, y, angle, width, height);
+}
+
+int ucad_line_label_move(UcadDrawing *drawing, int index, double wx, double wy, double pixels_per_unit,
+                         double snap_px)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count || !isfinite(wx) || !isfinite(wy)) {
+        return 0;
+    }
+    UcadEntity *entity = &drawing->entities[index];
+    if (!label_geom(drawing, entity, NULL, NULL, NULL, NULL, NULL)) {
+        return 0;
+    }
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double nx = 0.0;
+    double ny = 0.0;
+    double len = 0.0;
+    if (!label_axes(entity, &x0, &y0, &dx, &dy, &nx, &ny, &len)) {
+        return 0;
+    }
+    double along = ((wx - x0) * dx + (wy - y0) * dy) / len;
+    double side = (wx - x0) * nx + (wy - y0) * ny;
+    if (along < 0.0) {
+        along = 0.0;
+    }
+    if (along > 1.0) {
+        along = 1.0;
+    }
+    double tol = 0.0;
+    if (isfinite(pixels_per_unit) && pixels_per_unit > 0.0 && isfinite(snap_px) && snap_px > 0.0) {
+        tol = snap_px / pixels_per_unit;
+    }
+    if (fabs(along - 0.5) * len <= tol) {
+        along = 0.5;
+    }
+    if (tol > 0.0) {
+        double text_h = entity->u2 > 0.0 && isfinite(entity->u2) ? entity->u2 : label_default_height(drawing, entity);
+        double clearance = label_clearance(text_h);
+        double targets[3] = {-clearance, 0.0, clearance};
+        double best = side;
+        double best_d = tol + 1.0;
+        for (int i = 0; i < 3; i++) {
+            double d = fabs(side - targets[i]);
+            if (d <= tol && d < best_d) {
+                best = targets[i];
+                best_d = d;
+            }
+        }
+        side = best;
+    }
+    if (fabs(entity->u3 - along) <= 1.0e-12 && fabs(entity->u4 - side) <= 1.0e-12) {
+        return 0;
+    }
+    entity->u3 = along;
+    entity->u4 = side;
+    drawing->modified = 1;
+    return 1;
+}
+
+static int label_skipped(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (!entity || entity->kind == UCAD_ENT_NONE || entity->block_owned) {
+        return 1;
+    }
+    return layer_hidden(drawing, entity->layer);
+}
+
+int ucad_line_label_at(const UcadDrawing *drawing, double wx, double wy, double pad)
+{
+    if (!drawing || !isfinite(wx) || !isfinite(wy)) {
+        return -1;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    int found = -1;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (label_skipped(drawing, entity)) {
+            continue;
+        }
+        double ax = 0.0;
+        double ay = 0.0;
+        double angle = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        if (!label_geom(drawing, entity, &ax, &ay, &angle, &width, &height)) {
+            continue;
+        }
+        double c = cos(angle);
+        double s = sin(angle);
+        double lx = c * (wx - ax) + s * (wy - ay);
+        double ly = -s * (wx - ax) + c * (wy - ay);
+        if (fabs(lx) <= width * 0.5 + pad && fabs(ly) <= height * 0.5 + pad) {
+            found = i;
+        }
+    }
+    return found;
+}
+
+int ucad_line_at(const UcadDrawing *drawing, double wx, double wy, double pad)
+{
+    if (!drawing || !isfinite(wx) || !isfinite(wy)) {
+        return -1;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    int found = -1;
+    double pad2 = pad * pad;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (label_skipped(drawing, entity) || entity->kind != UCAD_ENT_LINE) {
+            continue;
+        }
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double dx = 0.0;
+        double dy = 0.0;
+        double nx = 0.0;
+        double ny = 0.0;
+        double len = 0.0;
+        if (!label_axes(entity, &x0, &y0, &dx, &dy, &nx, &ny, &len)) {
+            continue;
+        }
+        double along = ((wx - x0) * dx + (wy - y0) * dy) / len;
+        if (along < 0.0) {
+            along = 0.0;
+        }
+        if (along > 1.0) {
+            along = 1.0;
+        }
+        double px = x0 + along * dx * len;
+        double py = y0 + along * dy * len;
+        double ex = wx - px;
+        double ey = wy - py;
+        if (ex * ex + ey * ey <= pad2) {
+            found = i;
+        }
+    }
+    return found;
 }
 
 static void resolve_color(const Walk *walk, const UcadEntity *entity, int layer, int *aci, int *truecolor)
@@ -6591,6 +7885,35 @@ static void emit_wipeout(Walk *walk, const UcadEntity *entity)
     free(loop.y);
 }
 
+static void emit_line_label(Walk *walk, const UcadEntity *entity, UcadColor color)
+{
+    if (!walk || walk->snap || !entity) {
+        return;
+    }
+    double ax = 0.0;
+    double ay = 0.0;
+    double angle = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    if (!label_geom(walk->drawing, entity, &ax, &ay, &angle, &width, &height)) {
+        return;
+    }
+    (void)width;
+    UcadEntity text = *entity;
+    text.kind = UCAD_ENT_TEXT;
+    text.flags = 0;
+    text.style = -1;
+    text.align_h = 1;
+    text.align_v = 2;
+    text.x = ax;
+    text.y = ay;
+    text.x2 = ax;
+    text.y2 = ay;
+    text.u0 = height;
+    text.u1 = angle * (180.0 / k_pi);
+    emit_text(walk, &text, color);
+}
+
 static void emit_entity(Walk *walk, const UcadEntity *entity)
 {
     if (!entity || entity->kind == UCAD_ENT_NONE) {
@@ -6622,6 +7945,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
             snap_local_segment(walk->snap, walk->xf, ax, ay, bx, by);
         } else {
             stroke(walk, ax, ay, bx, by, color);
+            emit_line_label(walk, entity, color);
         }
         return;
     }
