@@ -530,6 +530,56 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     draw_panel(frame, layout, shell, drawing, text_scale, text_h);
 }
 
+static void fill_tri(UcadFrame *frame, float x0, float y0, float x1, float y1, float x2, float y2, UcadColor color)
+{
+    UcadTri tri;
+    tri.x0 = x0;
+    tri.y0 = y0;
+    tri.x1 = x1;
+    tri.y1 = y1;
+    tri.x2 = x2;
+    tri.y2 = y2;
+    tri.color = color;
+    ucad_frame_tri(frame, tri);
+}
+
+/* VS Code explorer twistie: codicon chevron-right in a 16px box. */
+static void draw_twistie(UcadFrame *frame, float x, float y, float size, UcadColor color)
+{
+    float s = size / 16.0f;
+    float ax = x + 5.7f * s;
+    float ay = y + 2.3f * s;
+    float bx = x + 10.3f * s;
+    float by = y + 7.0f * s;
+    float cx = x + 9.6f * s;
+    float cy = y + 7.7f * s;
+    float dx = x + 5.0f * s;
+    float dy = y + 3.0f * s;
+    fill_tri(frame, ax, ay, bx, by, cx, cy, color);
+    fill_tri(frame, ax, ay, cx, cy, dx, dy, color);
+    ax = x + 10.3f * s;
+    ay = y + 9.0f * s;
+    bx = x + 5.7f * s;
+    by = y + 13.7f * s;
+    cx = x + 5.0f * s;
+    cy = y + 13.0f * s;
+    dx = x + 9.6f * s;
+    dy = y + 8.3f * s;
+    fill_tri(frame, ax, ay, bx, by, cx, cy, color);
+    fill_tri(frame, ax, ay, cx, cy, dx, dy, color);
+}
+
+static void text_box_bold(UcadFrame *frame, float x, float y, float scale, UcadColor color, const char *message,
+                          float x0, float y0, float x1, float y1)
+{
+    text_box(frame, x, y, scale, color, message, x0, y0, x1, y1);
+    float offset = 0.5f * scale;
+    if (offset < 0.6f) {
+        offset = 0.6f;
+    }
+    text_box(frame, x + offset, y, scale, color, message, x0, y0, x1, y1);
+}
+
 static void draw_mark(UcadFrame *frame, float x, float y, float w, float h, float scale, UcadColor color)
 {
     float text_h = 8.0f * (2.0f * scale < 1.0f ? 1.0f : 2.0f * scale);
@@ -560,6 +610,8 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     float view_bot = geom.y + geom.h;
     float row_h = text_h + 4.0f * scale;
     float pad = 8.0f * scale;
+    float arrow = text_h;
+    UcadColor twistie = hex(0xC5C5C5);
     for (int i = 0; i < geom.ncard; i++) {
         const UcadCardGeom *card = &geom.cards[i];
         if (card->y + card->h <= view_top || card->y >= view_bot || card->w <= 0.0f) {
@@ -569,11 +621,13 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         float bot = card->y + card->h > view_bot ? view_bot : card->y + card->h;
         fill(frame, card->x, top, 1.0f, bot - top, black);
         fill(frame, card->x + card->w - 1.0f, top, 1.0f, bot - top, black);
+        float rule = card->w * 0.95f;
+        float rule_x = card->x + (card->w - rule) * 0.5f;
         if (card->y >= view_top && card->y < view_bot) {
-            fill(frame, card->x, card->y, card->w, 1.0f, major);
+            fill(frame, rule_x, card->y, rule, 1.0f, major);
         }
         if (card->y + card->h - 1.0f >= view_top && card->y + card->h <= view_bot + 1.0f) {
-            fill(frame, card->x, card->y + card->h - 1.0f, card->w, 1.0f, major);
+            fill(frame, rule_x, card->y + card->h - 1.0f, rule, 1.0f, major);
         }
         if (card->close_y + card->close_h > view_top && card->close_y < view_bot) {
             draw_mark(frame, card->close_x, card->close_y, card->close_w, card->close_h, scale, major);
@@ -581,32 +635,64 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         if (card->kind != UCAD_CARD_STYLE || !shell) {
             continue;
         }
-        char rows[48][160];
+        char names[48][64];
+        char values[48][96];
         int count = 0;
-        snprintf(rows[count++], 160, "Style");
+        snprintf(names[count], sizeof names[count], "Style");
+        values[count][0] = 0;
+        count++;
         double ltscale = drawing && drawing->ltscale > 0.0 ? drawing->ltscale : 1.0;
-        snprintf(rows[count++], 160, "LTSCALE %.6g", ltscale);
-        snprintf(rows[count++], 160, "Lineweights %s", drawing && drawing->lwdisplay ? "On" : "Off");
+        snprintf(names[count], sizeof names[count], "LTSCALE");
+        snprintf(values[count], sizeof values[count], "%.6g", ltscale);
+        count++;
+        snprintf(names[count], sizeof names[count], "Lineweights");
+        snprintf(values[count], sizeof values[count], "%s", drawing && drawing->lwdisplay ? "On" : "Off");
+        count++;
         int nstyle = drawing ? drawing->style_count : 0;
         if (nstyle <= 0) {
-            snprintf(rows[count++], 160, "STANDARD  h 0  w 1  o 0");
+            snprintf(names[count], sizeof names[count], "STANDARD");
+            snprintf(values[count], sizeof values[count], "h 0  w 1  o 0");
+            count++;
         } else {
             for (int s = 0; s < nstyle && count < 48; s++) {
                 const UcadStyle *style = &drawing->styles[s];
-                char name[32];
-                snprintf(name, sizeof name, "%s", style->name[0] ? style->name : "STANDARD");
+                snprintf(names[count], sizeof names[count], "%s", style->name[0] ? style->name : "STANDARD");
                 double width = style->width > 0.0 ? style->width : 1.0;
-                snprintf(rows[count++], 160, "%s  h %.4g  w %.4g  o %.4g", name, style->height, width,
+                snprintf(values[count], sizeof values[count], "h %.4g  w %.4g  o %.4g", style->height, width,
                          style->oblique);
+                count++;
             }
         }
+        UcadColor title_color = hex(0x9CDCFF);
+        UcadColor name_color = hex(0xCCCCCC);
+        UcadColor value_color = hex(0x8A8A8A);
+        float value_scale = text_scale - scale / 6.0f;
+        if (value_scale < 0.5f) {
+            value_scale = 0.5f;
+        }
+        float value_h = 8.0f * value_scale;
         for (int r = 0; r < count; r++) {
             float ry = card->y + pad + (float)r * row_h;
             if (ry + text_h <= view_top || ry >= view_bot) {
                 continue;
             }
             float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - 8.0f * scale;
-            text_box(frame, card->x + pad, ry, text_scale, text_fg, rows[r], card->x + 2.0f, view_top, right,
+            float text_x = card->x + pad;
+            if (r == 0) {
+                text_box_bold(frame, text_x, ry, text_scale, title_color, names[r], card->x + 2.0f, view_top, right,
+                              view_bot);
+                continue;
+            }
+            if (ry >= view_top && ry + arrow <= view_bot) {
+                draw_twistie(frame, text_x, ry, arrow, twistie);
+            }
+            text_x += arrow;
+            char label[80];
+            snprintf(label, sizeof label, "%s: ", names[r]);
+            text_box(frame, text_x, ry, text_scale, name_color, label, card->x + 2.0f, view_top, right, view_bot);
+            text_x += ucad_text_width(label, text_scale);
+            float value_y = ry + text_h - value_h;
+            text_box(frame, text_x, value_y, value_scale, value_color, values[r], card->x + 2.0f, view_top, right,
                      view_bot);
         }
     }

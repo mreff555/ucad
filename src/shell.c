@@ -94,17 +94,19 @@ void ucad_layout_build(UcadLayout *layout, float width_px, float height_px, floa
 enum { PANEL_ROW_CAP = 48 };
 
 typedef struct PanelRows {
-    char text[PANEL_ROW_CAP][160];
+    char name[PANEL_ROW_CAP][64];
+    char value[PANEL_ROW_CAP][96];
     int count;
     int weight_row;
 } PanelRows;
 
-static void panel_add_row(PanelRows *rows, const char *text)
+static void panel_add_row(PanelRows *rows, const char *name, const char *value)
 {
     if (!rows || rows->count >= PANEL_ROW_CAP) {
         return;
     }
-    snprintf(rows->text[rows->count], sizeof rows->text[rows->count], "%s", text ? text : "");
+    snprintf(rows->name[rows->count], sizeof rows->name[rows->count], "%s", name ? name : "");
+    snprintf(rows->value[rows->count], sizeof rows->value[rows->count], "%s", value ? value : "");
     rows->count++;
 }
 
@@ -112,17 +114,16 @@ static void style_rows(const UcadDrawing *drawing, PanelRows *rows)
 {
     memset(rows, 0, sizeof *rows);
     rows->weight_row = -1;
-    panel_add_row(rows, "Style");
+    panel_add_row(rows, "Style", "");
     double ltscale = drawing && drawing->ltscale > 0.0 ? drawing->ltscale : 1.0;
-    char line[160];
-    snprintf(line, sizeof line, "LTSCALE %.6g", ltscale);
-    panel_add_row(rows, line);
-    snprintf(line, sizeof line, "Lineweights %s", drawing && drawing->lwdisplay ? "On" : "Off");
+    char value[96];
+    snprintf(value, sizeof value, "%.6g", ltscale);
+    panel_add_row(rows, "LTSCALE", value);
     rows->weight_row = rows->count;
-    panel_add_row(rows, line);
+    panel_add_row(rows, "Lineweights", drawing && drawing->lwdisplay ? "On" : "Off");
     int nstyle = drawing ? drawing->style_count : 0;
     if (nstyle <= 0) {
-        panel_add_row(rows, "STANDARD  h 0  w 1  o 0");
+        panel_add_row(rows, "STANDARD", "h 0  w 1  o 0");
         return;
     }
     for (int i = 0; i < nstyle && rows->count < PANEL_ROW_CAP; i++) {
@@ -130,8 +131,8 @@ static void style_rows(const UcadDrawing *drawing, PanelRows *rows)
         char name[32];
         snprintf(name, sizeof name, "%s", style->name[0] ? style->name : "STANDARD");
         double width = style->width > 0.0 ? style->width : 1.0;
-        snprintf(line, sizeof line, "%s  h %.4g  w %.4g  o %.4g", name, style->height, width, style->oblique);
-        panel_add_row(rows, line);
+        snprintf(value, sizeof value, "h %.4g  w %.4g  o %.4g", style->height, width, style->oblique);
+        panel_add_row(rows, name, value);
     }
 }
 
@@ -156,8 +157,19 @@ static float panel_content_width(const UcadShell *shell, const UcadDrawing *draw
             }
             PanelRows rows;
             style_rows(drawing, &rows);
+            float value_scale = text_scale - scale / 6.0f;
+            if (value_scale < 0.5f) {
+                value_scale = 0.5f;
+            }
             for (int r = 0; r < rows.count; r++) {
-                float width = ucad_text_width(rows.text[r], text_scale);
+                float width = ucad_text_width(rows.name[r], text_scale);
+                if (rows.value[r][0]) {
+                    width += ucad_text_width(": ", text_scale);
+                    width += ucad_text_width(rows.value[r], value_scale);
+                }
+                if (r > 0) {
+                    width += text_h;
+                }
                 if (width > widest) {
                     widest = width;
                 }
@@ -596,6 +608,7 @@ static const char *k_commands[] = {
     "gain",
     "help",
     "line",
+    "new",
     "open",
     "osnap",
     "pan",
@@ -725,7 +738,7 @@ static void command_value(const UcadShell *shell, const char *name, const UcadVi
     }
     out[0] = 0;
     if (strcmp(name, "open") == 0 || strcmp(name, "save") == 0) {
-        if (drawing && drawing->name[0]) {
+        if (drawing && drawing->path[0] && drawing->name[0]) {
             snprintf(out, out_n, "%s", drawing->name);
         } else {
             snprintf(out, out_n, "-");
@@ -1659,6 +1672,81 @@ static int save_drawing(UcadShell *shell, UcadDrawing *drawing, const char *sour
     return 1;
 }
 
+static int new_has_room(const UcadShell *shell, const UcadDrawing *drawing)
+{
+    if (shell->docs) {
+        if (shell->docs->count <= 0) {
+            return shell->docs->count < UCAD_DOC_MAX;
+        }
+        int active = shell->docs->active;
+        if (active < 0 || active >= shell->docs->count) {
+            active = 0;
+        }
+        const UcadDrawing *target = &shell->docs->items[active].drawing;
+        int blank = !target->modified && !target->name[0] && ucad_drawing_model_count(target) == 0;
+        if (blank) {
+            return 1;
+        }
+        return shell->docs->count < UCAD_DOC_MAX;
+    }
+    return drawing != NULL;
+}
+
+/* Hands back an empty drawing. A blank active tab is reused. Any other tab stays open. */
+static UcadDrawing *take_new_slot(UcadShell *shell, UcadDrawing *drawing, UcadView *view)
+{
+    if (shell->docs) {
+        if (shell->docs->count <= 0) {
+            int added = ucad_docs_add(shell->docs);
+            if (added < 0) {
+                snprintf(shell->status, sizeof shell->status, "Too many drawings");
+                return NULL;
+            }
+            shell->docs->active = added;
+            return &shell->docs->items[added].drawing;
+        }
+        int active = shell->docs->active;
+        if (active < 0 || active >= shell->docs->count) {
+            active = 0;
+            shell->docs->active = 0;
+        }
+        UcadDrawing *target = &shell->docs->items[active].drawing;
+        int blank = !target->modified && !target->name[0] && ucad_drawing_model_count(target) == 0;
+        if (!blank) {
+            int added = ucad_docs_add(shell->docs);
+            if (added < 0) {
+                snprintf(shell->status, sizeof shell->status, "Too many drawings");
+                return NULL;
+            }
+            shell->docs->active = added;
+            return &shell->docs->items[added].drawing;
+        }
+        ucad_drawing_free(target);
+        ucad_drawing_init(target);
+        double ppu = shell->docs->ppu > 0.0 ? shell->docs->ppu : (double)UCAD_REFERENCE_LOGICAL_PX;
+        ucad_view_init(&shell->docs->items[active].view, ppu);
+        return target;
+    }
+    if (!drawing) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return NULL;
+    }
+    ucad_drawing_free(drawing);
+    ucad_drawing_init(drawing);
+    if (view) {
+        double ppu = view->pixels_per_unit > 0.0 ? view->pixels_per_unit : (double)UCAD_REFERENCE_LOGICAL_PX;
+        ucad_view_init(view, ppu);
+    }
+    return drawing;
+}
+
+static void label_untitled(UcadDrawing *drawing)
+{
+    snprintf(drawing->name, sizeof drawing->name, "untitled");
+    drawing->path[0] = 0;
+    drawing->modified = 0;
+}
+
 static void begin_close(UcadShell *shell, UcadDrawing *drawing, int index)
 {
     int count = shell->docs && shell->docs->count > 0 ? shell->docs->count : (drawing ? 1 : 0);
@@ -1877,7 +1965,7 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     }
     if (strcmp(argv[0], "help") == 0) {
         snprintf(shell->status, sizeof shell->status,
-                 "help  line <x,y>...  rect <x,y> <x,y>  rectangle <x,y> <x,y>  snap <n|on|off>  osnap <modes|on|off>  open <file>  save <file>  close  db <n>  zoom <%%|e|extents>  ppu <n>  pan <x> <y>  smooth <sec>  sens <n>  zoomfactor <n>  gain <n>  trackpad pan|zoom");
+                 "help  line <x,y>...  rect <x,y> <x,y>  rectangle <x,y> <x,y>  snap <n|on|off>  osnap <modes|on|off>  new <file>  open <file>  save <file>  close  db <n>  zoom <%%|e|extents>  ppu <n>  pan <x> <y>  smooth <sec>  sens <n>  zoomfactor <n>  gain <n>  trackpad pan|zoom");
         return;
     }
     if (strcmp(argv[0], "line") == 0) {
@@ -1971,6 +2059,52 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
         char value[80];
         format_osnap(shell, value, sizeof value);
         snprintf(shell->status, sizeof shell->status, "Osnap %s", value);
+        return;
+    }
+    if (strcmp(argv[0], "new") == 0) {
+        if (!new_has_room(shell, drawing)) {
+            snprintf(shell->status, sizeof shell->status, "%s",
+                     drawing || (shell->docs && shell->docs->count > 0) ? "Too many drawings" : "No drawing");
+            return;
+        }
+        if (!argument[0]) {
+            UcadDrawing *slot = take_new_slot(shell, drawing, view);
+            if (!slot) {
+                return;
+            }
+            label_untitled(slot);
+            snprintf(shell->status, sizeof shell->status, "untitled");
+            return;
+        }
+        char dest[512];
+        if (!expand_user_path(argument, dest, sizeof dest) || !ensure_dxf_extension(dest, sizeof dest)) {
+            snprintf(shell->status, sizeof shell->status, "Cannot create %s", argument);
+            return;
+        }
+        if (path_readable(dest)) {
+            snprintf(shell->status, sizeof shell->status, "Cannot create %s", dest);
+            return;
+        }
+        UcadDrawing made;
+        ucad_drawing_init(&made);
+        char error[512];
+        int unwritten = 0;
+        if (!ucad_dxf_save(&made, dest, &unwritten, error, sizeof error)) {
+            ucad_drawing_free(&made);
+            snprintf(shell->status, sizeof shell->status, "Cannot create %s", dest);
+            return;
+        }
+        remember_file(&made, dest);
+        made.modified = 0;
+        UcadDrawing *slot = take_new_slot(shell, drawing, view);
+        if (!slot) {
+            ucad_drawing_free(&made);
+            return;
+        }
+        ucad_drawing_free(slot);
+        *slot = made;
+        memset(&made, 0, sizeof made);
+        snprintf(shell->status, sizeof shell->status, "Created %s", slot->name);
         return;
     }
     if (strcmp(argv[0], "open") == 0) {

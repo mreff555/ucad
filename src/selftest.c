@@ -332,6 +332,10 @@ static void test_shell(void)
     ucad_shell_text(&shell, 'd');
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
     expect(strcmp(ghost, "b") == 0, "d completes to db");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'n');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ew") == 0, "n completes to new");
 
     UcadShell repeat;
     ucad_shell_init(&repeat);
@@ -1468,6 +1472,119 @@ static void test_dxf(void)
                           geom.cards[0].row_y + 2.0f, &hit) &&
                hit.action == UCAD_PANEL_LINEWEIGHT,
            "the lineweight row is a click target");
+    UcadView style_view;
+    ucad_view_init(&style_view, 16.0);
+    UcadTuning style_tune;
+    ucad_tuning_default(&style_tune);
+    UcadFrame style_frame;
+    memset(&style_frame, 0, sizeof style_frame);
+    UcadJobs *style_jobs = ucad_jobs_create(0);
+    expect(style_jobs != NULL, "style card jobs");
+    if (style_jobs) {
+        ucad_scene_build(&style_frame, style_jobs, &style_view, &column_layout, &cards, &style_tune, 0.0, 0.0, 0,
+                         60.0, "test", &card_drawing);
+        float title_x = geom.cards[0].x + 8.0f;
+        float title_y = geom.cards[0].y + 8.0f;
+        float row_h = 20.0f;
+        int title_glyphs = 0;
+        for (int i = 0; i < style_frame.glyph_count; i++) {
+            UcadGlyph glyph = style_frame.glyphs[i];
+            if (glyph.y >= title_y - 2.0f && glyph.y < title_y + 16.0f && glyph.x >= title_x - 1.0f &&
+                glyph.x < title_x + 70.0f) {
+                title_glyphs++;
+            }
+        }
+        expect(title_glyphs >= 10, "the card title is drawn bold");
+        int title_blue = 1;
+        for (int i = 0; i < style_frame.glyph_count; i++) {
+            UcadGlyph glyph = style_frame.glyphs[i];
+            if (glyph.y < title_y - 2.0f || glyph.y >= title_y + 16.0f || glyph.x < title_x - 1.0f ||
+                glyph.x >= title_x + 70.0f) {
+                continue;
+            }
+            if (!(glyph.color.b > glyph.color.r && glyph.color.b > glyph.color.g)) {
+                title_blue = 0;
+            }
+        }
+        expect(title_blue, "the card title is light blue");
+        float rule = geom.cards[0].w * 0.95f;
+        float rule_x = geom.cards[0].x + (geom.cards[0].w - rule) * 0.5f;
+        int top_rule = 0;
+        int bottom_rule = 0;
+        for (int i = 0; i < style_frame.rect_count; i++) {
+            UcadRect rect = style_frame.rects[i];
+            if (fabsf(rect.w - rule) > 1.0f || fabsf(rect.x - rule_x) > 1.0f || fabsf(rect.h - 1.0f) > 0.1f) {
+                continue;
+            }
+            if (fabsf(rect.y - geom.cards[0].y) < 0.5f) {
+                top_rule = 1;
+            }
+            if (fabsf(rect.y - (geom.cards[0].y + geom.cards[0].h - 1.0f)) < 0.5f) {
+                bottom_rule = 1;
+            }
+        }
+        expect(top_rule && bottom_rule, "card rules span 95 percent of the card and stay centered");
+        int arrow_tris = 0;
+        float item_y = title_y + row_h;
+        for (int i = 0; i < style_frame.tri_count; i++) {
+            UcadTri tri = style_frame.tris[i];
+            float min_x = tri.x0 < tri.x1 ? tri.x0 : tri.x1;
+            if (tri.x2 < min_x) {
+                min_x = tri.x2;
+            }
+            float max_x = tri.x0 > tri.x1 ? tri.x0 : tri.x1;
+            if (tri.x2 > max_x) {
+                max_x = tri.x2;
+            }
+            float min_y = tri.y0 < tri.y1 ? tri.y0 : tri.y1;
+            if (tri.y2 < min_y) {
+                min_y = tri.y2;
+            }
+            float max_y = tri.y0 > tri.y1 ? tri.y0 : tri.y1;
+            if (tri.y2 > max_y) {
+                max_y = tri.y2;
+            }
+            if (min_x >= title_x - 1.0f && max_x <= title_x + 17.0f && min_y >= item_y - 1.0f &&
+                max_y <= item_y + 17.0f) {
+                arrow_tris++;
+            }
+        }
+        expect(arrow_tris == 4, "an item draws an explorer chevron");
+        int item_glyphs = 0;
+        int item_past_arrow = 1;
+        for (int i = 0; i < style_frame.glyph_count; i++) {
+            UcadGlyph glyph = style_frame.glyphs[i];
+            if (glyph.y < item_y - 2.0f || glyph.y >= item_y + 16.0f || glyph.x < title_x - 1.0f ||
+                glyph.x > geom.cards[0].x + geom.cards[0].w) {
+                continue;
+            }
+            item_glyphs++;
+            if (glyph.x < title_x + 12.0f) {
+                item_past_arrow = 0;
+            }
+        }
+        expect(item_glyphs > 0 && item_past_arrow, "item text starts after the chevron");
+        float name_h = 0.0f;
+        float value_h = 0.0f;
+        int saw_value = 0;
+        for (int i = 0; i < style_frame.glyph_count; i++) {
+            UcadGlyph glyph = style_frame.glyphs[i];
+            if (glyph.y < item_y - 4.0f || glyph.y >= item_y + 18.0f || glyph.x < title_x + 12.0f) {
+                continue;
+            }
+            if (glyph.color.r > 0.45f) {
+                if (glyph.h > name_h) {
+                    name_h = glyph.h;
+                }
+            } else if (glyph.h > value_h) {
+                value_h = glyph.h;
+                saw_value = 1;
+            }
+        }
+        expect(saw_value && name_h > value_h + 0.4f, "a value is one point smaller and darker than its name");
+        ucad_frame_free(&style_frame);
+        ucad_jobs_destroy(style_jobs);
+    }
     expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.x + 1.0f, geom.y + geom.header + 4.0f,
                           &hit) &&
                hit.action == UCAD_PANEL_DRAG,
@@ -2628,7 +2745,9 @@ static void test_tabs(void)
     snprintf(shell.command, sizeof shell.command, "help");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
     expect(strlen(shell.status) + 1 < sizeof shell.status, "help fits in the status line");
-    expect(strstr(shell.status, " close ") != NULL && strstr(shell.status, " db <n>") != NULL, "help lists close and db");
+    expect(strstr(shell.status, " close ") != NULL && strstr(shell.status, " db <n>") != NULL &&
+               strstr(shell.status, " new <file>") != NULL,
+           "help lists close, db, and new");
 
     UcadDrawing drawing;
     ucad_drawing_init(&drawing);
@@ -2757,6 +2876,64 @@ static void test_tabs(void)
     remove("/tmp/ucad-close-yes.dxf");
     remove("/tmp/ucad-tab-a.dxf");
     remove("/tmp/ucad-tab-b.dxf");
+
+    UcadDrawing solo;
+    ucad_drawing_init(&solo);
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "new");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &solo, 800.0f, 600.0f);
+    expect(strcmp(solo.name, "untitled") == 0 && !solo.path[0] && !solo.modified, "new with no path labels the tab untitled");
+    snprintf(shell.command, sizeof shell.command, "save");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &solo, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "No file name") == 0 && strcmp(solo.name, "untitled") == 0,
+           "save with no arguments fails on untitled");
+    ucad_shell_text(&shell, 's');
+    char solo_ghost[80];
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &solo, solo_ghost, sizeof solo_ghost);
+    expect(strcmp(solo_ghost, "ave <->: ") == 0, "save on untitled has no file name");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_drawing_free(&solo);
+
+    UcadDocs made;
+    ucad_docs_init(&made, 16.0);
+    ucad_shell_init(&shell);
+    shell.docs = &made;
+    snprintf(shell.command, sizeof shell.command, "new");
+    ucad_shell_submit(&shell, &made.items[0].view, &tune, 2.0f, &made.items[0].drawing, 800.0f, 600.0f);
+    expect(made.count == 1 && made.active == 0 && strcmp(made.items[0].drawing.name, "untitled") == 0 &&
+               !made.items[0].drawing.path[0],
+           "new replaces a blank tab with untitled");
+    snprintf(shell.command, sizeof shell.command, "new /tmp/ucad-new-noext");
+    ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
+                      600.0f);
+    expect(made.count == 2 && made.active == 1 && strcmp(made.items[1].drawing.name, "ucad-new-noext.dxf") == 0 &&
+               strcmp(made.items[1].drawing.path, "/tmp/ucad-new-noext.dxf") == 0 &&
+               strcmp(shell.status, "Created ucad-new-noext.dxf") == 0 && ascii_dxf("/tmp/ucad-new-noext.dxf"),
+           "new adds dxf and creates the file");
+    expect(strcmp(made.items[0].drawing.name, "untitled") == 0, "the untitled tab stays open");
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing,
+                          solo_ghost, sizeof solo_ghost);
+    expect(strcmp(solo_ghost, "ave <ucad-new-noext.dxf>: ") == 0, "save ghosts the tab file name");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    snprintf(shell.command, sizeof shell.command, "save");
+    ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
+                      600.0f);
+    expect(strcmp(shell.status, "Saved ucad-new-noext.dxf") == 0 && !made.items[1].drawing.modified,
+           "save with no arguments writes the tab file");
+    int made_count = made.count;
+    snprintf(shell.command, sizeof shell.command, "new /tmp/ucad-new-noext");
+    ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
+                      600.0f);
+    expect(made.count == made_count && made.active == 1 && strstr(shell.status, "Cannot create") != NULL,
+           "new does not open a tab when the file exists");
+    snprintf(shell.command, sizeof shell.command, "new /tmp/ucad-no-such-dir/missing");
+    ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
+                      600.0f);
+    expect(made.count == made_count && strstr(shell.status, "Cannot create") != NULL,
+           "new does not open a tab when the path cannot be created");
+    ucad_docs_free(&made);
+    remove("/tmp/ucad-new-noext.dxf");
 }
 
 int ucad_self_test(void)
