@@ -28,6 +28,9 @@ void ucad_frame_reset(UcadFrame *frame)
     frame->rect_count = 0;
     frame->line_count = 0;
     frame->glyph_count = 0;
+    frame->tri_count = 0;
+    frame->mask_count = 0;
+    frame->mask_span_count = 0;
 }
 
 void ucad_frame_free(UcadFrame *frame)
@@ -35,6 +38,9 @@ void ucad_frame_free(UcadFrame *frame)
     free(frame->rects);
     free(frame->lines);
     free(frame->glyphs);
+    free(frame->tris);
+    free(frame->masks);
+    free(frame->mask_spans);
     memset(frame, 0, sizeof(*frame));
 }
 
@@ -53,6 +59,47 @@ int ucad_frame_line(UcadFrame *frame, UcadLine line)
         return 0;
     }
     frame->lines[frame->line_count++] = line;
+    return 1;
+}
+
+int ucad_frame_tri(UcadFrame *frame, UcadTri tri)
+{
+    if (!grow((void **)&frame->tris, &frame->tri_cap, frame->tri_count + 1, sizeof(UcadTri))) {
+        return 0;
+    }
+    frame->tris[frame->tri_count++] = tri;
+    return 1;
+}
+
+int ucad_frame_mask(UcadFrame *frame, UcadTri tri, int after_line)
+{
+    if (!frame) {
+        return 0;
+    }
+    if (after_line < 0) {
+        after_line = 0;
+    }
+    if (!grow((void **)&frame->masks, &frame->mask_cap, frame->mask_count + 1, sizeof(UcadTri))) {
+        return 0;
+    }
+    int tri_index = frame->mask_count;
+    frame->masks[frame->mask_count++] = tri;
+    if (frame->mask_span_count > 0) {
+        UcadMask *last = &frame->mask_spans[frame->mask_span_count - 1];
+        if (last->after_line == after_line && last->tri0 + last->ntri == tri_index) {
+            last->ntri++;
+            return 1;
+        }
+    }
+    if (!grow((void **)&frame->mask_spans, &frame->mask_span_cap, frame->mask_span_count + 1,
+              sizeof(UcadMask))) {
+        return 0;
+    }
+    UcadMask span;
+    span.after_line = after_line;
+    span.tri0 = tri_index;
+    span.ntri = 1;
+    frame->mask_spans[frame->mask_span_count++] = span;
     return 1;
 }
 
@@ -80,9 +127,15 @@ static void fill(UcadFrame *frame, float x, float y, float w, float h, UcadColor
     ucad_frame_rect(frame, rect);
 }
 
-static void text(UcadFrame *frame, float x, float y, float scale, UcadColor color, const char *message)
+void ucad_frame_text(UcadFrame *frame, float x, float y, float scale, UcadColor color, const char *message)
 {
-    if (!message || scale <= 0.0f) {
+    ucad_frame_text_rotated(frame, x, y, scale, 0.0f, 1.0f, 0.0f, color, message);
+}
+
+void ucad_frame_text_rotated(UcadFrame *frame, float x, float y, float scale, float angle,
+                             float x_factor, float shear, UcadColor color, const char *message)
+{
+    if (!frame || !message || scale <= 0.0f) {
         return;
     }
     int count = (int)strlen(message);
@@ -95,7 +148,48 @@ static void text(UcadFrame *frame, float x, float y, float scale, UcadColor colo
     int wrote = ucad_text_glyphs(frame->glyphs + frame->glyph_count,
                                  frame->glyph_cap - frame->glyph_count,
                                  x, y, scale, color, message);
+    if (!(x_factor > 0.0f)) {
+        x_factor = 1.0f;
+    }
+    float pivot_x = x;
+    float pivot_y = y + 8.0f * scale;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    for (int i = 0; i < wrote; i++) {
+        UcadGlyph *glyph = &frame->glyphs[frame->glyph_count + i];
+        float dx = (glyph->x - pivot_x) * x_factor;
+        float dy = glyph->y - pivot_y;
+        glyph->x = pivot_x + c * dx + s * dy;
+        glyph->y = pivot_y - s * dx + c * dy;
+        glyph->w *= x_factor;
+        glyph->angle = angle;
+        glyph->shear = shear;
+    }
     frame->glyph_count += wrote;
+}
+
+static void text(UcadFrame *frame, float x, float y, float scale, UcadColor color, const char *message)
+{
+    ucad_frame_text(frame, x, y, scale, color, message);
+}
+
+static void text_box(UcadFrame *frame, float x, float y, float scale, UcadColor color, const char *message,
+                     float x0, float y0, float x1, float y1)
+{
+    if (!frame || !message) {
+        return;
+    }
+    int before = frame->glyph_count;
+    text(frame, x, y, scale, color, message);
+    int kept = before;
+    for (int i = before; i < frame->glyph_count; i++) {
+        UcadGlyph glyph = frame->glyphs[i];
+        if (glyph.x >= x0 - 0.5f && glyph.x + glyph.w <= x1 + 0.5f && glyph.y >= y0 - 0.5f &&
+            glyph.y + glyph.h <= y1 + 0.5f) {
+            frame->glyphs[kept++] = glyph;
+        }
+    }
+    frame->glyph_count = kept;
 }
 
 static double nice_step(double raw)
@@ -275,9 +369,13 @@ static void draw_icon(UcadFrame *frame, int index, float x, float y, float size,
     }
 }
 
+static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
+                       const UcadDrawing *drawing, float text_scale, float text_h);
+
 static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
-                       const UcadView *view, double cursor_wx, double cursor_wy,
-                       int cursor_inside, double fps, const char *backend)
+                       const UcadTuning *tune, const UcadView *view, const UcadDrawing *drawing,
+                       double cursor_wx, double cursor_wy, int cursor_inside, double fps,
+                       const char *backend)
 {
     UcadColor activity = hex(0x333333);
     UcadColor activity_on = hex(0x3C3C3C);
@@ -317,28 +415,60 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     }
 
     fill(frame, layout->tabs.x, layout->tabs.y, layout->tabs.w, layout->tabs.h, tab_bar);
-    float tab_w = 160.0f * scale;
-    if (tab_w > layout->tabs.w) {
-        tab_w = layout->tabs.w;
+    int tab_count = shell->docs && shell->docs->count > 0 ? shell->docs->count : 1;
+    int show_index = shell->docs && shell->docs->count > 0;
+    for (int tab = 0; tab < tab_count; tab++) {
+        float tx = 0.0f;
+        float ty = 0.0f;
+        float tw = 0.0f;
+        float th = 0.0f;
+        if (!ucad_tab_rect(shell, layout, tab, &tx, &ty, &tw, &th)) {
+            continue;
+        }
+        const UcadDrawing *tab_drawing = drawing;
+        int active = 1;
+        if (show_index) {
+            tab_drawing = &shell->docs->items[tab].drawing;
+            active = tab == shell->docs->active;
+        }
+        if (active) {
+            fill(frame, tx, ty, tw, th, tab_on);
+        }
+        fill(frame, tx + tw - 1.0f, ty, 1.0f, th, border);
+        char title[300];
+        char base[256];
+        if (tab_drawing && tab_drawing->name[0]) {
+            snprintf(base, sizeof base, "%s", tab_drawing->name);
+        } else {
+            int number = tab_drawing && tab_drawing->untitled > 0 ? tab_drawing->untitled : 1;
+            snprintf(base, sizeof base, "Drawing %d", number);
+        }
+        if (show_index && tab_drawing && tab_drawing->modified) {
+            snprintf(title, sizeof title, "%d %s *", tab, base);
+        } else if (show_index) {
+            snprintf(title, sizeof title, "%d %s", tab, base);
+        } else if (tab_drawing && tab_drawing->modified) {
+            snprintf(title, sizeof title, "%s *", base);
+        } else {
+            snprintf(title, sizeof title, "%s", base);
+        }
+        if (th > text_h) {
+            text_box(frame, tx + 12.0f * scale, ty + (th - text_h) * 0.5f, text_scale,
+                     active ? text_fg : text_dim, title, tx, ty, tx + tw - 1.0f, ty + th);
+        }
     }
-    fill(frame, layout->tabs.x, layout->tabs.y, tab_w, layout->tabs.h, tab_on);
     fill(frame, layout->tabs.x, layout->tabs.y + layout->tabs.h - 1.0f, layout->tabs.w, 1.0f, border);
-    if (layout->tabs.h > text_h) {
-        text(frame, layout->tabs.x + 12.0f * scale,
-             layout->tabs.y + (layout->tabs.h - text_h) * 0.5f,
-             text_scale, text_fg, "Drawing 1");
-    }
 
     if (layout->command.h > 0.0f) {
         fill(frame, layout->command.x, layout->command.y, layout->command.w, layout->command.h, command_bg);
         fill(frame, layout->command.x, layout->command.y, layout->command.w, snap_min(scale), accent);
         float ty = layout->command.y + (layout->command.h - text_h) * 0.5f;
+        float box_l = layout->command.x + 4.0f * scale;
+        float box_r = layout->command.x + layout->command.w - 6.0f * scale;
+        float box_t = layout->command.y;
+        float box_b = layout->command.y + layout->command.h;
         float tx = layout->command.x + 10.0f * scale;
-        text(frame, tx, ty, text_scale, text_fg, ":");
         float prompt = ucad_text_width(":", text_scale);
-        char shown[sizeof shell->command];
-        memcpy(shown, shell->command, sizeof shown);
-        text(frame, tx + prompt + 6.0f * scale, ty, text_scale, white, shown);
         int caret = shell->caret;
         if (caret < 0) {
             caret = 0;
@@ -346,14 +476,36 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         if (caret > shell->command_len) {
             caret = shell->command_len;
         }
+        char shown[sizeof shell->command];
+        memcpy(shown, shell->command, sizeof shown);
         shown[caret] = 0;
         float caret_x = tx + prompt + 6.0f * scale + ucad_text_width(shown, text_scale);
-        fill(frame, caret_x, ty, snap_min(scale), text_h, accent);
+        char ghost[160];
+        ucad_shell_completion(shell, view, tune, scale, drawing, ghost, sizeof ghost);
+        float ghost_w = ghost[0] ? ucad_text_width(ghost, text_scale) : 0.0f;
+        float end = caret_x + ghost_w + snap_min(scale);
+        if (end > box_r) {
+            float shift = end - box_r;
+            tx -= shift;
+            caret_x -= shift;
+        }
+        text_box(frame, tx, ty, text_scale, text_fg, ":", box_l, box_t, box_r, box_b);
+        memcpy(shown, shell->command, sizeof shown);
+        text_box(frame, tx + prompt + 6.0f * scale, ty, text_scale, white, shown, box_l, box_t, box_r, box_b);
+        if (ghost[0]) {
+            UcadColor ghost_color = hex(0x9CDCFF);
+            ghost_color.a = 0.62f;
+            text_box(frame, caret_x, ty, text_scale, ghost_color, ghost, box_l, box_t, box_r, box_b);
+        }
+        if (caret_x >= box_l && caret_x <= box_r) {
+            fill(frame, caret_x, ty, snap_min(scale), text_h, accent);
+        }
     }
 
-    fill(frame, layout->status.x, layout->status.y, layout->status.w, layout->status.h, accent);
+    fill(frame, layout->status.x, layout->status.y, layout->status.w, layout->status.h, activity);
+    fill(frame, layout->status.x, layout->status.y, layout->status.w, snap_min(scale), border);
     float sy = layout->status.y + (layout->status.h - text_h) * 0.5f;
-    text(frame, 10.0f * scale, sy, text_scale, white, shell->status);
+    text(frame, 10.0f * scale, sy, text_scale, text_fg, shell->status);
 
     char right[160];
     double percent = 100.0 * view->pixels_per_unit / (UCAD_REFERENCE_LOGICAL_PX * (double)scale);
@@ -364,9 +516,9 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         snprintf(right, sizeof right, "%.4g%%   %s   %.0f fps", percent, backend ? backend : "", fps);
     }
     float rw = ucad_text_width(right, text_scale);
-    text(frame, layout->status.x + layout->status.w - rw - 12.0f * scale, sy, text_scale, white, right);
+    text(frame, layout->status.x + layout->status.w - rw - 12.0f * scale, sy, text_scale, text_fg, right);
 
-    if (cursor_inside) {
+    if (cursor_inside && !(drawing && ucad_drawing_model_count(drawing) > 0)) {
         double sx, syw;
         ucad_view_world_to_screen(view, layout->viewport, 10.0, 6.0, &sx, &syw);
         if (sx > layout->viewport.x && syw > layout->viewport.y &&
@@ -375,12 +527,208 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
             text(frame, (float)sx + 4.0f, (float)syw - text_h - 2.0f, text_scale, text_dim, "10,6");
         }
     }
+    draw_panel(frame, layout, shell, drawing, text_scale, text_h);
+}
+
+static void draw_mark(UcadFrame *frame, float x, float y, float w, float h, float scale, UcadColor color)
+{
+    float text_h = 8.0f * (2.0f * scale < 1.0f ? 1.0f : 2.0f * scale);
+    float tw = ucad_text_width("x", text_h / 8.0f);
+    text_box(frame, x + (w - tw) * 0.5f, y + (h - text_h) * 0.5f, text_h / 8.0f, color, "x", x, y, x + w,
+             y + h);
+}
+
+static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
+                       const UcadDrawing *drawing, float text_scale, float text_h)
+{
+    UcadPanelGeom geom;
+    ucad_panel_geometry(shell, layout, drawing, &geom);
+    if (!geom.open) {
+        return;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    UcadColor paper = hex(0x1E1E1E);
+    UcadColor header = hex(0x333333);
+    UcadColor major = hex(0x454545);
+    UcadColor text_fg = hex(0xCCCCCC);
+    UcadColor black = hex(0x000000);
+    UcadColor thumb = hex(0x858585);
+    fill(frame, geom.x, geom.y, geom.w, geom.h, paper);
+    fill(frame, geom.x, geom.y, geom.w, geom.header, header);
+    draw_mark(frame, geom.close_x, geom.close_y, geom.close_w, geom.close_h, scale, text_fg);
+    float view_top = geom.y + geom.header;
+    float view_bot = geom.y + geom.h;
+    float row_h = text_h + 4.0f * scale;
+    float pad = 8.0f * scale;
+    for (int i = 0; i < geom.ncard; i++) {
+        const UcadCardGeom *card = &geom.cards[i];
+        if (card->y + card->h <= view_top || card->y >= view_bot || card->w <= 0.0f) {
+            continue;
+        }
+        float top = card->y < view_top ? view_top : card->y;
+        float bot = card->y + card->h > view_bot ? view_bot : card->y + card->h;
+        fill(frame, card->x, top, 1.0f, bot - top, black);
+        fill(frame, card->x + card->w - 1.0f, top, 1.0f, bot - top, black);
+        if (card->y >= view_top && card->y < view_bot) {
+            fill(frame, card->x, card->y, card->w, 1.0f, major);
+        }
+        if (card->y + card->h - 1.0f >= view_top && card->y + card->h <= view_bot + 1.0f) {
+            fill(frame, card->x, card->y + card->h - 1.0f, card->w, 1.0f, major);
+        }
+        if (card->close_y + card->close_h > view_top && card->close_y < view_bot) {
+            draw_mark(frame, card->close_x, card->close_y, card->close_w, card->close_h, scale, major);
+        }
+        if (card->kind != UCAD_CARD_STYLE || !shell) {
+            continue;
+        }
+        char rows[48][160];
+        int count = 0;
+        snprintf(rows[count++], 160, "Style");
+        double ltscale = drawing && drawing->ltscale > 0.0 ? drawing->ltscale : 1.0;
+        snprintf(rows[count++], 160, "LTSCALE %.6g", ltscale);
+        snprintf(rows[count++], 160, "Lineweights %s", drawing && drawing->lwdisplay ? "On" : "Off");
+        int nstyle = drawing ? drawing->style_count : 0;
+        if (nstyle <= 0) {
+            snprintf(rows[count++], 160, "STANDARD  h 0  w 1  o 0");
+        } else {
+            for (int s = 0; s < nstyle && count < 48; s++) {
+                const UcadStyle *style = &drawing->styles[s];
+                char name[32];
+                snprintf(name, sizeof name, "%s", style->name[0] ? style->name : "STANDARD");
+                double width = style->width > 0.0 ? style->width : 1.0;
+                snprintf(rows[count++], 160, "%s  h %.4g  w %.4g  o %.4g", name, style->height, width,
+                         style->oblique);
+            }
+        }
+        for (int r = 0; r < count; r++) {
+            float ry = card->y + pad + (float)r * row_h;
+            if (ry + text_h <= view_top || ry >= view_bot) {
+                continue;
+            }
+            float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - 8.0f * scale;
+            text_box(frame, card->x + pad, ry, text_scale, text_fg, rows[r], card->x + 2.0f, view_top, right,
+                     view_bot);
+        }
+    }
+    if (geom.gutter > 1.0f && geom.content_h > geom.h - geom.header) {
+        float view_h = geom.h - geom.header;
+        float gutter_x = geom.x + geom.w - geom.gutter;
+        fill(frame, gutter_x, view_top, geom.gutter, view_h, paper);
+        float thumb_h = view_h * (view_h / geom.content_h);
+        float min_thumb = 12.0f * scale;
+        if (thumb_h < min_thumb) {
+            thumb_h = min_thumb;
+        }
+        if (thumb_h > view_h) {
+            thumb_h = view_h;
+        }
+        float max_scroll = geom.content_h - view_h;
+        float t = max_scroll > 0.0f ? geom.scroll / max_scroll : 0.0f;
+        if (t < 0.0f) {
+            t = 0.0f;
+        }
+        if (t > 1.0f) {
+            t = 1.0f;
+        }
+        float thumb_y = view_top + t * (view_h - thumb_h);
+        fill(frame, gutter_x + 2.0f * scale, thumb_y, geom.gutter - 4.0f * scale, thumb_h, thumb);
+    }
+}
+
+static void screen_stroke(UcadFrame *frame, UcadViewport viewport, float x0, float y0, float x1, float y1,
+                          UcadColor color)
+{
+    if (!ucad_clip_line(&x0, &y0, &x1, &y1, viewport.x, viewport.y, viewport.x + viewport.w,
+                        viewport.y + viewport.h)) {
+        return;
+    }
+    UcadLine line;
+    line.x0 = x0;
+    line.y0 = y0;
+    line.x1 = x1;
+    line.y1 = y1;
+    line.color = color;
+    ucad_frame_line(frame, line);
+}
+
+static void marker_loop(UcadFrame *frame, UcadViewport viewport, float cx, float cy, float radius,
+                        UcadColor color)
+{
+    const int steps = 12;
+    float px = cx + radius;
+    float py = cy;
+    for (int i = 1; i <= steps; i++) {
+        float angle = (float)i * (6.28318530718f / (float)steps);
+        float qx = cx + radius * cosf(angle);
+        float qy = cy + radius * sinf(angle);
+        screen_stroke(frame, viewport, px, py, qx, qy, color);
+        px = qx;
+        py = qy;
+    }
+}
+
+static void marker_poly(UcadFrame *frame, UcadViewport viewport, float cx, float cy, const float *dx,
+                        const float *dy, int count, UcadColor color)
+{
+    for (int i = 0; i < count; i++) {
+        int next = (i + 1) % count;
+        screen_stroke(frame, viewport, cx + dx[i], cy + dy[i], cx + dx[next], cy + dy[next], color);
+    }
+}
+
+static void draw_osnap_marker(UcadFrame *frame, const UcadView *view, UcadViewport viewport, UcadSnap snap)
+{
+    double sx = 0.0;
+    double sy = 0.0;
+    ucad_view_world_to_screen(view, viewport, snap.x, snap.y, &sx, &sy);
+    if (!isfinite(sx) || !isfinite(sy)) {
+        return;
+    }
+    float cx = floorf((float)sx) + 0.5f;
+    float cy = floorf((float)sy) + 0.5f;
+    UcadColor color = hex(0xF0E040);
+    float arm = 4.0f;
+    if (snap.marker == UCAD_OSNAP_END) {
+        float dx[4] = {-arm, arm, arm, -arm};
+        float dy[4] = {-arm, -arm, arm, arm};
+        marker_poly(frame, viewport, cx, cy, dx, dy, 4, color);
+    } else if (snap.marker == UCAD_OSNAP_MID) {
+        float dx[3] = {0.0f, -arm, arm};
+        float dy[3] = {-arm, 3.0f, 3.0f};
+        marker_poly(frame, viewport, cx, cy, dx, dy, 3, color);
+    } else if (snap.marker == UCAD_OSNAP_CEN) {
+        marker_loop(frame, viewport, cx, cy, arm, color);
+    } else if (snap.marker == UCAD_OSNAP_NOD) {
+        marker_loop(frame, viewport, cx, cy, arm, color);
+        screen_stroke(frame, viewport, cx - arm, cy, cx + arm, cy, color);
+        screen_stroke(frame, viewport, cx, cy - arm, cx, cy + arm, color);
+    } else if (snap.marker == UCAD_OSNAP_QUA) {
+        float dx[4] = {0.0f, arm, 0.0f, -arm};
+        float dy[4] = {-arm, 0.0f, arm, 0.0f};
+        marker_poly(frame, viewport, cx, cy, dx, dy, 4, color);
+    } else if (snap.marker == UCAD_OSNAP_INT) {
+        screen_stroke(frame, viewport, cx - arm, cy - arm, cx + arm, cy + arm, color);
+        screen_stroke(frame, viewport, cx - arm, cy + arm, cx + arm, cy - arm, color);
+    } else if (snap.marker == UCAD_OSNAP_NEA) {
+        screen_stroke(frame, viewport, cx - 3.0f, cy - arm, cx + 3.0f, cy - arm, color);
+        screen_stroke(frame, viewport, cx - 3.0f, cy + arm, cx + 3.0f, cy + arm, color);
+        screen_stroke(frame, viewport, cx - 3.0f, cy - arm, cx + 3.0f, cy + arm, color);
+        screen_stroke(frame, viewport, cx + 3.0f, cy - arm, cx - 3.0f, cy + arm, color);
+    } else if (snap.marker == UCAD_OSNAP_PER) {
+        screen_stroke(frame, viewport, cx, cy, cx + arm, cy, color);
+        screen_stroke(frame, viewport, cx, cy, cx, cy - arm, color);
+    } else if (snap.grid) {
+        float plus = 2.5f;
+        screen_stroke(frame, viewport, cx - plus, cy, cx + plus, cy, color);
+        screen_stroke(frame, viewport, cx, cy - plus, cx, cy + plus, color);
+    }
 }
 
 void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
                       const UcadLayout *layout, const UcadShell *shell,
                       const UcadTuning *tune, double cursor_wx, double cursor_wy,
-                      int cursor_inside, double fps, const char *backend)
+                      int cursor_inside, double fps, const char *backend,
+                      const UcadDrawing *drawing)
 {
     build_grid(frame, jobs, view, layout->viewport, tune);
     {
@@ -409,11 +757,45 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
             ucad_frame_line(frame, line);
         }
     }
-    UcadColor paper = hex(0xD4D4D4);
-    world_segment(frame, view, layout->viewport, 0.0, 0.0, 10.0, 0.0, paper);
-    world_segment(frame, view, layout->viewport, 10.0, 0.0, 10.0, 6.0, paper);
-    world_segment(frame, view, layout->viewport, 10.0, 6.0, 0.0, 6.0, paper);
-    world_segment(frame, view, layout->viewport, 0.0, 6.0, 0.0, 0.0, paper);
-    world_segment(frame, view, layout->viewport, 0.0, 0.0, 10.0, 6.0, hex(0x569CD6));
-    draw_shell(frame, layout, shell, view, cursor_wx, cursor_wy, cursor_inside, fps, backend);
+    if (drawing && ucad_drawing_model_count(drawing) > 0) {
+        ucad_drawing_draw(frame, view, layout->viewport, drawing);
+    } else {
+        UcadColor paper = hex(0xD4D4D4);
+        world_segment(frame, view, layout->viewport, 0.0, 0.0, 10.0, 0.0, paper);
+        world_segment(frame, view, layout->viewport, 10.0, 0.0, 10.0, 6.0, paper);
+        world_segment(frame, view, layout->viewport, 10.0, 6.0, 0.0, 6.0, paper);
+        world_segment(frame, view, layout->viewport, 0.0, 6.0, 0.0, 0.0, paper);
+        world_segment(frame, view, layout->viewport, 0.0, 0.0, 10.0, 6.0, hex(0x569CD6));
+    }
+    if (shell && cursor_inside &&
+        (shell->draw_mode == UCAD_DRAW_LINE || shell->draw_mode == UCAD_DRAW_RECT)) {
+        double aim_x = cursor_wx;
+        double aim_y = cursor_wy;
+        UcadSnap snap;
+        ucad_snap_resolve(drawing, shell, view->pixels_per_unit, shell->draw_x, shell->draw_y,
+                          shell->draw_points > 0, cursor_wx, cursor_wy, &snap);
+        if (snap.use) {
+            aim_x = snap.x;
+            aim_y = snap.y;
+        }
+        UcadViewport viewport = layout->viewport;
+        if (shell->draw_points >= 1) {
+            UcadColor preview = hex(0xFFFFFF);
+            if (shell->draw_mode == UCAD_DRAW_LINE) {
+                world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, preview);
+            } else {
+                world_segment(frame, view, viewport, shell->draw_x0, shell->draw_y0, aim_x, shell->draw_y0,
+                              preview);
+                world_segment(frame, view, viewport, aim_x, shell->draw_y0, aim_x, aim_y, preview);
+                world_segment(frame, view, viewport, aim_x, aim_y, shell->draw_x0, aim_y, preview);
+                world_segment(frame, view, viewport, shell->draw_x0, aim_y, shell->draw_x0, shell->draw_y0,
+                              preview);
+            }
+        }
+        if (snap.use && (snap.marker || snap.grid)) {
+            draw_osnap_marker(frame, view, viewport, snap);
+        }
+    }
+    draw_shell(frame, layout, shell, tune, view, drawing, cursor_wx, cursor_wy, cursor_inside, fps,
+               backend);
 }

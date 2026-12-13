@@ -41,7 +41,8 @@ void ucad_view_world_to_screen(const UcadView *view, UcadViewport vp,
 void ucad_scroll_to_pixels(const UcadTuning *tune, double dx, double dy, int precise,
                            double *out_dx, double *out_dy)
 {
-    double scale = precise ? 1.0 : tune->wheel_pixels_per_line;
+    (void)tune;
+    double scale = precise ? 1.0 : UCAD_NOTCH_PAN_PX;
     *out_dx = dx * scale;
     *out_dy = dy * scale;
 }
@@ -57,21 +58,100 @@ static double clamp_ppu(double ppu, const UcadTuning *tune)
     return ppu;
 }
 
-void ucad_view_zoom_at(UcadView *view, UcadViewport vp, double cursor_x, double cursor_y,
-                       double scroll_up_px, const UcadTuning *tune)
+static double zoomfactor_clamped(const UcadTuning *tune)
 {
-    double wx = 0.0;
-    double wy = 0.0;
+    double zf = tune->zoomfactor;
+    if (!(zf >= UCAD_ZOOMFACTOR_MIN)) {
+        zf = UCAD_ZOOMFACTOR_MIN;
+    }
+    if (zf > UCAD_ZOOMFACTOR_MAX) {
+        zf = UCAD_ZOOMFACTOR_MAX;
+    }
+    return zf;
+}
+
+double ucad_zoomfactor_scale(const UcadTuning *tune, double lines)
+{
+    double step = 1.0 + zoomfactor_clamped(tune) / 100.0;
+    return pow(step, lines);
+}
+
+double ucad_zoomfactor_precise_gain(const UcadTuning *tune)
+{
+    /* 60 is the AutoCAD default, one notch of 1.6x. That gain is exactly 1. */
+    double step = 1.0 + zoomfactor_clamped(tune) / 100.0;
+    return log(step) / log(1.6);
+}
+
+static void zoom_about_cursor(UcadView *view, UcadViewport vp, double cursor_x, double cursor_y,
+                              double factor, const UcadTuning *tune)
+{
+    if (!(factor > 0.0)) {
+        return;
+    }
+    double old_ppu = exp(view->target_log_ppu);
+    if (!(old_ppu > 0.0)) {
+        return;
+    }
+    double new_ppu = clamp_ppu(old_ppu * factor, tune);
+    if (!(new_ppu > 0.0)) {
+        return;
+    }
+    /* Anchor on the target view so a smoothed zoom still settles under the cursor. */
     double cx = (double)vp.x + (double)vp.w * 0.5;
     double cy = (double)vp.y + (double)vp.h * 0.5;
-    double old_ppu = exp(view->target_log_ppu);
-    double new_ppu = clamp_ppu(old_ppu * exp(scroll_up_px * tune->zoom_per_pixel), tune);
-    /* Anchor on the target view so a smoothed zoom still settles under the cursor. */
-    wx = view->target_center_x + (cursor_x - cx) / old_ppu;
-    wy = view->target_center_y - (cursor_y - cy) / old_ppu;
+    double wx = view->target_center_x + (cursor_x - cx) / old_ppu;
+    double wy = view->target_center_y - (cursor_y - cy) / old_ppu;
     view->target_log_ppu = log(new_ppu);
     view->target_center_x = wx - (cursor_x - cx) / new_ppu;
     view->target_center_y = wy + (cursor_y - cy) / new_ppu;
+}
+
+void ucad_view_zoom_at(UcadView *view, UcadViewport vp, double cursor_x, double cursor_y,
+                       double scroll_up_px, const UcadTuning *tune)
+{
+    zoom_about_cursor(view, vp, cursor_x, cursor_y, exp(scroll_up_px * tune->zoom_per_pixel), tune);
+}
+
+void ucad_view_zoom_by(UcadView *view, UcadViewport vp, double cursor_x, double cursor_y,
+                       double factor, const UcadTuning *tune)
+{
+    zoom_about_cursor(view, vp, cursor_x, cursor_y, factor, tune);
+}
+
+void ucad_view_fit(UcadView *view, double min_x, double min_y, double max_x, double max_y,
+                   float width_px, float height_px, const UcadTuning *tune)
+{
+    if (!view || !tune || !(width_px > 0.0f) || !(height_px > 0.0f)) {
+        return;
+    }
+    if (max_x < min_x) {
+        double swap = min_x;
+        min_x = max_x;
+        max_x = swap;
+    }
+    if (max_y < min_y) {
+        double swap = min_y;
+        min_y = max_y;
+        max_y = swap;
+    }
+    /* A point or a flat line still needs a finite scale. Expand about the center. */
+    if (max_x - min_x < 1.0e-9) {
+        min_x -= 0.5;
+        max_x += 0.5;
+    }
+    if (max_y - min_y < 1.0e-9) {
+        min_y -= 0.5;
+        max_y += 0.5;
+    }
+    /* 2.5% on each side. The center stays the midpoint of the geometry. */
+    double dx = (max_x - min_x) * 1.05;
+    double dy = (max_y - min_y) * 1.05;
+    double ppu_x = (double)width_px / dx;
+    double ppu_y = (double)height_px / dy;
+    double ppu = ppu_x < ppu_y ? ppu_x : ppu_y;
+    ucad_view_set_ppu(view, ppu, tune);
+    ucad_view_set_center(view, (min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
 }
 
 void ucad_view_pan_pixels(UcadView *view, double dx_right_px, double dy_up_px,

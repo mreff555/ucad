@@ -13,6 +13,8 @@ add_executable(ucad
     src/text.c
     src/shell.c
     src/scene.c
+    src/dxf.c
+    src/dxf_write.c
     src/selftest.c
     src/spirv.c
 )

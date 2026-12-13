@@ -25,9 +25,25 @@ typedef struct UcadLine {
     UcadColor color;
 } UcadLine;
 
+typedef struct UcadTri {
+    float x0, y0, x1, y1, x2, y2;
+    UcadColor color;
+} UcadTri;
+
+/* A wipeout mask is drawn after lines[0, after_line) and before the lines that follow. */
+typedef struct UcadMask {
+    int after_line;
+    int tri0;
+    int ntri;
+} UcadMask;
+
 typedef struct UcadGlyph {
     float x, y, w, h;
     float u0, v0, u1, v1;
+    /* World CCW radians. UI text stays 0. The quad edges are derived from this. */
+    float angle;
+    /* tan(oblique). Positive leans the top to the right of the baseline. UI text stays 0. */
+    float shear;
     UcadColor color;
 } UcadGlyph;
 
@@ -50,12 +66,18 @@ typedef struct UcadView {
 } UcadView;
 
 /*
- * Resolution hooks. A mouse notch arrives as a line count. A trackpad arrives
- * as pixels. wheel_pixels_per_line is the conversion between those units.
+ * zoomfactor matches AutoCAD. Each mouse notch multiplies the view by
+ * 1 + zoomfactor/100, so 60 is 1.6x and 100 is 2x. Precise trackpad zoom is
+ * scaled in log space against that 1.6x step, so the default keeps the
+ * previous trackpad feel. Notch pan is a fixed pixel step and ignores zoomfactor.
  */
+#define UCAD_ZOOMFACTOR_DEFAULT 60.0
+#define UCAD_ZOOMFACTOR_MIN 3.0
+#define UCAD_ZOOMFACTOR_MAX 100.0
+#define UCAD_NOTCH_PAN_PX 80.0
 typedef struct UcadTuning {
     double zoom_per_pixel;
-    double wheel_pixels_per_line;
+    double zoomfactor;
     double pan_gain;
     double smooth_tau_sec;
     double min_pixels_per_unit;
@@ -71,7 +93,8 @@ typedef enum UcadKey {
     UCAD_KEY_BACKSPACE,
     UCAD_KEY_LEFT,
     UCAD_KEY_RIGHT,
-    UCAD_KEY_SPACE
+    UCAD_KEY_SPACE,
+    UCAD_KEY_TAB
 } UcadKey;
 
 typedef enum UcadEventKind {
@@ -130,6 +153,12 @@ void ucad_scroll_to_pixels(const UcadTuning *tune, double dx, double dy, int pre
                            double *out_dx, double *out_dy);
 void ucad_view_zoom_at(UcadView *view, UcadViewport vp, double cursor_x, double cursor_y,
                        double scroll_up_px, const UcadTuning *tune);
+void ucad_view_zoom_by(UcadView *view, UcadViewport vp, double cursor_x, double cursor_y,
+                       double factor, const UcadTuning *tune);
+void ucad_view_fit(UcadView *view, double min_x, double min_y, double max_x, double max_y,
+                   float width_px, float height_px, const UcadTuning *tune);
+double ucad_zoomfactor_scale(const UcadTuning *tune, double lines);
+double ucad_zoomfactor_precise_gain(const UcadTuning *tune);
 void ucad_view_pan_pixels(UcadView *view, double dx_right_px, double dy_up_px,
                           const UcadTuning *tune);
 void ucad_view_smooth(UcadView *view, double dt_sec, const UcadTuning *tune);
@@ -153,6 +182,26 @@ float ucad_text_width(const char *text, float scale);
 int ucad_text_glyphs(UcadGlyph *out, int cap, float x, float y, float scale,
                      UcadColor color, const char *text);
 
+enum {
+    UCAD_DRAW_NONE = 0,
+    UCAD_DRAW_LINE = 1,
+    UCAD_DRAW_RECT = 2
+};
+
+enum {
+    UCAD_OSNAP_END = 1 << 0,
+    UCAD_OSNAP_MID = 1 << 1,
+    UCAD_OSNAP_CEN = 1 << 2,
+    UCAD_OSNAP_NOD = 1 << 3,
+    UCAD_OSNAP_QUA = 1 << 4,
+    UCAD_OSNAP_INT = 1 << 5,
+    UCAD_OSNAP_PER = 1 << 6,
+    UCAD_OSNAP_NEA = 1 << 7,
+    UCAD_OSNAP_NONE = 1 << 8
+};
+
+typedef struct UcadDocs UcadDocs;
+
 typedef struct UcadShell {
     int activity;
     int command_open;
@@ -160,7 +209,79 @@ typedef struct UcadShell {
     int command_len;
     int caret;
     char status[320];
+    /* Active LINE or RECT. Segments already accepted stay on Escape. */
+    int draw_mode;
+    int draw_points;
+    int draw_anchor;
+    double draw_x0, draw_y0;
+    double draw_x, draw_y;
+    int have_last;
+    double last_x, last_y;
+    int saved_have_last;
+    double saved_last_x, saved_last_y;
+    int osnap_on;
+    int osnap_modes;
+    int osnap_override;
+    int grid_on;
+    double grid_spacing;
+    /* Right-hand column. A drag sticks until the column closes. */
+    int panel_open;
+    int panel_user;
+    float panel_width;
+    float panel_scroll;
+    int panel_drag;
+    int panel_reveal;
+    int cards[4];
+    int card_count;
+    char last_command[512];
+    int last_len;
+    /* Documents for close and db. NULL keeps the one drawing passed to submit. */
+    UcadDocs *docs;
+    /* 1 asks Yes/No/Cancel. 2 asks for a path. close_index is the tab. */
+    int close_phase;
+    int close_index;
 } UcadShell;
+
+enum { UCAD_CARD_STYLE = 1 };
+
+enum {
+    UCAD_PANEL_NONE = 0,
+    UCAD_PANEL_COLLAPSE = 1,
+    UCAD_PANEL_DRAG = 2,
+    UCAD_PANEL_CLOSE = 3,
+    UCAD_PANEL_LINEWEIGHT = 4
+};
+
+typedef struct UcadPanelHit {
+    int action;
+    int card;
+} UcadPanelHit;
+
+typedef struct UcadCardGeom {
+    int kind;
+    float x, y, w, h;
+    float close_x, close_y, close_w, close_h;
+    float row_x, row_y, row_w, row_h;
+} UcadCardGeom;
+
+typedef struct UcadPanelGeom {
+    int open;
+    float x, y, w, h;
+    float header;
+    float gutter;
+    float scroll;
+    float content_h;
+    float close_x, close_y, close_w, close_h;
+    int ncard;
+    UcadCardGeom cards[4];
+} UcadPanelGeom;
+
+typedef struct UcadSnap {
+    int use;
+    int marker;
+    int grid;
+    double x, y;
+} UcadSnap;
 
 typedef struct UcadLayout {
     float scale;
@@ -169,15 +290,278 @@ typedef struct UcadLayout {
     UcadViewport status;
     UcadViewport command;
     UcadViewport viewport;
+    UcadViewport panel;
 } UcadLayout;
+
+typedef struct UcadDrawing UcadDrawing;
 
 void ucad_shell_init(UcadShell *shell);
 void ucad_layout_build(UcadLayout *layout, float width_px, float height_px, float scale,
-                       int command_open);
+                       int command_open, float panel_px);
+float ucad_panel_width(const UcadShell *shell, const UcadDrawing *drawing, float width_px,
+                       float height_px, float scale);
+void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
+                         UcadPanelGeom *out);
+int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, float x,
+                   float y, UcadPanelHit *hit);
+void ucad_shell_show_style(UcadShell *shell);
+void ucad_panel_collapse(UcadShell *shell);
+void ucad_panel_close_card(UcadShell *shell, int index);
+void ucad_panel_scroll(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, double dy);
+void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float scale, float edge_x);
+void ucad_panel_reveal(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing);
 int ucad_shell_text(UcadShell *shell, unsigned codepoint);
 int ucad_shell_key(UcadShell *shell, int key, int pressed);
-void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float scale);
+/*
+ * Model space, in AutoCAD's sense. block_owned entities belong to a BLOCK.
+ * LINE: (x,y)-(x2,y2). POINT: (x,y).
+ * CIRCLE: center (x,y), radius u0.
+ * ARC: center (x,y), radius u0, start/end degrees u1/u2, counterclockwise.
+ * ELLIPSE: center (x,y), major axis (x2,y2) relative to center, minor/major u0,
+ * start/end parameter radians u1/u2.
+ * POLY: vert0/nvert, flags bit 0 closed, bit 2 spline-fit. Vertex bulge is
+ * tan(sweep/4), left of travel. A spline-frame vertex (flag 16) is not drawn.
+ * Vertex sw/ew are the start and end width of the segment leaving that vertex.
+ * TEXT: (x,y) insertion, (x2,y2) alignment point, height u0, rotation degrees u1,
+ * align_h/align_v, string at text0. flags bit 0 marks MTEXT, bit 1 an ATTRIB.
+ * INSERT: (x,y), scales u0/u1, rotation degrees u2, column/row spacing u3/u4,
+ * extra0/extra1 counts, block index, name at text0 until resolved.
+ * SPLINE: vert0/nvert controls, or fit points when extra0 <= 1. extra0 is the
+ * degree, extra1 the knot count, text0 the knot index in the scalar pool.
+ * Vertex sw is the weight, and 0 means 1. flags are DXF group 70.
+ * HATCH: vert0/nvert boundary. Flag 32 starts a loop and flag 64 closes it.
+ * flags bit 0 is a solid fill. extra0/extra1 select pattern lines.
+ * XLINE and RAY: (x,y) is the finite point and (x2,y2) the direction.
+ * SOLID and TRACE: vert0/nvert corners in file order.
+ * MLINE: vert0/nvert is the path. text0 names the MLINESTYLE. u0 is the scale.
+ * extra1 is the justification (0 top, 1 zero, 2 bottom). flags is group 71.
+ * MULTILEADER: vert0/nvert leader polylines, a UCAD_VERT_LOOP on each start.
+ * x,y and u0,u1 are the text insert, height, and rotation in degrees. u2 is the arrow size.
+ * WIPEOUT: vert0/nvert is the mask polygon in the entity plane.
+ * TOLERANCE: text0 is the plain frame, x,y the insert, u0 the height, u1 the rotation.
+ * (nx,ny,nz) is the extrusion axis, default (0,0,1). z and z2 are elevations.
+ * color 256 is bylayer, 0 is byblock. truecolor is -1 or 0xRRGGBB.
+ * ltype -1 is bylayer, -2 byblock, -3 continuous. weight -1 is bylayer, -2 byblock,
+ * -3 the default 0.25 mm. ltscale multiplies $LTSCALE. style -1 uses the entity height.
+ */
+enum {
+    UCAD_ENT_NONE = 0,
+    UCAD_ENT_LINE,
+    UCAD_ENT_POINT,
+    UCAD_ENT_CIRCLE,
+    UCAD_ENT_ARC,
+    UCAD_ENT_ELLIPSE,
+    UCAD_ENT_POLY,
+    UCAD_ENT_TEXT,
+    UCAD_ENT_INSERT,
+    UCAD_ENT_SPLINE,
+    UCAD_ENT_HATCH,
+    UCAD_ENT_XLINE,
+    UCAD_ENT_RAY,
+    UCAD_ENT_SOLID,
+    UCAD_ENT_TRACE,
+    UCAD_ENT_MLINE,
+    UCAD_ENT_MLEADER,
+    UCAD_ENT_WIPEOUT,
+    UCAD_ENT_TOLERANCE
+};
+
+enum {
+    UCAD_POLY_CLOSED = 1,
+    UCAD_POLY_SPLINE = 4
+};
+
+enum {
+    UCAD_VERT_SPLINE_FRAME = 16,
+    UCAD_VERT_LOOP = 32,
+    UCAD_VERT_CLOSED = 64
+};
+
+enum { UCAD_TEXT_MTEXT = 1, UCAD_TEXT_ATTRIB = 2 };
+
+enum { UCAD_HATCH_SOLID = 1 };
+
+typedef struct UcadVertex {
+    double x, y, z, bulge;
+    double sw, ew;
+    int flags;
+} UcadVertex;
+
+typedef struct UcadPattern {
+    double angle;
+    double bx, by, ox, oy;
+    int dash0;
+    int ndash;
+} UcadPattern;
+
+typedef struct UcadLtype {
+    char name[256];
+    int dash0;
+    int ndash;
+} UcadLtype;
+
+typedef struct UcadStyle {
+    char name[256];
+    double height;
+    double width;
+    double oblique;
+} UcadStyle;
+
+typedef struct UcadMlineElem {
+    double offset;
+    int color;
+    char ltype[64];
+} UcadMlineElem;
+
+typedef struct UcadMlineStyle {
+    char name[256];
+    int flags;
+    int fill_color;
+    double start_angle;
+    double end_angle;
+    int elem0;
+    int nelem;
+} UcadMlineStyle;
+
+typedef struct UcadEntity {
+    int kind;
+    int layer;
+    int color;
+    int truecolor;
+    int flags;
+    int block_owned;
+    int source;
+    double x, y, x2, y2;
+    double z, z2;
+    double nx, ny, nz;
+    double u0, u1, u2, u3, u4;
+    int extra0, extra1;
+    int align_h, align_v;
+    int vert0;
+    int nvert;
+    int text0;
+    int block;
+    /* ltype: -1 bylayer, -2 byblock, -3 continuous, >=0 table index.
+     * weight: -1 bylayer, -2 byblock, -3 default, else hundredths of a millimetre. */
+    int ltype;
+    int weight;
+    double ltscale;
+    int style;
+} UcadEntity;
+
+typedef struct UcadLayer {
+    char name[256];
+    char ltype_name[256];
+    int color;
+    int off;
+    int frozen;
+    int ltype;
+    int lineweight;
+} UcadLayer;
+
+typedef struct UcadBlock {
+    char name[256];
+    double base_x, base_y;
+    int ent0;
+    int nent;
+} UcadBlock;
+
+struct UcadDrawing {
+    UcadLayer *layers;
+    int layer_count;
+    int layer_cap;
+    UcadBlock *blocks;
+    int block_count;
+    int block_cap;
+    UcadEntity *entities;
+    int ent_count;
+    int ent_cap;
+    UcadVertex *verts;
+    int vert_count;
+    int vert_cap;
+    char *strings;
+    int string_len;
+    int string_cap;
+    double *scalars;
+    int scalar_count;
+    int scalar_cap;
+    UcadPattern *patterns;
+    int pattern_count;
+    int pattern_cap;
+    UcadLtype *ltypes;
+    int ltype_count;
+    int ltype_cap;
+    UcadStyle *styles;
+    int style_count;
+    int style_cap;
+    UcadMlineElem *melems;
+    int melem_count;
+    int melem_cap;
+    UcadMlineStyle *mstyles;
+    int mstyle_count;
+    int mstyle_cap;
+    double ltscale;
+    double dimtxt;
+    double dimscale;
+    int lwdisplay;
+    int skipped;
+    int pdmode;
+    double pdsize;
+    int insunits; /* $INSUNITS. Stored and written. Geometry stays in the file's numbers. */
+    int modified; /* Differs from the last successful save or load. */
+    int untitled; /* "Drawing N" while name is empty. 0 is shown as Drawing 1. */
+    char name[256];
+    char path[512];
+};
+
+#define UCAD_DOC_MAX 32
+
+typedef struct UcadDoc {
+    UcadDrawing drawing;
+    UcadView view;
+} UcadDoc;
+
+struct UcadDocs {
+    UcadDoc items[UCAD_DOC_MAX];
+    int count;
+    int active;
+    int next_untitled;
+    double ppu;
+};
+
+void ucad_drawing_init(UcadDrawing *drawing);
+void ucad_drawing_free(UcadDrawing *drawing);
+void ucad_docs_init(UcadDocs *docs, double ppu);
+void ucad_docs_free(UcadDocs *docs);
+int ucad_docs_add(UcadDocs *docs);
+void ucad_docs_close(UcadDocs *docs, int index);
+int ucad_dxf_load(UcadDrawing *drawing, const char *path, char *error, size_t error_n);
+int ucad_dxf_save(const UcadDrawing *drawing, const char *path, int *unwritten, char *error,
+                  size_t error_n);
+int ucad_drawing_model_count(const UcadDrawing *drawing);
+int ucad_drawing_bounds(const UcadDrawing *drawing, double *min_x, double *min_y, double *max_x,
+                        double *max_y);
+void ucad_aci_rgb(int aci, int *r, int *g, int *b);
+void ucad_drawing_status(const UcadDrawing *drawing, char *out, size_t out_n);
+void ucad_drawing_fit_view(UcadView *view, const UcadTuning *tune, const UcadDrawing *drawing,
+                           float width_px, float height_px);
+int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
+int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
+int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
+int ucad_drawing_pop_line(UcadDrawing *drawing, double *x, double *y);
+void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
+                       double from_x, double from_y, int have_from, double x, double y, UcadSnap *out);
+
+void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float scale,
+                       UcadDrawing *drawing, float view_w, float view_h);
+void ucad_shell_pick(UcadShell *shell, UcadDrawing *drawing, double x, double y);
+void ucad_shell_snap_miss(UcadShell *shell);
+void ucad_shell_completion(const UcadShell *shell, const UcadView *view, const UcadTuning *tune,
+                           float scale, const UcadDrawing *drawing, char *out, size_t out_n);
 int ucad_shell_activity_at(const UcadLayout *layout, float x, float y);
+int ucad_tab_rect(const UcadShell *shell, const UcadLayout *layout, int index, float *x, float *y,
+                  float *w, float *h);
+int ucad_tab_at(const UcadShell *shell, const UcadLayout *layout, float x, float y);
 
 typedef struct UcadFrame {
     UcadRect *rects;
@@ -189,17 +573,37 @@ typedef struct UcadFrame {
     UcadGlyph *glyphs;
     int glyph_count;
     int glyph_cap;
+    UcadTri *tris;
+    int tri_count;
+    int tri_cap;
+    UcadTri *masks;
+    int mask_count;
+    int mask_cap;
+    UcadMask *mask_spans;
+    int mask_span_count;
+    int mask_span_cap;
 } UcadFrame;
+
+void ucad_drawing_draw(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                       const UcadDrawing *drawing);
 
 void ucad_frame_reset(UcadFrame *frame);
 void ucad_frame_free(UcadFrame *frame);
 int ucad_frame_rect(UcadFrame *frame, UcadRect rect);
 int ucad_frame_line(UcadFrame *frame, UcadLine line);
+int ucad_frame_tri(UcadFrame *frame, UcadTri tri);
+int ucad_frame_mask(UcadFrame *frame, UcadTri tri, int after_line);
+void ucad_frame_text(UcadFrame *frame, float x, float y, float scale, UcadColor color,
+                     const char *message);
+/* x,y is the unrotated top-left. angle is world CCW radians about the baseline. */
+void ucad_frame_text_rotated(UcadFrame *frame, float x, float y, float scale, float angle,
+                             float x_factor, float shear, UcadColor color, const char *message);
 
 void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
                       const UcadLayout *layout, const UcadShell *shell,
                       const UcadTuning *tune, double cursor_wx, double cursor_wy,
-                      int cursor_inside, double fps, const char *backend);
+                      int cursor_inside, double fps, const char *backend,
+                      const UcadDrawing *drawing);
 
 int ucad_clip_line(float *x0, float *y0, float *x1, float *y1,
                    float xmin, float ymin, float xmax, float ymax);
@@ -220,6 +624,7 @@ int ucad_gpu_begin(UcadGpu *gpu, UcadColor clear);
 void ucad_gpu_scissor(UcadGpu *gpu, int x, int y, int w, int h);
 void ucad_gpu_rects(UcadGpu *gpu, const UcadRect *rects, int count);
 void ucad_gpu_lines(UcadGpu *gpu, const UcadLine *lines, int count);
+void ucad_gpu_tris(UcadGpu *gpu, const UcadTri *tris, int count);
 void ucad_gpu_glyphs(UcadGpu *gpu, const UcadGlyph *glyphs, int count);
 void ucad_gpu_end(UcadGpu *gpu);
 void ucad_gpu_info(const UcadGpu *gpu, UcadGpuInfo *info);

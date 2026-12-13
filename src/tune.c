@@ -8,7 +8,7 @@
 void ucad_tuning_default(UcadTuning *tune)
 {
     tune->zoom_per_pixel = 0.0025;
-    tune->wheel_pixels_per_line = 80.0;
+    tune->zoomfactor = UCAD_ZOOMFACTOR_DEFAULT;
     tune->pan_gain = 1.0;
     tune->smooth_tau_sec = 0.045;
     tune->min_pixels_per_unit = 1.0e-6;
@@ -37,8 +37,9 @@ static void apply_line(UcadTuning *tune, char *line)
     double number = atof(value);
     if (strcmp(key, "zoom_per_pixel") == 0) {
         tune->zoom_per_pixel = number;
-    } else if (strcmp(key, "wheel_pixels_per_line") == 0 && number > 0.0) {
-        tune->wheel_pixels_per_line = number;
+    } else if (strcmp(key, "zoomfactor") == 0 &&
+               number >= UCAD_ZOOMFACTOR_MIN && number <= UCAD_ZOOMFACTOR_MAX) {
+        tune->zoomfactor = number;
     } else if (strcmp(key, "pan_gain") == 0) {
         tune->pan_gain = number;
     } else if (strcmp(key, "smooth_tau_sec") == 0 && number >= 0.0) {

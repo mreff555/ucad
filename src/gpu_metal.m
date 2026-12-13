@@ -7,6 +7,7 @@
 #include "ucad.h"
 #include "native.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,7 @@ static const char *kShader =
     "    float4 color;\n"
     "    float2 uv;\n"
     "};\n"
-    "struct Quad { float4 box; float4 uv; float4 color; };\n"
+    "struct Quad { float4 box; float4 uv; float4 color; float4 edges; };\n"
     "struct LineV { float4 xy; float4 color; };\n"
     "static float2 corner_of(uint vid) {\n"
     "    float2 c[6] = { float2(0,0), float2(1,0), float2(0,1),\n"
@@ -38,7 +39,7 @@ static const char *kShader =
     "                    constant PC &pc [[buffer(0)]], const device Quad *quads [[buffer(1)]]) {\n"
     "    Quad q = quads[iid];\n"
     "    float2 corner = corner_of(vid);\n"
-    "    float2 p = q.box.xy + corner * q.box.zw;\n"
+    "    float2 p = q.box.xy + corner.x * q.edges.xy + corner.y * q.edges.zw;\n"
     "    float2 uv = q.uv.xy + corner * (q.uv.zw - q.uv.xy);\n"
     "    VOut o;\n"
     "    o.pos = float4(to_ndc(p, pc), 0.0, 1.0);\n"
@@ -66,6 +67,7 @@ typedef struct GpuQuad {
     float box[4];
     float uv[4];
     float color[4];
+    float edges[4];
 } GpuQuad;
 
 typedef struct GpuLineV {
@@ -83,6 +85,7 @@ struct UcadGpu {
     id<MTLRenderPipelineState> solid;
     id<MTLRenderPipelineState> glyph;
     id<MTLRenderPipelineState> lines;
+    id<MTLRenderPipelineState> tris;
     id<MTLSamplerState> sampler;
     id<MTLTexture> font;
     id<MTLBuffer> buffer;
@@ -144,8 +147,10 @@ static int build_pipelines(UcadGpu *gpu, MTLPixelFormat format)
                                MTLPrimitiveTopologyClassTriangle, format);
     gpu->lines = make_pipeline(gpu->device, library, @"vs_line", @"fs_solid",
                                MTLPrimitiveTopologyClassLine, format);
+    gpu->tris = make_pipeline(gpu->device, library, @"vs_line", @"fs_solid",
+                              MTLPrimitiveTopologyClassTriangle, format);
     [library release];
-    return gpu->solid && gpu->glyph && gpu->lines;
+    return gpu->solid && gpu->glyph && gpu->lines && gpu->tris;
 }
 
 static int upload_font(UcadGpu *gpu)
@@ -265,6 +270,7 @@ void ucad_gpu_destroy(UcadGpu *gpu)
     [gpu->solid release];
     [gpu->glyph release];
     [gpu->lines release];
+    [gpu->tris release];
     [gpu->sampler release];
     [gpu->font release];
     [gpu->buffer release];
@@ -429,6 +435,10 @@ void ucad_gpu_rects(UcadGpu *gpu, const UcadRect *rects, int count)
         dst[i].color[1] = rects[i].color.g;
         dst[i].color[2] = rects[i].color.b;
         dst[i].color[3] = rects[i].color.a;
+        dst[i].edges[0] = rects[i].w;
+        dst[i].edges[1] = 0.0f;
+        dst[i].edges[2] = 0.0f;
+        dst[i].edges[3] = rects[i].h;
     }
     [gpu->encoder setRenderPipelineState:gpu->solid];
     bind_pc(gpu);
@@ -466,6 +476,38 @@ void ucad_gpu_lines(UcadGpu *gpu, const UcadLine *lines, int count)
     [gpu->encoder drawPrimitives:MTLPrimitiveTypeLine vertexStart:0 vertexCount:(NSUInteger)count * 2];
 }
 
+void ucad_gpu_tris(UcadGpu *gpu, const UcadTri *tris, int count)
+{
+    if (!gpu || !gpu->encoder || gpu->reject || count <= 0) {
+        return;
+    }
+    size_t bytes = (size_t)count * 3 * sizeof(GpuLineV);
+    size_t offset = 0;
+    GpuLineV *dst = bump(gpu, bytes, &offset);
+    if (!dst) {
+        fprintf(stderr, "ucad metal: triangle upload exceeds the frame buffer\n");
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        dst[i * 3].xy[0] = tris[i].x0;
+        dst[i * 3].xy[1] = tris[i].y0;
+        dst[i * 3 + 1].xy[0] = tris[i].x1;
+        dst[i * 3 + 1].xy[1] = tris[i].y1;
+        dst[i * 3 + 2].xy[0] = tris[i].x2;
+        dst[i * 3 + 2].xy[1] = tris[i].y2;
+        for (int v = 0; v < 3; v++) {
+            dst[i * 3 + v].color[0] = tris[i].color.r;
+            dst[i * 3 + v].color[1] = tris[i].color.g;
+            dst[i * 3 + v].color[2] = tris[i].color.b;
+            dst[i * 3 + v].color[3] = tris[i].color.a;
+        }
+    }
+    [gpu->encoder setRenderPipelineState:gpu->tris];
+    bind_pc(gpu);
+    [gpu->encoder setVertexBuffer:gpu->buffer offset:offset atIndex:1];
+    [gpu->encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)count * 3];
+}
+
 void ucad_gpu_glyphs(UcadGpu *gpu, const UcadGlyph *glyphs, int count)
 {
     if (!gpu || !gpu->encoder || gpu->reject || count <= 0) {
@@ -491,6 +533,13 @@ void ucad_gpu_glyphs(UcadGpu *gpu, const UcadGlyph *glyphs, int count)
         dst[i].color[1] = glyphs[i].color.g;
         dst[i].color[2] = glyphs[i].color.b;
         dst[i].color[3] = glyphs[i].color.a;
+        float c = cosf(glyphs[i].angle);
+        float s = sinf(glyphs[i].angle);
+        float shear = glyphs[i].shear;
+        dst[i].edges[0] = c * glyphs[i].w;
+        dst[i].edges[1] = -s * glyphs[i].w;
+        dst[i].edges[2] = (s - shear * c) * glyphs[i].h;
+        dst[i].edges[3] = (c + shear * s) * glyphs[i].h;
     }
     [gpu->encoder setRenderPipelineState:gpu->glyph];
     bind_pc(gpu);

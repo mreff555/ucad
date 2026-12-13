@@ -153,6 +153,8 @@ static int key_of(WPARAM key)
         return UCAD_KEY_RIGHT;
     case VK_SPACE:
         return UCAD_KEY_SPACE;
+    case VK_TAB:
+        return UCAD_KEY_TAB;
     default:
         return UCAD_KEY_NONE;
     }

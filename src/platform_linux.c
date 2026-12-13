@@ -102,6 +102,8 @@ static int key_of(KeySym sym)
         return UCAD_KEY_RIGHT;
     case XK_space:
         return UCAD_KEY_SPACE;
+    case XK_Tab:
+        return UCAD_KEY_TAB;
     default:
         return UCAD_KEY_NONE;
     }

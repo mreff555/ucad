@@ -15,6 +15,10 @@ static void expect(int condition, const char *message)
     }
 }
 
+static void expect_snap(const UcadDrawing *drawing, const UcadShell *shell, double x, double y, int have_from,
+                        double from_x, double from_y, int use, int marker, int grid, double sx, double sy,
+                        const char *message);
+
 static int near(double value, double expected)
 {
     double scale = fabs(expected);
@@ -22,6 +26,24 @@ static int near(double value, double expected)
         scale = 1.0;
     }
     return fabs(value - expected) <= 1.0e-6 * scale;
+}
+
+static int point_in_tri(float px, float py, const UcadTri *tri)
+{
+    float x0 = tri->x0;
+    float y0 = tri->y0;
+    float x1 = tri->x1;
+    float y1 = tri->y1;
+    float x2 = tri->x2;
+    float y2 = tri->y2;
+    float den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if (fabsf(den) < 1.0e-4f) {
+        return 0;
+    }
+    float a = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / den;
+    float b = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / den;
+    float c = 1.0f - a - b;
+    return a >= -1.0e-3f && b >= -1.0e-3f && c >= -1.0e-3f;
 }
 
 static void test_view(void)
@@ -72,16 +94,34 @@ static void test_scroll_resolution(void)
 {
     UcadTuning tune;
     ucad_tuning_default(&tune);
-    tune.wheel_pixels_per_line = 80.0;
     double dx = 0.0;
     double dy = 0.0;
     ucad_scroll_to_pixels(&tune, 0.0, 1.0, 0, &dx, &dy);
-    expect(near(dy, 80.0), "one wheel line becomes wheel_pixels_per_line");
+    expect(near(dy, UCAD_NOTCH_PAN_PX), "one notch pans by a fixed pixel step");
     ucad_scroll_to_pixels(&tune, 0.0, 12.0, 1, &dx, &dy);
-    expect(near(dy, 12.0), "precise scroll keeps pixel deltas");
-    tune.wheel_pixels_per_line = 40.0;
+    expect(near(dy, 12.0), "precise pan deltas pass through");
+    tune.zoomfactor = 100.0;
     ucad_scroll_to_pixels(&tune, -2.0, 0.0, 0, &dx, &dy);
-    expect(near(dx, -80.0), "wheel resolution hook scales both axes");
+    expect(near(dx, -2.0 * UCAD_NOTCH_PAN_PX), "zoomfactor does not change notch pan");
+    ucad_scroll_to_pixels(&tune, 0.0, 12.0, 1, &dx, &dy);
+    expect(near(dy, 12.0), "zoomfactor does not change precise pan");
+    expect(near(ucad_zoomfactor_scale(&tune, 1.0), 2.0), "zoomfactor 100 doubles one notch");
+    tune.zoomfactor = UCAD_ZOOMFACTOR_DEFAULT;
+    expect(near(ucad_zoomfactor_scale(&tune, 1.0), 1.6), "zoomfactor 60 is 1.6 per notch");
+    expect(near(ucad_zoomfactor_precise_gain(&tune), 1.0), "zoomfactor 60 leaves trackpad zoom unchanged");
+    tune.zoomfactor = 100.0;
+    expect(near(ucad_zoomfactor_precise_gain(&tune), log(2.0) / log(1.6)),
+           "zoomfactor 100 scales trackpad zoom by log steps");
+
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    tune.smooth_tau_sec = 0.0;
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    ucad_view_zoom_by(&view, viewport, 150.0, 50.0, 2.0, &tune);
+    ucad_view_smooth(&view, 1.0, &tune);
+    expect(near(view.pixels_per_unit, 20.0), "zoom_by doubles pixels per unit");
+    expect(near(view.center_x, 2.5), "zoom_by keeps the cursor's world x");
+    expect(near(view.center_y, 0.0), "zoom_by keeps the cursor's world y");
 }
 
 static void test_clip(void)
@@ -186,10 +226,130 @@ static void test_shell(void)
     UcadView view;
     ucad_view_init(&view, 16.0);
     expect(ucad_shell_key(&shell, UCAD_KEY_RETURN, 1) == UCAD_SHELL_SUBMIT, "enter submits");
-    ucad_shell_submit(&shell, &view, &tune, 2.0f);
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
     ucad_view_smooth(&view, 1.0, &tune);
     expect(!shell.command_open, "command line closes");
     expect(near(view.pixels_per_unit, 20.0), "ppu command sets the zoom");
+    snprintf(shell.command, sizeof shell.command, "zoomfactor");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
+    expect(strcmp(shell.status, "Zoomfactor 60") == 0, "bare zoomfactor reports the current value");
+    snprintf(shell.command, sizeof shell.command, "zoomfactor 10");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
+    expect(strcmp(shell.status, "Zoomfactor 10") == 0, "zoomfactor sets the value");
+    snprintf(shell.command, sizeof shell.command, "zoomfactor 2");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
+    expect(strcmp(shell.status, "Zoomfactor must be from 3 to 100") == 0, "zoomfactor rejects 2");
+    expect(near(tune.zoomfactor, 10.0), "a rejected zoomfactor leaves the value");
+    snprintf(shell.command, sizeof shell.command, "ZOOMFACTOR");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
+    expect(strcmp(shell.status, "Zoomfactor 10") == 0, "command names are case-insensitive");
+    snprintf(shell.command, sizeof shell.command, "nope");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
+    expect(strcmp(shell.status, "Unknown command: nope") == 0, "an unknown name is still unknown");
+
+    ucad_shell_init(&shell);
+    ucad_tuning_default(&tune);
+    ucad_view_init(&view, 16.0);
+    const char *zoomf = "zoomf";
+    for (int i = 0; zoomf[i]; i++) {
+        ucad_shell_text(&shell, (unsigned)zoomf[i]);
+    }
+    char ghost[80];
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "actor <60>: ") == 0, "zoomf ghosts the rest of zoomfactor");
+    expect(ucad_shell_key(&shell, UCAD_KEY_RIGHT, 1) == UCAD_SHELL_IGNORED, "right arrow does not complete");
+    expect(strcmp(shell.command, "zoomf") == 0, "right arrow leaves the prefix");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab is handled");
+    expect(strcmp(shell.command, "zoomfactor ") == 0, "tab completes zoomfactor and a space");
+    expect(shell.caret == shell.command_len, "caret sits after the completed name");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab does not submit");
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "<60>: ") == 0, "a finished name ghosts the current value");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab on a finished name is handled");
+    expect(strcmp(shell.command, "zoomfactor ") == 0, "tab does not duplicate a finished name");
+
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'z');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "oom <50>: ") == 0, "z completes to zoom, not zoomfactor");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'h');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "elp") == 0, "help ghosts the name without a value");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "an <0, 0>: ") == 0, "p completes to pan");
+    ucad_shell_key(&shell, UCAD_KEY_LEFT, 1);
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(ghost[0] == 0, "a caret in the middle hides the ghost");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab in the middle is swallowed");
+    expect(strcmp(shell.command, "p") == 0 && shell.caret == 0, "tab in the middle does not rewrite the line");
+
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'o');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "pen <->: ") == 0, "o completes to open");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ine <x,y>: ") == 0, "l completes to line");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'r');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ect <x,y>: ") == 0, "r completes to rect");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    const char *recta = "recta";
+    for (int i = 0; recta[i]; i++) {
+        ucad_shell_text(&shell, (unsigned)recta[i]);
+    }
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ngle <x,y>: ") == 0, "recta completes to rectangle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ave <->: ") == 0, "s completes to save");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'n');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ap <off>: ") == 0, "sn completes to snap");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'e');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ns <0.0025>: ") == 0, "se completes to sens");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'o');
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "nap <end,mid,cen>: ") == 0, "os completes to osnap");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'c');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "lose") == 0, "c completes to close");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'd');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "b") == 0, "d completes to db");
+
+    UcadShell repeat;
+    ucad_shell_init(&repeat);
+    expect(ucad_shell_key(&repeat, UCAD_KEY_RETURN, 1) == UCAD_SHELL_IGNORED, "enter before a command does nothing");
+    expect(strcmp(repeat.status, "Ready") == 0, "first enter leaves Ready");
+    const char *again = "zoom 200";
+    for (int i = 0; again[i]; i++) {
+        ucad_shell_text(&repeat, (unsigned)again[i]);
+    }
+    expect(ucad_shell_key(&repeat, UCAD_KEY_RETURN, 1) == UCAD_SHELL_SUBMIT, "enter submits zoom");
+    ucad_shell_submit(&repeat, &view, &tune, 2.0f, NULL, 100.0f, 100.0f);
+    ucad_view_smooth(&view, 1.0, &tune);
+    expect(!repeat.command_open, "zoom closes the command line");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_SPACE, 1) == UCAD_SHELL_IGNORED, "space does not repeat a command");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_RETURN, 1) == UCAD_SHELL_SUBMIT, "enter repeats the last command");
+    expect(!repeat.command_open && strcmp(repeat.command, "zoom 200") == 0, "repeat keeps the arguments and the box closed");
+    ucad_shell_submit(&repeat, &view, &tune, 2.0f, NULL, 100.0f, 100.0f);
+    expect(!repeat.command_open, "a repeated command stays closed");
 }
 
 static void test_tune_file(void)
@@ -200,13 +360,13 @@ static void test_tune_file(void)
     if (!file) {
         return;
     }
-    fputs("zoom_per_pixel 0.01\nwheel_pixels_per_line 40\nprecise_scroll zoom\n# comment\n", file);
+    fputs("zoom_per_pixel 0.01\nzoomfactor 40\nzoomfactor 2\nwheel_pixels_per_line 80\nprecise_scroll zoom\n# comment\n", file);
     fclose(file);
     UcadTuning tune;
     ucad_tuning_default(&tune);
     expect(ucad_tuning_load_file(&tune, path), "load tuning file");
     expect(near(tune.zoom_per_pixel, 0.01), "zoom_per_pixel hook");
-    expect(near(tune.wheel_pixels_per_line, 40.0), "wheel hook");
+    expect(near(tune.zoomfactor, 40.0), "zoomfactor hook");
     expect(tune.precise_scroll_pans == 0, "precise scroll mode");
     remove(path);
 }
@@ -227,6 +387,2378 @@ static void test_spirv(void)
     }
 }
 
+static void test_ghost_draw(void)
+{
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    const char *prefix = "zoomf";
+    for (int i = 0; prefix[i]; i++) {
+        ucad_shell_text(&shell, (unsigned)prefix[i]);
+    }
+    UcadLayout layout;
+    ucad_layout_build(&layout, 1280.0f, 800.0f, 2.0f, shell.command_open, 0.0f);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "ghost draw job pool");
+    if (!jobs) {
+        return;
+    }
+    ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", NULL);
+    int ghost = 0;
+    int typed = 0;
+    float ghost_x = 1.0e9f;
+    float typed_x = 1.0e9f;
+    for (int i = 0; i < frame.glyph_count; i++) {
+        UcadGlyph glyph = frame.glyphs[i];
+        if (glyph.color.a > 0.99f && glyph.color.r > 0.99f && glyph.color.g > 0.99f && glyph.color.b > 0.99f) {
+            typed++;
+            if (glyph.x < typed_x) {
+                typed_x = glyph.x;
+            }
+        }
+        if (fabsf(glyph.color.a - 0.62f) < 0.01f && glyph.color.b > glyph.color.g && glyph.color.g > glyph.color.r) {
+            ghost++;
+            if (glyph.x < ghost_x) {
+                ghost_x = glyph.x;
+            }
+        }
+    }
+    expect(typed >= 4, "typed command text is white");
+    expect(ghost > 8, "completion is drawn in dim light blue");
+    expect(ghost_x > typed_x, "the ghost starts after the typed prefix");
+    ucad_frame_free(&frame);
+    ucad_jobs_destroy(jobs);
+}
+
+static int write_text(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        return 0;
+    }
+    fputs(text, file);
+    fclose(file);
+    return 1;
+}
+
+static int ascii_dxf(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return 0;
+    }
+    char buf[64];
+    memset(buf, 0, sizeof buf);
+    size_t n = fread(buf, 1, 18, fp);
+    int binary = n >= 18 && memcmp(buf, "AutoCAD Binary DXF", 18) == 0;
+    int ok = n >= 2 && buf[0] == '0' && buf[1] == '\n' && !binary;
+    int cr = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == '\r') {
+            cr = 1;
+        }
+    }
+    while (!cr) {
+        char block[512];
+        size_t got = fread(block, 1, sizeof block, fp);
+        if (got == 0) {
+            break;
+        }
+        for (size_t i = 0; i < got; i++) {
+            if (block[i] == '\r') {
+                cr = 1;
+            }
+        }
+    }
+    fclose(fp);
+    return ok && !cr;
+}
+
+static const UcadEntity *nth_kind(const UcadDrawing *drawing, int kind, int which)
+{
+    int seen = 0;
+    if (!drawing || !drawing->entities) {
+        return NULL;
+    }
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].kind != kind || drawing->entities[i].block_owned) {
+            continue;
+        }
+        if (seen == which) {
+            return &drawing->entities[i];
+        }
+        seen++;
+    }
+    return NULL;
+}
+
+static int round_trip(const char *src, const char *dst, UcadDrawing *out, char *error, size_t error_n)
+{
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    int unwritten = 0;
+    int ok = ucad_dxf_load(&loaded, src, error, error_n) &&
+             ucad_dxf_save(&loaded, dst, &unwritten, error, error_n) && unwritten == 0;
+    ucad_drawing_free(&loaded);
+    if (!ok) {
+        return 0;
+    }
+    ucad_drawing_init(out);
+    return ucad_dxf_load(out, dst, error, error_n);
+}
+
+static int rgb_is(int aci, int red, int green, int blue)
+{
+    int r = -1;
+    int g = -1;
+    int b = -1;
+    ucad_aci_rgb(aci, &r, &g, &b);
+    return r == red && g == green && b == blue;
+}
+
+static void test_dxf(void)
+{
+    expect(rgb_is(1, 255, 0, 0), "ACI 1 is red");
+    expect(rgb_is(7, 255, 255, 255), "ACI 7 is white");
+    expect(rgb_is(8, 128, 128, 128), "ACI 8 is gray");
+    expect(rgb_is(9, 192, 192, 192), "ACI 9 is light gray");
+    expect(rgb_is(10, 255, 0, 0), "ACI 10 is red");
+    expect(rgb_is(11, 255, 127, 127), "ACI 11 is the pastel of 10");
+    expect(rgb_is(12, 165, 0, 0), "ACI 12 is the next shade of red");
+    expect(rgb_is(13, 165, 82, 82), "ACI 13 pastel");
+    expect(rgb_is(20, 255, 63, 0), "ACI 20");
+    expect(rgb_is(23, 165, 103, 82), "ACI 23 pastel");
+    expect(rgb_is(60, 191, 255, 0), "ACI 60");
+    expect(rgb_is(62, 124, 165, 0), "ACI 62");
+    expect(rgb_is(250, 0x33, 0x33, 0x33), "ACI 250");
+    expect(rgb_is(255, 255, 255, 255), "ACI 255");
+    expect(rgb_is(0, 255, 255, 255), "ACI 0 resolves as white");
+    expect(rgb_is(256, 255, 255, 255), "ACI 256 resolves as white");
+
+    expect(ucad_drawing_model_count(NULL) == 0, "null drawing has no entities");
+    double minx = 0.0;
+    double miny = 0.0;
+    double maxx = 0.0;
+    double maxy = 0.0;
+    expect(!ucad_drawing_bounds(NULL, &minx, &miny, &maxx, &maxy), "null bounds");
+    char status[320];
+    ucad_drawing_status(NULL, status, sizeof status);
+    expect(strcmp(status, "No drawing") == 0, "null status");
+    ucad_drawing_free(NULL);
+    UcadViewport viewport = {0.0f, 0.0f, 800.0f, 600.0f};
+    ucad_drawing_draw(NULL, NULL, viewport, NULL);
+
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    ucad_view_fit(&view, 0.0, 0.0, 100.0, 100.0, 0.0f, 100.0f, &tune);
+    ucad_view_smooth(&view, 1.0, &tune);
+    expect(near(view.pixels_per_unit, 16.0), "fit ignores a zero viewport");
+
+    UcadDrawing empty;
+    ucad_drawing_init(&empty);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "open");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &empty, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "No drawing") == 0, "bare open with no file");
+    snprintf(shell.command, sizeof shell.command, "zoom e");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &empty, 800.0f, 600.0f);
+    ucad_view_smooth(&view, 1.0, &tune);
+    expect(near(view.center_x, 5.0) && near(view.center_y, 3.0), "zoom e with no geometry frames 0,0 to 10,6");
+    double empty_world = 800.0 / view.pixels_per_unit;
+    expect(empty_world > 10.0 * 1.04 && empty_world < 10.0 * 1.2, "empty zoom e margin");
+    ucad_drawing_free(&empty);
+
+    const char *sample_path = "/tmp/ucad-sample.dxf";
+    expect(write_text(sample_path,
+                      "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n"
+                      "0\nLAYER\n2\n0\n70\n0\n62\n7\n"
+                      "0\nLAYER\n2\nWALLS\n70\n0\n62\n1\n"
+                      "0\nLAYER\n2\nOFFLAYER\n70\n0\n62\n-3\n"
+                      "0\nLAYER\n2\nFROZEN\n70\n1\n62\n5\n"
+                      "0\nENDTAB\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nBLOCKS\n"
+                      "0\nBLOCK\n2\n*MODEL_SPACE\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n5000\n11\n10\n21\n5000\n"
+                      "0\nENDBLK\n"
+                      "0\nBLOCK\n2\n*PAPER_SPACE\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n9000\n20\n9000\n11\n9001\n21\n9000\n"
+                      "0\nENDBLK\n"
+                      "0\nBLOCK\n2\n*Paper_Space0\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n8000\n20\n8000\n11\n8001\n21\n8000\n"
+                      "0\nENDBLK\n"
+                      "0\nBLOCK\n2\nBOX\n10\n0\n20\n0\n3\nBOX\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n"
+                      "0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n"
+                      "0\nLINE\n8\nWALLS\n62\n256\n10\n0\n20\n0\n11\n10\n21\n0\n"
+                      "0\nCIRCLE\n8\n0\n10\n5\n20\n5\n40\n2\n"
+                      "0\nARC\n8\n0\n10\n0\n20\n0\n40\n3\n50\n0\n51\n90\n"
+                      "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n4\n20\n0\n10\n4\n20\n3\n10\n0\n20\n3\n"
+                      "0\nTEXT\n8\n0\n10\n1\n20\n1\n40\n2\n1\nHi\n50\n15\n"
+                      "0\nPOINT\n8\n0\n10\n3\n20\n3\n420\n255\n"
+                      "0\nELLIPSE\n8\n0\n10\n8\n20\n2\n11\n3\n21\n0\n40\n0.5\n41\n0\n42\n0\n"
+                      "0\nINSERT\n8\n0\n2\nBOX\n10\n100\n20\n50\n41\n3\n50\n0\n"
+                      "0\nLINE\n8\n0\n67\n1\n10\n1000\n20\n1000\n11\n1100\n21\n1100\n"
+                      "0\nPOLYLINE\n8\n0\n66\n1\n70\n0\n67\n1\n"
+                      "0\nVERTEX\n8\n0\n10\n5000\n20\n5000\n"
+                      "0\nVERTEX\n8\n0\n10\n5100\n20\n5000\n"
+                      "0\nSEQEND\n"
+                      "0\nLINE\n8\nOFFLAYER\n10\n0\n20\n10000\n11\n1\n21\n10000\n"
+                      "0\nLINE\n8\nFROZEN\n10\n-10000\n20\n0\n11\n-9999\n21\n0\n"
+                      "0\nSPLINE\n8\n0\n10\n0\n20\n0\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write sample dxf");
+
+    char error[512];
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    expect(ucad_dxf_load(&drawing, sample_path, error, sizeof error), "load sample");
+    expect(strcmp(drawing.name, "ucad-sample.dxf") == 0, "drawing name is the basename");
+    expect(ucad_drawing_model_count(&drawing) == 10, "sample model count");
+    expect(drawing.skipped == 1, "spline is skipped");
+    expect(drawing.block_count == 2, "paper space is not a block and model space falls back only");
+    int saw_box = 0;
+    int saw_layout = 0;
+    int saw_live_paper = 0;
+    for (int i = 0; i < drawing.block_count; i++) {
+        if (strcmp(drawing.blocks[i].name, "BOX") == 0) {
+            saw_box = 1;
+        }
+        if (strcmp(drawing.blocks[i].name, "*Paper_Space0") == 0) {
+            saw_layout = 1;
+        }
+        if (strcmp(drawing.blocks[i].name, "*PAPER_SPACE") == 0 ||
+            strcmp(drawing.blocks[i].name, "*MODEL_SPACE") == 0) {
+            saw_live_paper = 1;
+        }
+    }
+    expect(saw_box && saw_layout && !saw_live_paper, "inactive paper layout is kept, active paper is not");
+
+    int walls = -1;
+    int off_layer = -1;
+    int frozen = -1;
+    for (int i = 0; i < drawing.layer_count; i++) {
+        if (strcmp(drawing.layers[i].name, "WALLS") == 0) {
+            walls = i;
+        } else if (strcmp(drawing.layers[i].name, "OFFLAYER") == 0) {
+            off_layer = i;
+        } else if (strcmp(drawing.layers[i].name, "FROZEN") == 0) {
+            frozen = i;
+        }
+    }
+    expect(walls >= 0 && drawing.layers[walls].color == 1 && !drawing.layers[walls].off, "WALLS is ACI 1");
+    expect(off_layer >= 0 && drawing.layers[off_layer].off && drawing.layers[off_layer].color == 3, "negative 62 turns a layer off");
+    expect(frozen >= 0 && drawing.layers[frozen].frozen, "layer flag 1 freezes the layer");
+    int bylayer = 0;
+    int arc_ok = 0;
+    int point_color = 0;
+    for (int i = 0; i < drawing.ent_count; i++) {
+        UcadEntity entity = drawing.entities[i];
+        if (entity.block_owned || entity.kind == UCAD_ENT_NONE) {
+            continue;
+        }
+        if (entity.kind == UCAD_ENT_LINE && entity.layer == walls && entity.color == 256) {
+            bylayer = 1;
+        }
+        if (entity.kind == UCAD_ENT_ARC && near(entity.u0, 3.0) && near(entity.u1, 0.0) && near(entity.u2, 90.0)) {
+            arc_ok = 1;
+        }
+        if (entity.kind == UCAD_ENT_POINT && entity.truecolor == 255) {
+            point_color = 1;
+        }
+    }
+    expect(bylayer, "BYLAYER stays 256 until draw time");
+    expect(arc_ok, "arc angles are degrees");
+    expect(point_color, "group 420 true color is stored");
+    expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy), "sample bounds");
+    expect(minx > -0.05 && minx < 0.05, "hidden geometry stays out of min x");
+    expect(miny > -0.05 && miny < 0.05, "hidden geometry stays out of min y");
+    expect(maxx > 105.9 && maxx < 106.1, "insert scale 3 lands at x 106");
+    expect(maxy > 49.9 && maxy < 50.1, "insert and dropped model space stay out of max y");
+    ucad_drawing_status(&drawing, status, sizeof status);
+    expect(strcmp(status, "Opened ucad-sample.dxf (10 entities, 1 skipped)") == 0, "open status");
+
+    expect(!ucad_dxf_load(&drawing, "/tmp/ucad-missing-nope.dxf", error, sizeof error), "missing file fails");
+    expect(strncmp(error, "Cannot open ", 12) == 0, "missing file message");
+    expect(ucad_drawing_model_count(&drawing) == 10, "failed open keeps the entities");
+    expect(strcmp(drawing.name, "ucad-sample.dxf") == 0, "failed open keeps the name");
+    expect(write_text("/tmp/ucad-not-dxf.txt", "hello\n"), "write non-dxf");
+    expect(!ucad_dxf_load(&drawing, "/tmp/ucad-not-dxf.txt", error, sizeof error), "non-dxf fails");
+    expect(strcmp(error, "Not a DXF file") == 0, "non-dxf message");
+    expect(ucad_drawing_model_count(&drawing) == 10, "non-dxf keeps the drawing");
+    FILE *binary = fopen("/tmp/ucad-binary.dxf", "wb");
+    expect(binary != NULL, "binary fixture");
+    if (binary) {
+        fwrite("AutoCAD Binary DXF\r\n\x1a\x00", 1, 22, binary);
+        fclose(binary);
+    }
+    expect(!ucad_dxf_load(&drawing, "/tmp/ucad-binary.dxf", error, sizeof error), "binary dxf fails");
+    expect(strcmp(error, "Binary DXF is not supported") == 0, "binary message");
+    expect(strcmp(drawing.name, "ucad-sample.dxf") == 0, "binary open keeps the drawing");
+    expect(!ucad_dxf_load(NULL, sample_path, error, sizeof error), "null destination does not crash");
+
+    expect(write_text("/tmp/ucad-modelspace.dxf",
+                      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*MODEL_SPACE\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n1\n0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n"),
+           "write model-space fallback");
+    UcadDrawing fallback;
+    ucad_drawing_init(&fallback);
+    expect(ucad_dxf_load(&fallback, "/tmp/ucad-modelspace.dxf", error, sizeof error), "load model-space fallback");
+    expect(ucad_drawing_model_count(&fallback) == 1, "model-space block is used when ENTITIES is empty");
+    expect(fallback.block_count == 0, "model space is not an insertable block");
+    expect(ucad_drawing_bounds(&fallback, &minx, &miny, &maxx, &maxy), "fallback bounds");
+    expect(near(maxx, 1.0) && near(maxy, 1.0), "fallback line");
+    ucad_drawing_free(&fallback);
+
+    expect(write_text("/tmp/ucad-paper.dxf",
+                      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*PAPER_SPACE\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n9\n21\n9\n0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n"),
+           "write paper-only dxf");
+    UcadDrawing paper;
+    ucad_drawing_init(&paper);
+    expect(ucad_dxf_load(&paper, "/tmp/ucad-paper.dxf", error, sizeof error), "load paper-only dxf");
+    expect(ucad_drawing_model_count(&paper) == 0, "paper space alone is not model geometry");
+    expect(!ucad_drawing_bounds(&paper, &minx, &miny, &maxx, &maxy), "paper space has no extents");
+    ucad_drawing_free(&paper);
+
+    expect(write_text("/tmp/ucad-bulge.dxf",
+                      "0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLWPOLYLINE\r\n90\r\n2\r\n70\r\n0\r\n"
+                      "10\r\n0\r\n20\r\n0\r\n42\r\n1\r\n10\r\n10\r\n20\r\n0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n"),
+           "write bulge dxf");
+    UcadDrawing bulge;
+    ucad_drawing_init(&bulge);
+    expect(ucad_dxf_load(&bulge, "/tmp/ucad-bulge.dxf", error, sizeof error), "load bulge dxf");
+    expect(ucad_drawing_bounds(&bulge, &minx, &miny, &maxx, &maxy), "bulge bounds");
+    expect(maxy > 4.9 && maxy < 5.05 && miny > -0.05 && miny < 0.05, "positive bulge passes through y +5");
+    expect(minx > -0.05 && maxx > 9.9 && maxx < 10.05, "bulge keeps the chord ends");
+    ucad_drawing_free(&bulge);
+
+    expect(write_text("/tmp/ucad-arc.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nARC\n10\n0\n20\n0\n40\n10\n50\n0\n51\n10\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write arc dxf");
+    UcadDrawing arc;
+    ucad_drawing_init(&arc);
+    expect(ucad_dxf_load(&arc, "/tmp/ucad-arc.dxf", error, sizeof error), "load arc dxf");
+    expect(ucad_drawing_bounds(&arc, &minx, &miny, &maxx, &maxy), "arc bounds");
+    expect(maxx > 9.5 && maxx < 10.2 && maxy > 1.0 && maxy < 2.5, "arc is counterclockwise from +X");
+    expect(minx > -0.1 && miny > -0.1, "short arc stays in the first quadrant");
+    ucad_drawing_free(&arc);
+
+    expect(write_text("/tmp/ucad-ellipse.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n0\n20\n0\n11\n4\n21\n0\n40\n0.5\n41\n0\n42\n0\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write ellipse dxf");
+    UcadDrawing ellipse;
+    ucad_drawing_init(&ellipse);
+    expect(ucad_dxf_load(&ellipse, "/tmp/ucad-ellipse.dxf", error, sizeof error), "load ellipse dxf");
+    expect(ucad_drawing_bounds(&ellipse, &minx, &miny, &maxx, &maxy), "ellipse bounds");
+    expect(maxx > 3.95 && maxx < 4.05 && minx < -3.95 && minx > -4.05, "zero parameters draw a full ellipse");
+    expect(maxy > 1.95 && maxy < 2.05 && miny < -1.95 && miny > -2.05, "ellipse ratio scales the minor axis");
+    ucad_drawing_free(&ellipse);
+
+    expect(write_text("/tmp/ucad-rot.dxf",
+                      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nBOX\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nBOX\n10\n0\n20\n0\n41\n1\n42\n1\n50\n90\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write rotated insert");
+    UcadDrawing rotated;
+    ucad_drawing_init(&rotated);
+    expect(ucad_dxf_load(&rotated, "/tmp/ucad-rot.dxf", error, sizeof error), "load rotated insert");
+    expect(ucad_drawing_bounds(&rotated, &minx, &miny, &maxx, &maxy), "rotated insert bounds");
+    expect(maxy > 1.9 && maxy < 2.1 && miny > -0.1 && maxx < 0.1 && minx > -0.1, "90 degree insert turns +X toward +Y");
+    ucad_drawing_free(&rotated);
+
+    expect(write_text("/tmp/ucad-mtext.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n10\n0\n20\n0\n40\n1\n3\nHello\n1\n\\Pthere\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write mtext");
+    UcadDrawing mtext;
+    ucad_drawing_init(&mtext);
+    expect(ucad_dxf_load(&mtext, "/tmp/ucad-mtext.dxf", error, sizeof error), "load mtext");
+    expect(ucad_drawing_model_count(&mtext) == 1, "mtext counts as one entity");
+    int plain = 0;
+    for (int i = 0; i < mtext.ent_count; i++) {
+        if (mtext.entities[i].kind == UCAD_ENT_TEXT &&
+            strcmp(mtext.strings + mtext.entities[i].text0, "Hello there") == 0) {
+            plain = 1;
+        }
+    }
+    expect(plain, "mtext joins group 3 and group 1 and turns \\\\P into a space");
+    ucad_drawing_free(&mtext);
+
+    FILE *bom = fopen("/tmp/ucad-bom.dxf", "wb");
+    expect(bom != NULL, "bom fixture");
+    if (bom) {
+        fputc(0xEF, bom);
+        fputc(0xBB, bom);
+        fputc(0xBF, bom);
+        fputs("0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n", bom);
+        fclose(bom);
+    }
+    UcadDrawing bom_drawing;
+    ucad_drawing_init(&bom_drawing);
+    expect(ucad_dxf_load(&bom_drawing, "/tmp/ucad-bom.dxf", error, sizeof error), "utf-8 bom dxf loads");
+    expect(ucad_drawing_model_count(&bom_drawing) == 1, "bom file keeps the line");
+    ucad_drawing_free(&bom_drawing);
+
+    ucad_shell_init(&shell);
+    ucad_view_init(&view, 16.0);
+    snprintf(shell.command, sizeof shell.command, "open %s", sample_path);
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Opened ucad-sample.dxf (10 entities, 1 skipped)") == 0, "open command status");
+    expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy), "bounds after open command");
+    ucad_view_set_center(&view, 1000.0, 1000.0);
+    ucad_view_smooth(&view, 1.0, &tune);
+    snprintf(shell.command, sizeof shell.command, "zoom extents");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, "Zoom") != NULL && strstr(shell.status, "must be positive") == NULL, "zoom extents is not a percent");
+    ucad_view_smooth(&view, 1.0, &tune);
+    expect(near(view.center_x, (minx + maxx) * 0.5), "zoom extents centers x");
+    expect(near(view.center_y, (miny + maxy) * 0.5), "zoom extents centers y");
+    double world_w = 800.0 / view.pixels_per_unit;
+    expect(world_w > (maxx - minx) * 1.04 && world_w < (maxx - minx) * 1.5, "zoom extents covers the geometry");
+    snprintf(shell.command, sizeof shell.command, "ZOOM E");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, "must be positive") == NULL, "zoom e is case-insensitive");
+
+    expect(write_text("/tmp/ucad sample.dxf",
+                      "0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLWPOLYLINE\r\n70\r\n0\r\n"
+                      "10\r\n0\r\n20\r\n0\r\n42\r\n1\r\n10\r\n10\r\n20\r\n0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n"),
+           "write spaced path");
+    snprintf(shell.command, sizeof shell.command, "open \"/tmp/ucad sample.dxf\"");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(drawing.name, "ucad sample.dxf") == 0, "quoted open keeps spaces in the path");
+    expect(ucad_drawing_model_count(&drawing) == 1, "spaced path loaded");
+    snprintf(shell.command, sizeof shell.command, "open");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "ucad sample.dxf") == 0, "bare open prints the current name");
+    snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-missing-nope.dxf");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strncmp(shell.status, "Cannot open ", 12) == 0, "open command reports a missing file");
+    expect(strcmp(drawing.name, "ucad sample.dxf") == 0, "failed open command keeps the drawing");
+
+    ucad_shell_init(&shell);
+    const char *open_prefix = "open";
+    for (int i = 0; open_prefix[i]; i++) {
+        ucad_shell_text(&shell, (unsigned)open_prefix[i]);
+    }
+    char ghost[160];
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, " <ucad sample.dxf>: ") == 0, "open ghosts the current file");
+
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-missing-nope.dxf");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 0.0f, 0.0f);
+    expect(strcmp(shell.status, "No drawing") == 0, "open with a null drawing does not crash");
+
+    expect(write_text("/tmp/ucad-ocs.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$EXTMIN\n10\n-1000\n20\n-1000\n9\n$EXTMAX\n10\n1000\n20\n1000\n"
+                      "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+                      "0\nLWPOLYLINE\n8\n0\n70\n0\n210\n0\n220\n0\n230\n-1\n"
+                      "10\n0\n20\n0\n42\n1\n10\n10\n20\n0\n"
+                      "0\nARC\n8\n0\n10\n5\n20\n0\n40\n5\n50\n0\n51\n180\n210\n0\n220\n0\n230\n-1\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write mirrored extrusion");
+    UcadDrawing ocs;
+    ucad_drawing_init(&ocs);
+    expect(ucad_dxf_load(&ocs, "/tmp/ucad-ocs.dxf", error, sizeof error), "load mirrored extrusion");
+    expect(ucad_drawing_bounds(&ocs, &minx, &miny, &maxx, &maxy), "mirrored extrusion bounds");
+    expect(maxy > 4.9 && maxy < 5.05 && miny > -0.05, "extrusion 0,0,-1 keeps the arc on +Y");
+    expect(minx < -9.9 && minx > -10.1 && maxx < 0.05 && maxx > -0.05, "extrusion 0,0,-1 flips X, not Y");
+    expect(fabs(maxx) < 50.0 && fabs(maxy) < 50.0, "header extents are not the zoom box");
+    ucad_drawing_free(&ocs);
+
+    expect(write_text("/tmp/ucad-rot90.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n10\n0\n20\n0\n40\n2\n1\nHi\n50\n90\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write rotated text");
+    UcadDrawing rot90;
+    ucad_drawing_init(&rot90);
+    expect(ucad_dxf_load(&rot90, "/tmp/ucad-rot90.dxf", error, sizeof error), "load rotated text");
+    expect(ucad_drawing_bounds(&rot90, &minx, &miny, &maxx, &maxy), "rotated text bounds");
+    double text_w = (double)ucad_text_width("Hi", 1.0f) * 2.0 / 8.0;
+    expect(text_w > 0.5, "Hi has a width");
+    expect(near(minx, -2.0) && near(maxx, 0.0), "90 degree text turns height onto -X");
+    expect(near(miny, 0.0) && near(maxy, text_w), "90 degree text turns width onto +Y");
+    ucad_drawing_free(&rot90);
+
+    expect(write_text("/tmp/ucad-align.dxf",
+                      "0\nSECTION\n2\nENTITIES\n"
+                      "0\nTEXT\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n40\n2\n1\nHi\n72\n1\n"
+                      "0\nTEXT\n8\n0\n10\n0\n20\n0\n11\n5\n21\n5\n40\n2\n1\nHi\n72\n4\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write aligned text");
+    UcadDrawing aligned;
+    ucad_drawing_init(&aligned);
+    expect(ucad_dxf_load(&aligned, "/tmp/ucad-align.dxf", error, sizeof error), "load aligned text");
+    expect(aligned.ent_count >= 2, "two text entities");
+    int center_i = -1;
+    int middle_i = -1;
+    for (int i = 0; i < aligned.ent_count; i++) {
+        if (aligned.entities[i].kind != UCAD_ENT_TEXT) {
+            continue;
+        }
+        if (aligned.entities[i].align_h == 1) {
+            center_i = i;
+        }
+        if (aligned.entities[i].align_h == 4) {
+            middle_i = i;
+        }
+    }
+    expect(center_i >= 0 && middle_i >= 0, "center and middle alignments are stored");
+    expect(near(aligned.entities[center_i].x, 0.0) && near(aligned.entities[center_i].x2, 10.0),
+           "center keeps both the insertion and the alignment point");
+    aligned.entities[middle_i].kind = UCAD_ENT_NONE;
+    expect(ucad_drawing_bounds(&aligned, &minx, &miny, &maxx, &maxy), "center text bounds");
+    expect(near((minx + maxx) * 0.5, 10.0), "center text sits on the alignment point");
+    expect(near(miny, 10.0) && near(maxy, 12.0), "center text keeps the requested height");
+    aligned.entities[middle_i].kind = UCAD_ENT_TEXT;
+    aligned.entities[center_i].kind = UCAD_ENT_NONE;
+    expect(ucad_drawing_bounds(&aligned, &minx, &miny, &maxx, &maxy), "middle text bounds");
+    expect(near((minx + maxx) * 0.5, 5.0) && near((miny + maxy) * 0.5, 5.0),
+           "middle text is centered on the alignment point");
+    ucad_drawing_free(&aligned);
+
+    expect(write_text("/tmp/ucad-ucode.dxf",
+                      "0\nSECTION\n2\nENTITIES\n"
+                      "0\nTEXT\n8\n0\n10\n0\n20\n0\n40\n1\n1\n\\U+0048\\U+0069\n"
+                      "0\nMTEXT\n8\n0\n10\n0\n20\n2\n40\n1\n1\n\\U+0041\n"
+                      "0\nMTEXT\n8\n0\n10\n0\n20\n4\n40\n1\n1\n\\U+00A9\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write unicode text");
+    UcadDrawing ucode;
+    ucad_drawing_init(&ucode);
+    expect(ucad_dxf_load(&ucode, "/tmp/ucad-ucode.dxf", error, sizeof error), "load unicode text");
+    int saw_hi = 0;
+    int saw_a = 0;
+    int saw_q = 0;
+    for (int i = 0; i < ucode.ent_count; i++) {
+        if (ucode.entities[i].kind != UCAD_ENT_TEXT || ucode.entities[i].text0 < 0) {
+            continue;
+        }
+        const char *value = ucode.strings + ucode.entities[i].text0;
+        if (strcmp(value, "Hi") == 0) {
+            saw_hi = 1;
+        }
+        if (strcmp(value, "A") == 0) {
+            saw_a = 1;
+        }
+        if (strcmp(value, "?") == 0) {
+            saw_q = 1;
+        }
+    }
+    expect(saw_hi && saw_a && saw_q, "\\\\U+XXXX decodes to ASCII or a question mark");
+    ucad_drawing_free(&ucode);
+
+    expect(write_text("/tmp/ucad-spline.dxf",
+                      "0\nSECTION\n2\nENTITIES\n"
+                      "0\nPOLYLINE\n8\n0\n66\n1\n70\n4\n"
+                      "0\nVERTEX\n8\n0\n10\n100\n20\n80\n70\n16\n"
+                      "0\nVERTEX\n8\n0\n10\n0\n20\n0\n70\n8\n"
+                      "0\nVERTEX\n8\n0\n10\n3\n20\n1\n70\n8\n"
+                      "0\nSEQEND\n"
+                      "0\nPOLYLINE\n8\n0\n66\n1\n70\n0\n"
+                      "0\nVERTEX\n8\n0\n10\n9\n20\n9\n70\n16\n"
+                      "0\nVERTEX\n8\n0\n10\n9\n20\n8\n70\n0\n"
+                      "0\nSEQEND\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write spline-fit polyline");
+    UcadDrawing spline;
+    ucad_drawing_init(&spline);
+    expect(ucad_dxf_load(&spline, "/tmp/ucad-spline.dxf", error, sizeof error), "load spline-fit polyline");
+    expect(ucad_drawing_bounds(&spline, &minx, &miny, &maxx, &maxy), "spline-fit bounds");
+    expect(maxx > 8.9 && maxx < 9.1 && maxy > 8.9 && maxy < 9.1, "a normal polyline keeps every vertex");
+    expect(minx > -0.05 && minx < 0.05 && miny > -0.05 && miny < 0.05, "the spline frame is not part of the extents");
+    ucad_drawing_free(&spline);
+
+    expect(write_text("/tmp/ucad-pdmode.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$PDMODE\n70\n1\n9\n$PDSIZE\n40\n10\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\n0\n10\n2\n20\n3\n0\nENDSEC\n0\nEOF\n"),
+           "write pdmode none");
+    UcadDrawing points;
+    ucad_drawing_init(&points);
+    expect(ucad_dxf_load(&points, "/tmp/ucad-pdmode.dxf", error, sizeof error), "load pdmode none");
+    expect(points.pdmode == 1 && near(points.pdsize, 10.0), "header stores PDMODE and PDSIZE");
+    expect(ucad_drawing_bounds(&points, &minx, &miny, &maxx, &maxy), "pdmode 1 still has a point");
+    expect(near(minx, 2.0) && near(maxx, 2.0) && near(miny, 3.0) && near(maxy, 3.0),
+           "pdmode 1 does not grow the extents");
+    UcadFrame point_frame;
+    memset(&point_frame, 0, sizeof point_frame);
+    UcadViewport point_vp = {0.0f, 0.0f, 400.0f, 300.0f};
+    ucad_drawing_draw(&point_frame, &view, point_vp, &points);
+    expect(point_frame.line_count == 0 && point_frame.rect_count == 0, "pdmode 1 draws nothing");
+    ucad_frame_free(&point_frame);
+    ucad_drawing_free(&points);
+
+    expect(write_text("/tmp/ucad-pdsize.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$PDMODE\n70\n2\n9\n$PDSIZE\n40\n4\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\n0\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n"),
+           "write absolute point size");
+    ucad_drawing_init(&points);
+    expect(ucad_dxf_load(&points, "/tmp/ucad-pdsize.dxf", error, sizeof error), "load absolute point size");
+    expect(ucad_drawing_bounds(&points, &minx, &miny, &maxx, &maxy), "absolute point bounds");
+    expect(near(minx, -2.0) && near(maxx, 2.0) && near(miny, -2.0) && near(maxy, 2.0),
+           "positive PDSIZE expands the point by half its size");
+    ucad_drawing_free(&points);
+
+    expect(write_text("/tmp/ucad-pdneg.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$PDMODE\n70\n3\n9\n$PDSIZE\n40\n-5\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\n0\n10\n1\n20\n1\n0\nENDSEC\n0\nEOF\n"),
+           "write percent point size");
+    ucad_drawing_init(&points);
+    expect(ucad_dxf_load(&points, "/tmp/ucad-pdneg.dxf", error, sizeof error), "load percent point size");
+    expect(ucad_drawing_bounds(&points, &minx, &miny, &maxx, &maxy), "percent point bounds");
+    expect(near(minx, 1.0) && near(maxx, 1.0) && near(miny, 1.0) && near(maxy, 1.0),
+           "a negative PDSIZE does not explode extents without a view");
+    ucad_drawing_free(&points);
+
+    ucad_shell_init(&shell);
+    UcadView draw_view;
+    ucad_view_init(&draw_view, 10.0);
+    UcadViewport draw_vp = {0.0f, 0.0f, 400.0f, 300.0f};
+
+    expect(write_text("/tmp/ucad-spline3.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n8\n0\n70\n0\n71\n3\n"
+                      "10\n0\n20\n0\n10\n1\n20\n2\n10\n2\n20\n-1\n10\n3\n20\n0\n"
+                      "40\n0\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n40\n1\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write cubic spline");
+    UcadDrawing curve;
+    ucad_drawing_init(&curve);
+    expect(ucad_dxf_load(&curve, "/tmp/ucad-spline3.dxf", error, sizeof error), "load cubic spline");
+    expect(ucad_drawing_model_count(&curve) == 1 && curve.skipped == 0, "cubic spline is kept");
+    expect(ucad_drawing_bounds(&curve, &minx, &miny, &maxx, &maxy), "cubic spline bounds");
+    expect(minx > -0.05 && maxx < 3.05 && miny > -1.05 && maxy < 2.05, "spline bounds stay inside the hull");
+    expect(miny > -0.5 && maxy < 1.2, "spline bounds follow the curve, not the control polygon");
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&curve, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 0.0, "spline start");
+    expect_snap(&curve, &shell, 2.8, 0.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 3.0, 0.0, "spline end");
+    shell.osnap_modes = UCAD_OSNAP_NEA;
+    UcadSnap curve_snap;
+    ucad_snap_resolve(&curve, &shell, 10.0, 0.0, 0.0, 0, 1.5, 0.375, &curve_snap);
+    expect(curve_snap.use == 1 && curve_snap.marker == UCAD_OSNAP_NEA && fabs(curve_snap.x - 1.5) < 0.02 &&
+               fabs(curve_snap.y - 0.375) < 0.02,
+           "spline nearest is the cubic midpoint");
+    ucad_drawing_free(&curve);
+
+    expect(write_text("/tmp/ucad-hatch.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n2\nSOLID\n10\n100\n20\n100\n30\n0\n70\n1\n91\n1\n"
+                      "92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write solid hatch");
+    UcadDrawing hatch;
+    ucad_drawing_init(&hatch);
+    expect(ucad_dxf_load(&hatch, "/tmp/ucad-hatch.dxf", error, sizeof error), "load solid hatch");
+    expect(ucad_drawing_bounds(&hatch, &minx, &miny, &maxx, &maxy), "solid hatch bounds");
+    expect(near(minx, 0.0) && near(miny, 0.0) && near(maxx, 10.0) && near(maxy, 10.0),
+           "hatch elevation is not a boundary vertex");
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&hatch, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 0.0, "hatch corner");
+    UcadFrame hatch_frame;
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &hatch);
+    expect(hatch_frame.tri_count > 0, "solid hatch draws triangles");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&hatch);
+
+    expect(write_text("/tmp/ucad-hole.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n2\nSOLID\n70\n1\n91\n2\n"
+                      "92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n"
+                      "92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n4\n20\n4\n10\n6\n20\n4\n10\n6\n20\n6\n10\n4\n20\n6\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write holed hatch");
+    ucad_drawing_init(&hatch);
+    expect(ucad_dxf_load(&hatch, "/tmp/ucad-hole.dxf", error, sizeof error), "load holed hatch");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &hatch);
+    int hole_hit = 0;
+    for (int i = 0; i < hatch_frame.tri_count; i++) {
+        double cx = (hatch_frame.tris[i].x0 + hatch_frame.tris[i].x1 + hatch_frame.tris[i].x2) / 3.0;
+        double cy = (hatch_frame.tris[i].y0 + hatch_frame.tris[i].y1 + hatch_frame.tris[i].y2) / 3.0;
+        double wx = 0.0;
+        double wy = 0.0;
+        ucad_view_screen_to_world(&draw_view, draw_vp, cx, cy, &wx, &wy);
+        if (wx > 4.05 && wx < 5.95 && wy > 4.05 && wy < 5.95) {
+            hole_hit = 1;
+        }
+    }
+    expect(hatch_frame.tri_count > 0 && !hole_hit, "solid hatch leaves the hole empty");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&hatch);
+
+    expect(write_text("/tmp/ucad-pat.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n2\nANSI31\n70\n0\n91\n1\n"
+                      "92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n"
+                      "78\n1\n53\n0\n43\n0\n44\n0\n45\n0\n46\n2\n79\n2\n49\n1\n49\n-1\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write pattern hatch");
+    ucad_drawing_init(&hatch);
+    expect(ucad_dxf_load(&hatch, "/tmp/ucad-pat.dxf", error, sizeof error), "load pattern hatch");
+    expect(hatch.pattern_count >= 1, "pattern line is stored");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &hatch);
+    expect(hatch_frame.line_count >= 4 && hatch_frame.tri_count == 0, "pattern hatch strokes dashes and does not fill");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&hatch);
+
+    expect(write_text("/tmp/ucad-dim.dxf",
+                      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*D1\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n8\n21\n1\n0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n"
+                      "0\nDIMENSION\n8\n0\n2\n*D1\n10\n100\n20\n100\n"
+                      "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write dimension");
+    UcadDrawing dim;
+    ucad_drawing_init(&dim);
+    expect(ucad_dxf_load(&dim, "/tmp/ucad-dim.dxf", error, sizeof error), "load dimension");
+    expect(ucad_drawing_model_count(&dim) == 1 && dim.skipped == 1, "a dimension with no block is skipped");
+    expect(ucad_drawing_bounds(&dim, &minx, &miny, &maxx, &maxy), "dimension bounds");
+    expect(near(minx, 0.0) && near(miny, 0.0) && near(maxx, 8.0) && near(maxy, 1.0),
+           "dimension geometry stays on the block, not the definition point");
+    shell.osnap_modes = UCAD_OSNAP_END;
+    shell.osnap_override = 0;
+    expect_snap(&dim, &shell, 7.8, 0.9, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 8.0, 1.0, "dimension endpoint");
+    ucad_drawing_free(&dim);
+
+    expect(write_text("/tmp/ucad-attrib.dxf",
+                      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nTAGBLK\n10\n0\n20\n0\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n4\n21\n0\n"
+                      "0\nATTDEF\n8\n0\n10\n1\n20\n1\n40\n1\n1\nTEMPLATE\n2\nTAG\n0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nTAGBLK\n10\n10\n20\n20\n"
+                      "0\nATTRIB\n8\n0\n10\n12\n20\n21\n40\n1\n1\nHello\n2\nTAG\n0\nSEQEND\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write insert attribute");
+    UcadDrawing attrib;
+    ucad_drawing_init(&attrib);
+    expect(ucad_dxf_load(&attrib, "/tmp/ucad-attrib.dxf", error, sizeof error), "load insert attribute");
+    expect(ucad_drawing_model_count(&attrib) == 2 && attrib.skipped == 0, "attribute is drawn and the template is not");
+    expect(ucad_drawing_bounds(&attrib, &minx, &miny, &maxx, &maxy), "attribute bounds");
+    expect(minx < 10.05 && maxx > 13.9 && miny < 20.05 && maxy > 21.5, "attribute and block both add to the extents");
+    int saw_hello = 0;
+    for (int i = 0; i < attrib.ent_count; i++) {
+        if (attrib.entities[i].kind == UCAD_ENT_TEXT && (attrib.entities[i].flags & 2) &&
+            attrib.entities[i].text0 >= 0 && strcmp(attrib.strings + attrib.entities[i].text0, "Hello") == 0) {
+            saw_hello = 1;
+        }
+    }
+    expect(saw_hello, "attribute text is the value, not the tag");
+    shell.osnap_modes = UCAD_OSNAP_NOD;
+    expect_snap(&attrib, &shell, 12.2, 21.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_NOD, 0, 12.0, 21.0, "attribute node");
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&attrib, &shell, 10.2, 20.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 10.0, 20.0, "inserted block endpoint");
+    expect_snap(&attrib, &shell, 13.8, 20.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 14.0, 20.0, "inserted block far endpoint");
+    ucad_drawing_free(&attrib);
+
+    expect(write_text("/tmp/ucad-leader.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLEADER\n8\n0\n10\n0\n20\n0\n10\n5\n20\n5\n10\n8\n20\n2\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write leader");
+    UcadDrawing leader;
+    ucad_drawing_init(&leader);
+    expect(ucad_dxf_load(&leader, "/tmp/ucad-leader.dxf", error, sizeof error), "load leader");
+    expect(ucad_drawing_bounds(&leader, &minx, &miny, &maxx, &maxy), "leader bounds");
+    expect(near(minx, 0.0) && near(miny, 0.0) && near(maxx, 8.0) && near(maxy, 5.0), "leader vertices are drawn");
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&leader, &shell, 5.1, 4.8, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 5.0, 5.0, "leader vertex");
+    ucad_drawing_free(&leader);
+
+    expect(write_text("/tmp/ucad-wide.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n70\n0\n43\n2\n10\n0\n20\n0\n10\n10\n20\n0\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write wide polyline");
+    UcadDrawing wide;
+    ucad_drawing_init(&wide);
+    expect(ucad_dxf_load(&wide, "/tmp/ucad-wide.dxf", error, sizeof error), "load wide polyline");
+    expect(ucad_drawing_bounds(&wide, &minx, &miny, &maxx, &maxy), "wide polyline bounds");
+    expect(near(minx, 0.0) && near(maxx, 10.0) && near(miny, -1.0) && near(maxy, 1.0),
+           "width 2 outlines half a unit each side");
+    shell.osnap_modes = UCAD_OSNAP_MID;
+    expect_snap(&wide, &shell, 5.0, 0.3, 0, 0.0, 0.0, 1, UCAD_OSNAP_MID, 0, 5.0, 0.0, "wide polyline snaps the centerline");
+    ucad_drawing_free(&wide);
+
+    expect(write_text("/tmp/ucad-xline.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nXLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n0\nEOF\n"),
+           "write xline");
+    UcadDrawing xline;
+    ucad_drawing_init(&xline);
+    expect(ucad_dxf_load(&xline, "/tmp/ucad-xline.dxf", error, sizeof error), "load xline");
+    expect(ucad_drawing_bounds(&xline, &minx, &miny, &maxx, &maxy), "xline bounds");
+    expect(near(minx, 0.0) && near(maxx, 0.0) && near(miny, 0.0) && near(maxy, 0.0), "xline bounds are the finite point");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &xline);
+    expect(hatch_frame.line_count >= 1, "xline clips to a viewport segment");
+    ucad_frame_free(&hatch_frame);
+    shell.osnap_override = UCAD_OSNAP_END;
+    expect_snap(&xline, &shell, 0.2, 0.1, 0, 0.0, 0.0, 0, 0, 0, 0.2, 0.1, "xline has no endpoint");
+    shell.osnap_override = 0;
+    shell.osnap_modes = UCAD_OSNAP_NEA;
+    expect_snap(&xline, &shell, 3.0, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_NEA, 0, 3.0, 0.0, "xline nearest");
+    shell.osnap_modes = UCAD_OSNAP_PER;
+    expect_snap(&xline, &shell, 3.0, 0.2, 1, 3.0, 2.0, 1, UCAD_OSNAP_PER, 0, 3.0, 0.0, "xline perpendicular");
+    ucad_drawing_free(&xline);
+
+    expect(write_text("/tmp/ucad-ray.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nRAY\n8\n0\n10\n2\n20\n3\n11\n0\n21\n1\n0\nENDSEC\n0\nEOF\n"),
+           "write ray");
+    UcadDrawing ray;
+    ucad_drawing_init(&ray);
+    expect(ucad_dxf_load(&ray, "/tmp/ucad-ray.dxf", error, sizeof error), "load ray");
+    expect(ucad_drawing_bounds(&ray, &minx, &miny, &maxx, &maxy), "ray bounds");
+    expect(near(minx, 2.0) && near(maxx, 2.0) && near(miny, 3.0) && near(maxy, 3.0), "ray bounds are the start point");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &ray);
+    expect(hatch_frame.line_count >= 1, "ray clips to a viewport segment");
+    ucad_frame_free(&hatch_frame);
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&ray, &shell, 2.2, 3.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 2.0, 3.0, "ray start");
+    ucad_drawing_free(&ray);
+
+    expect(write_text("/tmp/ucad-solid.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nSOLID\n8\n0\n10\n0\n20\n0\n11\n4\n21\n0\n12\n0\n22\n3\n13\n4\n23\n3\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write solid");
+    UcadDrawing face;
+    ucad_drawing_init(&face);
+    expect(ucad_dxf_load(&face, "/tmp/ucad-solid.dxf", error, sizeof error), "load solid");
+    expect(ucad_drawing_bounds(&face, &minx, &miny, &maxx, &maxy), "solid bounds");
+    expect(near(minx, 0.0) && near(miny, 0.0) && near(maxx, 4.0) && near(maxy, 3.0), "solid corners set the extents");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &face);
+    expect(hatch_frame.tri_count == 2, "solid draws two triangles");
+    ucad_frame_free(&hatch_frame);
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&face, &shell, 3.8, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 4.0, 0.0, "solid edge endpoint");
+    ucad_drawing_free(&face);
+
+    expect(write_text("/tmp/ucad-trace.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nTRACE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n12\n2\n22\n2\n13\n0\n23\n2\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write trace");
+    ucad_drawing_init(&face);
+    expect(ucad_dxf_load(&face, "/tmp/ucad-trace.dxf", error, sizeof error), "load trace");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &face);
+    expect(hatch_frame.tri_count == 2, "trace draws two triangles");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&face);
+
+    expect(write_text("/tmp/ucad-tri.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nSOLID\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n12\n1\n22\n2\n13\n1\n23\n2\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write triangular solid");
+    ucad_drawing_init(&face);
+    expect(ucad_dxf_load(&face, "/tmp/ucad-tri.dxf", error, sizeof error), "load triangular solid");
+    expect(face.ent_count >= 1 && face.entities[0].nvert == 3, "coincident solid corners collapse to a triangle");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &face);
+    expect(hatch_frame.tri_count == 1, "a triangular solid draws one triangle");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&face);
+
+    expect(write_text("/tmp/ucad-hidden.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$LTSCALE\n40\n1\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\n"
+                      "LTYPE\n70\n2\n0\nLTYPE\n2\nCONTINUOUS\n70\n0\n73\n0\n40\n0\n0\nLTYPE\n2\nHIDDEN\n70\n0\n73\n"
+                      "2\n40\n0.375\n49\n0.25\n49\n-0.125\n0\nENDTAB\n0\nTABLE\n2\nLAYER\n70\n2\n0\nLAYER\n2\n0\n"
+                      "70\n0\n62\n7\n6\nCONTINUOUS\n0\nLAYER\n2\nDASH\n70\n0\n62\n7\n6\nHIDDEN\n0\nENDTAB\n0\n"
+                      "ENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n6\nHIDDEN\n10\n0\n20\n0\n11\n10\n21\n0\n0\n"
+                      "LINE\n8\n0\n6\nCONTINUOUS\n10\n0\n20\n5\n11\n10\n21\n5\n0\nLINE\n8\nDASH\n10\n0\n20\n-5\n"
+                      "11\n10\n21\n-5\n0\nENDSEC\n0\nEOF\n"),
+           "write hidden linetype");
+    UcadDrawing styled;
+    ucad_drawing_init(&styled);
+    expect(ucad_dxf_load(&styled, "/tmp/ucad-hidden.dxf", error, sizeof error), "load hidden linetype");
+    expect(styled.ltype_count >= 2, "linetype table is stored");
+    expect(near(styled.ltscale, 1.0), "lt scale defaults from the header");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &styled);
+    int hidden_n = 0;
+    int continuous_n = 0;
+    int bylayer_n = 0;
+    double hidden_len = 0.0;
+    double continuous_len = 0.0;
+    for (int i = 0; i < hatch_frame.line_count; i++) {
+        const UcadLine *line = &hatch_frame.lines[i];
+        double len = hypot((double)line->x1 - line->x0, (double)line->y1 - line->y0);
+        float mid_y = (line->y0 + line->y1) * 0.5f;
+        if (fabsf(mid_y - 150.0f) < 8.0f) {
+            hidden_n++;
+            hidden_len += len;
+        } else if (fabsf(mid_y - 100.0f) < 8.0f) {
+            continuous_n++;
+            continuous_len += len;
+        } else if (fabsf(mid_y - 200.0f) < 8.0f) {
+            bylayer_n++;
+        }
+    }
+    expect(hidden_n >= 2 && hidden_len > 40.0 && hidden_len < 90.0, "a HIDDEN line is dashed");
+    expect(continuous_n == 1 && continuous_len > 90.0, "CONTINUOUS stays one segment");
+    expect(bylayer_n >= 2, "a layer linetype applies when the entity does not name one");
+    expect(hatch_frame.tri_count == 0, "dashes stay hairlines while lineweights are off");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&styled);
+
+    expect(write_text("/tmp/ucad-lw0.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$LWDISPLAY\n290\n0\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\n"
+                      "LINE\n8\n0\n370\n50\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n"),
+           "write hidden lineweight");
+    ucad_drawing_init(&styled);
+    expect(ucad_dxf_load(&styled, "/tmp/ucad-lw0.dxf", error, sizeof error), "load hidden lineweight");
+    expect(styled.lwdisplay == 0, "lineweight display starts off");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &styled);
+    expect(hatch_frame.line_count == 1 && hatch_frame.tri_count == 0, "a lineweight stays a hairline while off");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&styled);
+
+    expect(write_text("/tmp/ucad-lw1.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$LWDISPLAY\n290\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\n"
+                      "LINE\n8\n0\n370\n50\n10\n0\n20\n0\n11\n10\n21\n0\n0\nLINE\n8\n0\n10\n0\n20\n2\n11\n10\n"
+                      "21\n2\n0\nENDSEC\n0\nEOF\n"),
+           "write shown lineweight");
+    ucad_drawing_init(&styled);
+    expect(ucad_dxf_load(&styled, "/tmp/ucad-lw1.dxf", error, sizeof error), "load shown lineweight");
+    expect(styled.lwdisplay == 1, "lineweight display follows the header");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &styled);
+    expect(hatch_frame.line_count == 1 && hatch_frame.tri_count == 2, "0.5 mm becomes triangles and the hairline stays a line");
+    float thick = 0.0f;
+    for (int i = 0; i < hatch_frame.tri_count; i++) {
+        const UcadTri *tri = &hatch_frame.tris[i];
+        float ys[3] = {tri->y0, tri->y1, tri->y2};
+        float lo = ys[0];
+        float hi = ys[0];
+        for (int k = 1; k < 3; k++) {
+            if (ys[k] < lo) {
+                lo = ys[k];
+            }
+            if (ys[k] > hi) {
+                hi = ys[k];
+            }
+        }
+        if (hi - lo > thick) {
+            thick = hi - lo;
+        }
+    }
+    expect(thick > 1.5f && thick < 2.5f, "0.5 mm is thicker than the hairline at this zoom");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&styled);
+
+    expect(write_text("/tmp/ucad-style.dxf",
+                      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nSTYLE\n70\n4\n0\nSTYLE\n2\nSTANDARD\n70\n0\n40\n0\n"
+                      "41\n1\n50\n0\n0\nSTYLE\n2\nWIDE\n70\n0\n40\n0\n41\n2\n50\n0\n0\nSTYLE\n2\nLEAN\n70\n0\n"
+                      "40\n0\n41\n1\n50\n45\n0\nSTYLE\n2\nTALL\n70\n0\n40\n2\n41\n1\n50\n0\n0\nENDTAB\n0\n"
+                      "ENDSEC\n0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n7\nSTANDARD\n1\nHi\n10\n0\n20\n0\n40\n"
+                      "1\n0\nTEXT\n8\n0\n7\nWIDE\n1\nHi\n10\n0\n20\n10\n40\n1\n0\nTEXT\n8\n0\n7\nLEAN\n1\nHi\n"
+                      "10\n0\n20\n20\n40\n1\n0\nTEXT\n8\n0\n7\nTALL\n1\nHi\n10\n0\n20\n30\n40\n0.5\n0\n"
+                      "ENDSEC\n0\nEOF\n"),
+           "write text styles");
+    ucad_drawing_init(&styled);
+    expect(ucad_dxf_load(&styled, "/tmp/ucad-style.dxf", error, sizeof error), "load text styles");
+    expect(styled.style_count == 4, "four text styles");
+    expect(ucad_drawing_bounds(&styled, &minx, &miny, &maxx, &maxy), "style bounds");
+    double plain_w = 0.0;
+    double wide_w = 0.0;
+    double lean_w = 0.0;
+    double tall_h = 0.0;
+    for (int i = 0; i < styled.ent_count; i++) {
+        UcadDrawing one;
+        memset(&one, 0, sizeof one);
+        one.styles = styled.styles;
+        one.style_count = styled.style_count;
+        one.ltscale = 1.0;
+        UcadEntity *copy = calloc(1, sizeof(UcadEntity));
+        expect(copy != NULL, "style entity");
+        if (!copy) {
+            one.styles = NULL;
+            ucad_drawing_free(&one);
+            break;
+        }
+        *copy = styled.entities[i];
+        one.entities = copy;
+        one.ent_count = 1;
+        one.ent_cap = 1;
+        one.strings = styled.strings;
+        one.string_len = styled.string_len;
+        one.layers = styled.layers;
+        one.layer_count = styled.layer_count;
+        double a = 0.0;
+        double b = 0.0;
+        double c = 0.0;
+        double d = 0.0;
+        expect(ucad_drawing_bounds(&one, &a, &b, &c, &d), "one style bounds");
+        if (copy->style == 0) {
+            plain_w = c - a;
+        } else if (copy->style == 1) {
+            wide_w = c - a;
+        } else if (copy->style == 2) {
+            lean_w = c - a;
+        } else if (copy->style == 3) {
+            tall_h = d - b;
+        }
+        one.styles = NULL;
+        one.strings = NULL;
+        one.layers = NULL;
+        ucad_drawing_free(&one);
+    }
+    expect(wide_w > plain_w * 1.7, "width factor 2 widens the text");
+    expect(lean_w > plain_w + 0.7, "oblique 45 leans the text by about its height");
+    expect(tall_h > 1.5 && tall_h < 2.5, "a fixed style height overrides the text height");
+    ucad_drawing_free(&styled);
+
+    UcadShell cards;
+    ucad_shell_init(&cards);
+    UcadDrawing card_drawing;
+    ucad_drawing_init(&card_drawing);
+    card_drawing.ltscale = 2.0;
+    ucad_shell_show_style(&cards);
+    ucad_shell_show_style(&cards);
+    expect(cards.card_count == 1 && cards.panel_open, "an open style card is not added twice");
+    float column = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
+    expect(column >= 200.0f && column <= 1000.0f - 48.0f, "the column is at least a fifth and leaves the activity bar");
+    UcadLayout column_layout;
+    ucad_layout_build(&column_layout, 1000.0f, 800.0f, 1.0f, 1, column);
+    expect(column_layout.status.w == 1000.0f && column_layout.status.x == 0.0f, "the status bar stays full width");
+    expect(near(column_layout.command.x + column_layout.command.w, column_layout.panel.x),
+           "the command line stops at the column");
+    expect(near(column_layout.viewport.x + column_layout.viewport.w, column_layout.panel.x),
+           "the drawing stops at the column");
+    expect(near(column_layout.tabs.x + column_layout.tabs.w, column_layout.panel.x), "the tabs stop at the column");
+    expect(column_layout.panel.y == 0.0f &&
+               near(column_layout.panel.y + column_layout.panel.h, column_layout.status.y),
+           "the column stops at the status bar");
+    UcadLayout closed_layout;
+    ucad_layout_build(&closed_layout, 200.0f, 100.0f, 1.0f, 0, 0.0f);
+    expect(closed_layout.activity.w == 48.0f && closed_layout.tabs.h == 35.0f && closed_layout.status.h == 22.0f,
+           "a closed column keeps the old chrome");
+    expect(closed_layout.viewport.x == 48.0f && closed_layout.viewport.y == 35.0f &&
+               closed_layout.viewport.w == 152.0f && closed_layout.viewport.h == 43.0f &&
+               closed_layout.panel.w == 0.0f,
+           "a closed column leaves the drawing where it was");
+    UcadPanelGeom geom;
+    ucad_panel_geometry(&cards, &column_layout, &card_drawing, &geom);
+    expect(geom.open && geom.ncard == 1, "the style card is measured");
+    UcadPanelHit hit;
+    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.close_x + 2.0f, geom.close_y + 2.0f, &hit) &&
+               hit.action == UCAD_PANEL_COLLAPSE,
+           "the top X closes the column");
+    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.cards[0].close_x + 2.0f,
+                          geom.cards[0].close_y + 2.0f, &hit) &&
+               hit.action == UCAD_PANEL_CLOSE,
+           "the card X removes that card");
+    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.cards[0].row_x + 8.0f,
+                          geom.cards[0].row_y + 2.0f, &hit) &&
+               hit.action == UCAD_PANEL_LINEWEIGHT,
+           "the lineweight row is a click target");
+    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.x + 1.0f, geom.y + geom.header + 4.0f,
+                          &hit) &&
+               hit.action == UCAD_PANEL_DRAG,
+           "the left edge drags the column");
+    ucad_panel_drag_to(&cards, 1000.0f, 800.0f, 1.0f, 1000.0f - 40.0f);
+    expect(cards.panel_user && cards.panel_width >= 22.0f, "a drag sticks");
+    float dragged = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
+    expect(dragged + 48.0f <= 1000.0f, "a drag cannot cover the activity bar");
+    ucad_panel_close_card(&cards, 0);
+    expect(!cards.panel_open && cards.card_count == 0 && !cards.panel_user, "the last card closes the column");
+    ucad_shell_show_style(&cards);
+    float reopened = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
+    expect(!cards.panel_user && reopened >= 200.0f, "the next open starts from a fifth of the window");
+    ucad_drawing_free(&card_drawing);
+
+    expect(write_text("/tmp/ucad-wipeout.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nWIPEOUT\n8\n0\n"
+                      "10\n0\n20\n0\n11\n1\n21\n0\n12\n0\n22\n1\n13\n10\n23\n2\n280\n1\n71\n1\n14\n-1\n24\n-1\n"
+                      "14\n11\n24\n1\n0\nLINE\n8\n0\n10\n0\n20\n5\n11\n10\n21\n5\n0\nENDSEC\n0\nEOF\n"),
+           "write wipeout");
+    UcadDrawing wipe;
+    ucad_drawing_init(&wipe);
+    expect(ucad_dxf_load(&wipe, "/tmp/ucad-wipeout.dxf", error, sizeof error), "load wipeout");
+    expect(ucad_drawing_model_count(&wipe) == 3 && wipe.skipped == 0, "wipeout and both lines are kept");
+    expect(ucad_drawing_bounds(&wipe, &minx, &miny, &maxx, &maxy), "wipeout bounds");
+    expect(near(minx, -1.0) && near(miny, -1.0) && near(maxx, 11.0) && near(maxy, 5.0),
+           "wipeout corners join the line extents");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &wipe);
+    expect(hatch_frame.line_count == 2 && hatch_frame.mask_span_count >= 1, "a wipeout is a mask between the lines");
+    expect(hatch_frame.mask_spans && hatch_frame.mask_spans[0].after_line == 1, "the mask covers only the first line");
+    float paper_rgb = ucad_srgb_to_linear(0x1e / 255.0f);
+    int covered = 0;
+    int exposed = 0;
+    int paper_ok = hatch_frame.mask_count > 0;
+    for (int i = 0; i < hatch_frame.mask_count; i++) {
+        const UcadTri *tri = &hatch_frame.masks[i];
+        if (fabsf(tri->color.r - paper_rgb) > 1.0e-5f || fabsf(tri->color.g - paper_rgb) > 1.0e-5f ||
+            fabsf(tri->color.b - paper_rgb) > 1.0e-5f) {
+            paper_ok = 0;
+        }
+        if (point_in_tri(250.0f, 150.0f, tri)) {
+            covered = 1;
+        }
+        if (point_in_tri(250.0f, 100.0f, tri)) {
+            exposed = 1;
+        }
+    }
+    expect(paper_ok, "a wipeout is the paper color");
+    expect(covered && !exposed, "a wipeout covers the geometry under it and leaves the later line");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&wipe);
+
+    expect(write_text("/tmp/ucad-mline.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nMLINE\n8\n0\n2\nSTANDARD\n40\n20\n70\n1\n71\n1\n"
+                      "10\n0\n20\n0\n11\n1\n21\n0\n10\n10\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nOBJECTS\n0\nMLINESTYLE\n2\nSTANDARD\n70\n0\n"
+                      "49\n0.5\n62\n7\n6\nCONTINUOUS\n49\n-0.5\n62\n7\n6\nCONTINUOUS\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write mline");
+    UcadDrawing mline;
+    ucad_drawing_init(&mline);
+    expect(ucad_dxf_load(&mline, "/tmp/ucad-mline.dxf", error, sizeof error), "load mline");
+    expect(mline.mstyle_count == 1 && mline.mstyles[0].nelem == 2, "mline style keeps both elements");
+    expect(ucad_drawing_model_count(&mline) == 1 && mline.skipped == 0, "mline is kept");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &mline);
+    int hi_n = 0;
+    int lo_n = 0;
+    for (int i = 0; i < hatch_frame.line_count; i++) {
+        const UcadLine *line = &hatch_frame.lines[i];
+        float mid_y = (line->y0 + line->y1) * 0.5f;
+        float len = hypotf(line->x1 - line->x0, line->y1 - line->y0);
+        if (len < 80.0f) {
+            continue;
+        }
+        if (fabsf(mid_y - 50.0f) < 2.0f) {
+            hi_n++;
+        } else if (fabsf(mid_y - 250.0f) < 2.0f) {
+            lo_n++;
+        }
+    }
+    expect(hi_n >= 1 && lo_n >= 1 && hatch_frame.tri_count == 0, "an mline draws both offsets");
+    ucad_frame_free(&hatch_frame);
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&mline, &shell, 0.2, 10.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 10.0, "mline positive offset");
+    expect_snap(&mline, &shell, 0.2, -9.9, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, -10.0, "mline negative offset");
+    ucad_drawing_free(&mline);
+
+    expect(write_text("/tmp/ucad-ansi.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n2\nANSI31\n70\n0\n91\n1\n"
+                      "92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write named hatch");
+    UcadDrawing ansi;
+    ucad_drawing_init(&ansi);
+    expect(ucad_dxf_load(&ansi, "/tmp/ucad-ansi.dxf", error, sizeof error), "load named hatch");
+    expect(ucad_drawing_model_count(&ansi) == 1 && ansi.pattern_count >= 1, "ANSI31 is expanded when no lines are stored");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &ansi);
+    int diagonal = 0;
+    for (int i = 0; i < hatch_frame.line_count; i++) {
+        float dx = fabsf(hatch_frame.lines[i].x1 - hatch_frame.lines[i].x0);
+        float dy = fabsf(hatch_frame.lines[i].y1 - hatch_frame.lines[i].y0);
+        float gap = dx > dy ? dx - dy : dy - dx;
+        if (dx > 5.0f && dy > 5.0f && gap < 1.0f) {
+            diagonal = 1;
+        }
+    }
+    expect(hatch_frame.line_count >= 4 && hatch_frame.tri_count == 0 && diagonal, "ANSI31 draws 45 degree lines");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&ansi);
+
+    expect(write_text("/tmp/ucad-nope.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n2\nNOPE\n70\n0\n91\n1\n"
+                      "92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write unknown hatch");
+    ucad_drawing_init(&ansi);
+    expect(ucad_dxf_load(&ansi, "/tmp/ucad-nope.dxf", error, sizeof error), "load unknown hatch");
+    expect(ucad_drawing_model_count(&ansi) == 0 && ansi.skipped == 1, "an unknown hatch pattern is skipped");
+    ucad_drawing_free(&ansi);
+
+    expect(write_text("/tmp/ucad-mleader.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nMULTILEADER\n8\n0\n300\nCONTEXT_DATA{\n40\n1\n41\n1\n140\n0\n"
+                      "290\n1\n304\nNOTE\n12\n6\n22\n1\n13\n1\n23\n0\n302\nLEADER{\n40\n0\n304\nLEADER_LINE{\n"
+                      "10\n0\n20\n0\n10\n5\n20\n1\n305\n}\n303\n}\n301\n}\n0\nENDSEC\n0\nEOF\n"),
+           "write multileader");
+    UcadDrawing mlead;
+    ucad_drawing_init(&mlead);
+    expect(ucad_dxf_load(&mlead, "/tmp/ucad-mleader.dxf", error, sizeof error), "load multileader");
+    expect(ucad_drawing_model_count(&mlead) == 1 && mlead.skipped == 0, "multileader is kept");
+    expect(ucad_drawing_bounds(&mlead, &minx, &miny, &maxx, &maxy), "multileader bounds");
+    expect(minx <= 0.05 && miny <= 0.05 && maxx >= 5.9 && maxy >= 0.95, "multileader includes the leader and the text");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &mlead);
+    expect(hatch_frame.line_count >= 1 && hatch_frame.glyph_count > 0, "multileader draws the leader and the note");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&mlead);
+
+    expect(write_text("/tmp/ucad-tol.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$DIMTXT\n40\n1\n9\n$DIMSCALE\n40\n1\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n0\nTOLERANCE\n8\n0\n10\n1\n20\n2\n11\n1\n21\n0\n"
+                      "1\n{\\Fgdt;j}%%v0.1%%vA\n0\nENDSEC\n0\nEOF\n"),
+           "write tolerance");
+    UcadDrawing tol;
+    ucad_drawing_init(&tol);
+    expect(ucad_dxf_load(&tol, "/tmp/ucad-tol.dxf", error, sizeof error), "load tolerance");
+    expect(tol.ent_count >= 1 && tol.entities[0].text0 >= 0 && tol.strings, "tolerance keeps its string");
+    if (tol.ent_count >= 1 && tol.entities[0].text0 >= 0 && tol.strings) {
+        const char *plain = tol.strings + tol.entities[0].text0;
+        expect(strstr(plain, "POS") != NULL && strstr(plain, "0.1") != NULL, "tolerance text is plain");
+    }
+    expect(ucad_drawing_bounds(&tol, &minx, &miny, &maxx, &maxy), "tolerance bounds");
+    expect(minx <= 1.05 && maxx >= 1.0 && miny <= 2.05 && maxy >= 2.0, "tolerance bounds include the insertion");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &tol);
+    expect(hatch_frame.glyph_count > 0, "tolerance draws glyphs");
+    ucad_frame_free(&hatch_frame);
+    shell.osnap_modes = UCAD_OSNAP_NOD;
+    expect_snap(&tol, &shell, 1.2, 2.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_NOD, 0, 1.0, 2.0, "tolerance insertion");
+    ucad_drawing_free(&tol);
+
+    UcadShell save_shell;
+    ucad_shell_init(&save_shell);
+    UcadView save_view;
+    ucad_view_init(&save_view, 16.0);
+    UcadTuning save_tune;
+    ucad_tuning_default(&save_tune);
+    double keep_x = save_view.center_x;
+    double keep_y = save_view.center_y;
+    snprintf(save_shell.command, sizeof save_shell.command, "save");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "No drawing") == 0, "save without a drawing");
+
+    UcadDrawing named;
+    ucad_drawing_init(&named);
+    snprintf(save_shell.command, sizeof save_shell.command, "save");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "No file name") == 0, "save without a file name");
+    expect(!named.name[0] && named.ent_count == 0, "a nameless save changes nothing");
+    snprintf(save_shell.command, sizeof save_shell.command, "line 0,0 10,4");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(save_shell.draw_mode != UCAD_DRAW_NONE, "line stays open after two typed points");
+    save_shell.command[0] = 0;
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "Line") == 0, "a blank entry ends the line");
+    snprintf(save_shell.command, sizeof save_shell.command, "rect 1,1 5,3");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "Rectangle") == 0, "rect completes");
+    expect(ucad_drawing_model_count(&named) == 2, "line and rect are both stored");
+    snprintf(save_shell.command, sizeof save_shell.command, "save /tmp/ucad-round.dxf");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "Saved ucad-round.dxf") == 0, "save status");
+    expect(strcmp(named.name, "ucad-round.dxf") == 0, "save names the tab");
+    expect(strcmp(named.path, "/tmp/ucad-round.dxf") == 0, "save remembers the path");
+    expect(!save_shell.panel_open && save_shell.card_count == 0, "save does not open a card");
+    expect(near(save_view.center_x, keep_x) && near(save_view.center_y, keep_y), "save does not move the view");
+    expect(ascii_dxf("/tmp/ucad-round.dxf"), "a saved file is ASCII DXF");
+    ucad_shell_text(&save_shell, 's');
+    char save_ghost[80];
+    ucad_shell_completion(&save_shell, &save_view, &save_tune, 2.0f, &named, save_ghost, sizeof save_ghost);
+    expect(strcmp(save_ghost, "ave <ucad-round.dxf>: ") == 0, "save ghosts the current file");
+    ucad_shell_key(&save_shell, UCAD_KEY_ESCAPE, 1);
+
+    UcadDrawing back;
+    ucad_drawing_init(&back);
+    expect(ucad_dxf_load(&back, "/tmp/ucad-round.dxf", error, sizeof error), "reload the saved line and rect");
+    expect(ucad_drawing_model_count(&back) == 2, "line and rect survive a reload");
+    const UcadEntity *saved_line = nth_kind(&back, UCAD_ENT_LINE, 0);
+    const UcadEntity *saved_poly = nth_kind(&back, UCAD_ENT_POLY, 0);
+    expect(saved_line && near(saved_line->x, 0.0) && near(saved_line->y, 0.0) && near(saved_line->x2, 10.0) &&
+               near(saved_line->y2, 4.0),
+           "the line coordinates survive");
+    expect(saved_poly && saved_poly->nvert == 4 && (saved_poly->flags & UCAD_POLY_CLOSED) && back.verts,
+           "the rectangle is a closed polyline");
+    if (saved_poly && back.verts && saved_poly->nvert == 4 && saved_poly->vert0 >= 0 &&
+        saved_poly->vert0 + 4 <= back.vert_count) {
+        const UcadVertex *corner = back.verts + saved_poly->vert0;
+        expect(near(corner[0].x, 1.0) && near(corner[0].y, 1.0) && near(corner[1].x, 5.0) &&
+                   near(corner[1].y, 1.0) && near(corner[2].x, 5.0) && near(corner[2].y, 3.0) &&
+                   near(corner[3].x, 1.0) && near(corner[3].y, 3.0),
+               "rectangle corners stay in file order");
+    }
+    expect(back.insunits == 0 && near(back.ltscale, 1.0) && !back.lwdisplay,
+           "the drawn file keeps the default header");
+    ucad_drawing_free(&back);
+
+    snprintf(save_shell.command, sizeof save_shell.command, "save");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "Saved ucad-round.dxf") == 0, "bare save writes the current file");
+    int kept_count = named.ent_count;
+    snprintf(save_shell.command, sizeof save_shell.command, "save /tmp/ucad-missing-dir/nope.dxf");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strstr(save_shell.status, "Cannot") != NULL, "a missing directory does not save");
+    expect(strcmp(named.name, "ucad-round.dxf") == 0 && named.ent_count == kept_count, "a failed save keeps the drawing");
+
+    int poly_at = -1;
+    for (int i = 0; i < named.ent_count; i++) {
+        if (named.entities[i].kind == UCAD_ENT_POLY) {
+            poly_at = i;
+        }
+    }
+    expect(poly_at >= 0, "the rectangle is still in memory");
+    if (poly_at >= 0) {
+        named.entities[poly_at].kind = 99;
+    }
+    snprintf(save_shell.command, sizeof save_shell.command, "save /tmp/ucad-round.dxf");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
+    expect(strstr(save_shell.status, "not implemented") != NULL, "an unwritten entity is reported");
+    expect(poly_at >= 0 && named.entities[poly_at].kind == 99 && named.ent_count == kept_count,
+           "an unwritten entity stays in the session");
+    ucad_drawing_init(&back);
+    expect(ucad_dxf_load(&back, "/tmp/ucad-round.dxf", error, sizeof error), "reload omits the unwritten entity");
+    expect(ucad_drawing_model_count(&back) == 1 && nth_kind(&back, UCAD_ENT_LINE, 0) && !nth_kind(&back, UCAD_ENT_POLY, 0),
+           "the file keeps the line and drops the unwritten rectangle");
+    ucad_drawing_free(&back);
+
+    UcadDrawing spaced;
+    ucad_drawing_init(&spaced);
+    expect(ucad_drawing_add_line(&spaced, 0.0, 0.0, 1.0, 1.0), "a line for the quoted save");
+    snprintf(save_shell.command, sizeof save_shell.command, "save \"/tmp/ucad round out.dxf\"");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &spaced, 800.0f, 600.0f);
+    expect(strcmp(spaced.name, "ucad round out.dxf") == 0, "a quoted save keeps spaces in the path");
+    ucad_drawing_free(&spaced);
+    ucad_drawing_free(&named);
+
+    UcadDrawing ext;
+    ucad_drawing_init(&ext);
+    expect(ucad_drawing_add_line(&ext, 0.0, 0.0, 3.0, 1.0), "a line for the extension save");
+    snprintf(save_shell.command, sizeof save_shell.command, "save /tmp/ucad-noext");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &ext, 800.0f, 600.0f);
+    expect(strcmp(save_shell.status, "Saved ucad-noext.dxf") == 0, "save adds the dxf extension");
+    expect(strcmp(ext.path, "/tmp/ucad-noext.dxf") == 0 && strcmp(ext.name, "ucad-noext.dxf") == 0,
+           "the saved name keeps one dxf extension");
+    UcadDrawing ext_back;
+    ucad_drawing_init(&ext_back);
+    snprintf(save_shell.command, sizeof save_shell.command, "open /tmp/ucad-noext");
+    ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &ext_back, 800.0f, 600.0f);
+    const UcadEntity *ext_line = nth_kind(&ext_back, UCAD_ENT_LINE, 0);
+    expect(ucad_drawing_model_count(&ext_back) == 1 && ext_line && near(ext_line->x2, 3.0) && near(ext_line->y2, 1.0),
+           "open finds a dxf when the extension was omitted");
+    expect(strcmp(ext_back.name, "ucad-noext.dxf") == 0, "open remembers the dxf name");
+    ucad_drawing_free(&ext_back);
+    ucad_drawing_free(&ext);
+
+    const char *home = getenv("HOME");
+    char home_file[512];
+    home_file[0] = 0;
+    if (home && home[0] &&
+        snprintf(home_file, sizeof home_file, "%s/ucad-selftest-tilde.dxf", home) < (int)sizeof home_file) {
+        UcadDrawing tilde;
+        ucad_drawing_init(&tilde);
+        expect(ucad_drawing_add_line(&tilde, 2.0, 0.0, 4.0, 0.0), "a line for the home save");
+        snprintf(save_shell.command, sizeof save_shell.command, "save ~/ucad-selftest-tilde");
+        ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &tilde, 800.0f, 600.0f);
+        expect(strcmp(tilde.path, home_file) == 0 && strcmp(save_shell.status, "Saved ucad-selftest-tilde.dxf") == 0,
+               "save expands ~ and adds dxf");
+        ucad_drawing_free(&tilde);
+        UcadDrawing tilde_back;
+        ucad_drawing_init(&tilde_back);
+        snprintf(save_shell.command, sizeof save_shell.command, "open ~/ucad-selftest-tilde");
+        ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &tilde_back, 800.0f, 600.0f);
+        const UcadEntity *home_line = nth_kind(&tilde_back, UCAD_ENT_LINE, 0);
+        expect(ucad_drawing_model_count(&tilde_back) == 1 && home_line && near(home_line->x, 2.0) &&
+                   near(home_line->x2, 4.0),
+               "open expands ~ and finds the dxf");
+        ucad_drawing_free(&tilde_back);
+        remove(home_file);
+    }
+
+    expect(write_text("/tmp/ucad-rich.dxf",
+                      "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n9\n$LTSCALE\n40\n2.5\n9\n$LWDISPLAY\n290\n1\n"
+                      "9\n$PDMODE\n70\n35\n9\n$PDSIZE\n40\n0.5\n9\n$DIMTXT\n40\n1\n9\n$DIMSCALE\n40\n1\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n"
+                      "0\nLAYER\n2\n0\n70\n0\n62\n7\n"
+                      "0\nLAYER\n2\nWALLS\n70\n0\n62\n1\n6\nDASH\n0\nENDTAB\n"
+                      "0\nTABLE\n2\nLTYPE\n70\n1\n0\nLTYPE\n2\nDASH\n70\n0\n73\n2\n40\n0.75\n49\n0.5\n49\n-0.25\n"
+                      "0\nENDTAB\n0\nTABLE\n2\nSTYLE\n70\n1\n0\nSTYLE\n2\nWIDE\n70\n0\n40\n0\n41\n2\n50\n0\n"
+                      "0\nENDTAB\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nBOX\n70\n0\n10\n0\n20\n0\n3\nBOX\n"
+                      "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDBLK\n0\nENDSEC\n"
+                      "0\nSECTION\n2\nENTITIES\n"
+                      "0\nCIRCLE\n8\n0\n10\n5\n20\n5\n40\n2\n"
+                      "0\nTEXT\n8\n0\n7\nWIDE\n10\n1\n20\n1\n40\n2\n1\nHi\n"
+                      "0\nARC\n8\n0\n10\n0\n20\n0\n40\n3\n50\n0\n51\n90\n210\n0\n220\n0\n230\n-1\n"
+                      "0\nINSERT\n8\n0\n2\nBOX\n10\n100\n20\n50\n"
+                      "0\nATTRIB\n8\n0\n10\n12\n20\n21\n40\n1\n1\nHello\n2\nTAG\n"
+                      "0\nMLINE\n8\n0\n2\nCUSTOM\n40\n2\n70\n1\n71\n1\n10\n0\n20\n0\n10\n10\n20\n0\n"
+                      "0\nLWPOLYLINE\n8\n0\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1\n10\n10\n20\n0\n"
+                      "0\nSPLINE\n8\n0\n11\n0\n21\n0\n11\n10\n21\n4\n"
+                      "0\nHATCH\n8\n0\n2\nUSER\n70\n0\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n10\n10\n0\n20\n10\n"
+                      "78\n1\n53\n0\n43\n0\n44\n0\n45\n0\n46\n2\n49\n1\n49\n-1\n"
+                      "0\nHATCH\n8\n0\n2\nSOLID\n70\n1\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n"
+                      "10\n0\n20\n0\n10\n1\n20\n0\n10\n1\n20\n1\n10\n0\n20\n1\n"
+                      "0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nMLINESTYLE\n2\nCUSTOM\n70\n0\n62\n256\n"
+                      "49\n1.25\n62\n7\n6\nCONTINUOUS\n49\n-0.25\n62\n7\n6\nCONTINUOUS\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write rich dxf");
+    UcadDrawing rich;
+    ucad_drawing_init(&rich);
+    int rich_ok = ucad_dxf_load(&rich, "/tmp/ucad-rich.dxf", error, sizeof error);
+    if (!rich_ok) {
+        fprintf(stderr, "fail: load rich (%s)\n", error);
+        g_failed = 1;
+    }
+    expect(rich_ok && ucad_drawing_model_count(&rich) == 10 && rich.skipped == 0, "rich file loads");
+    int rich_unwritten = -1;
+    int rich_saved = ucad_dxf_save(&rich, "/tmp/ucad-rich-out.dxf", &rich_unwritten, error, sizeof error);
+    expect(rich_saved && rich_unwritten == 0, "rich file writes every entity");
+    expect(ascii_dxf("/tmp/ucad-rich-out.dxf"), "the rich file is ASCII DXF");
+    UcadDrawing rich2;
+    ucad_drawing_init(&rich2);
+    expect(ucad_dxf_load(&rich2, "/tmp/ucad-rich-out.dxf", error, sizeof error), "reload the rich file");
+    expect(rich2.insunits == 4 && near(rich2.ltscale, 2.5) && rich2.lwdisplay == 1 && rich2.pdmode == 35 &&
+               near(rich2.pdsize, 0.5) && near(rich2.dimtxt, 1.0) && near(rich2.dimscale, 1.0),
+           "header variables survive");
+    int rich_walls = -1;
+    for (int i = 0; i < rich2.layer_count; i++) {
+        if (strcmp(rich2.layers[i].name, "WALLS") == 0) {
+            rich_walls = i;
+        }
+    }
+    expect(rich_walls >= 0 && rich2.layers[rich_walls].color == 1 &&
+               strcmp(rich2.layers[rich_walls].ltype_name, "DASH") == 0,
+           "the layer survives");
+    int dash = -1;
+    for (int i = 0; i < rich2.ltype_count; i++) {
+        if (strcmp(rich2.ltypes[i].name, "DASH") == 0) {
+            dash = i;
+        }
+    }
+    expect(dash >= 0 && rich2.ltypes[dash].ndash == 2 && rich2.scalars &&
+               near(rich2.scalars[rich2.ltypes[dash].dash0], 0.5) &&
+               near(rich2.scalars[rich2.ltypes[dash].dash0 + 1], -0.25),
+           "linetype dashes survive");
+    expect(rich2.style_count == 1 && near(rich2.styles[0].width, 2.0) && strcmp(rich2.styles[0].name, "WIDE") == 0,
+           "the text style survives");
+    const UcadEntity *circle = nth_kind(&rich2, UCAD_ENT_CIRCLE, 0);
+    const UcadEntity *note = nth_kind(&rich2, UCAD_ENT_TEXT, 0);
+    const UcadEntity *saved_arc = nth_kind(&rich2, UCAD_ENT_ARC, 0);
+    const UcadEntity *insert = nth_kind(&rich2, UCAD_ENT_INSERT, 0);
+    const UcadEntity *saved_attrib = nth_kind(&rich2, UCAD_ENT_TEXT, 1);
+    const UcadEntity *mline_ent = nth_kind(&rich2, UCAD_ENT_MLINE, 0);
+    const UcadEntity *saved_bulge = nth_kind(&rich2, UCAD_ENT_POLY, 0);
+    const UcadEntity *fit = nth_kind(&rich2, UCAD_ENT_SPLINE, 0);
+    expect(circle && near(circle->x, 5.0) && near(circle->y, 5.0) && near(circle->u0, 2.0), "the circle survives");
+    expect(note && note->text0 >= 0 && strcmp(rich2.strings + note->text0, "Hi") == 0 && note->style >= 0,
+           "the text survives");
+    expect(saved_arc && near(saved_arc->u0, 3.0) && near(saved_arc->u1, 0.0) && near(saved_arc->u2, 90.0) &&
+               near(saved_arc->nx, 0.0) && near(saved_arc->ny, 0.0) && near(saved_arc->nz, -1.0) &&
+               near(saved_arc->x, 0.0) && near(saved_arc->y, 0.0),
+           "the extruded arc keeps its object coordinates");
+    expect(insert && near(insert->x, 100.0) && near(insert->y, 50.0) && insert->block >= 0, "the insert survives");
+    int box = -1;
+    if (rich2.blocks) {
+        for (int i = 0; i < rich2.block_count; i++) {
+            if (strcmp(rich2.blocks[i].name, "BOX") == 0) {
+                box = i;
+            }
+        }
+    }
+    expect(box >= 0 && rich2.blocks[box].nent == 1, "the block survives");
+    if (box >= 0 && rich2.entities && rich2.blocks[box].nent == 1) {
+        const UcadEntity *member = &rich2.entities[rich2.blocks[box].ent0];
+        expect(member->kind == UCAD_ENT_LINE && near(member->x2, 2.0) && near(member->y, 0.0),
+               "the block line survives");
+    }
+    expect(saved_attrib && (saved_attrib->flags & UCAD_TEXT_ATTRIB) && saved_attrib->text0 >= 0 &&
+               strcmp(rich2.strings + saved_attrib->text0, "Hello") == 0 && near(saved_attrib->x, 12.0) &&
+               near(saved_attrib->y, 21.0),
+           "the attribute survives");
+    expect(mline_ent && near(mline_ent->u0, 2.0) && mline_ent->extra1 == 1 && rich2.mstyle_count == 1 &&
+               rich2.mstyles[0].nelem == 2 && near(rich2.melems[rich2.mstyles[0].elem0].offset, 1.25) &&
+               near(rich2.melems[rich2.mstyles[0].elem0 + 1].offset, -0.25),
+           "mline offsets survive");
+    expect(saved_bulge && saved_bulge->nvert == 2 && rich2.verts &&
+               near(rich2.verts[saved_bulge->vert0].bulge, 1.0) &&
+               near(rich2.verts[saved_bulge->vert0 + 1].x, 10.0),
+           "a polyline bulge survives");
+    expect(fit && fit->nvert == 2 && fit->extra1 == 0 && rich2.verts && near(rich2.verts[fit->vert0].x, 0.0) &&
+               near(rich2.verts[fit->vert0 + 1].x, 10.0) && near(rich2.verts[fit->vert0 + 1].y, 4.0),
+           "spline fit points survive");
+    int patterned = 0;
+    int solid = 0;
+    for (int i = 0; i < rich2.ent_count; i++) {
+        const UcadEntity *entity = &rich2.entities[i];
+        if (entity->kind != UCAD_ENT_HATCH || entity->block_owned) {
+            continue;
+        }
+        if (entity->flags & UCAD_HATCH_SOLID) {
+            solid = 1;
+        } else if (entity->extra1 >= 1 && rich2.patterns && near(rich2.patterns[entity->extra0].oy, 2.0) &&
+                   near(rich2.patterns[entity->extra0].angle, 0.0)) {
+            patterned = entity->extra1 == 1;
+        }
+    }
+    expect(patterned && solid && rich2.pattern_count == 1, "stored hatch lines are not expanded again");
+    expect(ucad_drawing_bounds(&rich2, &minx, &miny, &maxx, &maxy) && minx < -2.5,
+           "the extruded arc mirrors on reload");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &rich2);
+    expect(hatch_frame.tri_count > 0, "the solid hatch is filled after a reload");
+    ucad_frame_free(&hatch_frame);
+    UcadShell snap_shell;
+    ucad_shell_init(&snap_shell);
+    snap_shell.osnap_on = 1;
+    snap_shell.osnap_modes = UCAD_OSNAP_NOD;
+    expect_snap(&rich2, &snap_shell, 12.2, 21.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_NOD, 0, 12.0, 21.0,
+                "an attribute node survives a reload");
+    snap_shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&rich2, &snap_shell, 100.2, 50.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 100.0, 50.0,
+                "an inserted block endpoint survives");
+    expect_snap(&rich2, &snap_shell, 101.8, 50.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 102.0, 50.0,
+                "the far end of an inserted block survives");
+    ucad_drawing_free(&rich);
+    ucad_drawing_free(&rich2);
+
+    UcadDrawing wiped;
+    memset(&wiped, 0, sizeof wiped);
+    expect(round_trip("/tmp/ucad-wipeout.dxf", "/tmp/ucad-wipe-out.dxf", &wiped, error, sizeof error),
+           "wipeout round trip");
+    expect(ucad_drawing_model_count(&wiped) == 3 && ucad_drawing_bounds(&wiped, &minx, &miny, &maxx, &maxy) &&
+               near(minx, -1.0) && near(miny, -1.0) && near(maxx, 11.0) && near(maxy, 5.0),
+           "a wipeout polygon survives");
+    ucad_drawing_free(&wiped);
+
+    UcadDrawing ansi_back;
+    memset(&ansi_back, 0, sizeof ansi_back);
+    expect(round_trip("/tmp/ucad-ansi.dxf", "/tmp/ucad-ansi-out.dxf", &ansi_back, error, sizeof error),
+           "ANSI31 round trip");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &ansi_back);
+    int diag_back = 0;
+    for (int i = 0; i < hatch_frame.line_count; i++) {
+        float dx = fabsf(hatch_frame.lines[i].x1 - hatch_frame.lines[i].x0);
+        float dy = fabsf(hatch_frame.lines[i].y1 - hatch_frame.lines[i].y0);
+        float gap = dx > dy ? dx - dy : dy - dx;
+        if (dx > 5.0f && dy > 5.0f && gap < 1.0f) {
+            diag_back = 1;
+        }
+    }
+    expect(ucad_drawing_model_count(&ansi_back) == 1 && hatch_frame.line_count >= 4 && hatch_frame.tri_count == 0 &&
+               diag_back,
+           "ANSI31 still draws after a reload");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&ansi_back);
+
+    UcadDrawing spline_back;
+    memset(&spline_back, 0, sizeof spline_back);
+    expect(round_trip("/tmp/ucad-spline.dxf", "/tmp/ucad-spline-out.dxf", &spline_back, error, sizeof error),
+           "spline-fit polyline round trip");
+    expect(ucad_drawing_bounds(&spline_back, &minx, &miny, &maxx, &maxy) && maxx > 8.9 && maxx < 9.1 && maxy > 8.9 &&
+               maxy < 9.1 && minx > -0.05 && miny > -0.05,
+           "a spline frame stays out of the extents after a reload");
+    ucad_drawing_free(&spline_back);
+
+    UcadDrawing mline_back;
+    memset(&mline_back, 0, sizeof mline_back);
+    expect(round_trip("/tmp/ucad-mline.dxf", "/tmp/ucad-mline-out.dxf", &mline_back, error, sizeof error),
+           "mline round trip");
+    expect(mline_back.mstyle_count == 1 && mline_back.mstyles && mline_back.mstyles[0].nelem == 2 && mline_back.melems &&
+               near(mline_back.melems[mline_back.mstyles[0].elem0].offset, 0.5) &&
+               near(mline_back.melems[mline_back.mstyles[0].elem0 + 1].offset, -0.5),
+           "mline style offsets survive");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &mline_back);
+    int hi_back = 0;
+    int lo_back = 0;
+    for (int i = 0; i < hatch_frame.line_count; i++) {
+        const UcadLine *seg = &hatch_frame.lines[i];
+        float mid_y = (seg->y0 + seg->y1) * 0.5f;
+        float len = hypotf(seg->x1 - seg->x0, seg->y1 - seg->y0);
+        if (len < 80.0f) {
+            continue;
+        }
+        if (fabsf(mid_y - 50.0f) < 2.0f) {
+            hi_back++;
+        } else if (fabsf(mid_y - 250.0f) < 2.0f) {
+            lo_back++;
+        }
+    }
+    expect(hi_back >= 1 && lo_back >= 1 && hatch_frame.tri_count == 0, "an mline still draws both offsets");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&mline_back);
+
+    UcadDrawing lead_back;
+    memset(&lead_back, 0, sizeof lead_back);
+    expect(round_trip("/tmp/ucad-mleader.dxf", "/tmp/ucad-mlead-out.dxf", &lead_back, error, sizeof error),
+           "multileader round trip");
+    expect(ucad_drawing_bounds(&lead_back, &minx, &miny, &maxx, &maxy) && minx <= 0.05 && miny <= 0.05 && maxx >= 5.9 &&
+               maxy >= 0.95,
+           "a multileader keeps its leader and text");
+    memset(&hatch_frame, 0, sizeof hatch_frame);
+    ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &lead_back);
+    expect(hatch_frame.line_count >= 1 && hatch_frame.glyph_count > 0, "a multileader still draws");
+    ucad_frame_free(&hatch_frame);
+    ucad_drawing_free(&lead_back);
+
+    UcadDrawing tol_back;
+    memset(&tol_back, 0, sizeof tol_back);
+    expect(round_trip("/tmp/ucad-tol.dxf", "/tmp/ucad-tol-out.dxf", &tol_back, error, sizeof error),
+           "tolerance round trip");
+    expect(tol_back.ent_count >= 1 && tol_back.entities && tol_back.entities[0].text0 >= 0 && tol_back.strings &&
+               strstr(tol_back.strings + tol_back.entities[0].text0, "POS") != NULL &&
+               strstr(tol_back.strings + tol_back.entities[0].text0, "0.1") != NULL,
+           "tolerance text stays plain");
+    expect(ucad_drawing_bounds(&tol_back, &minx, &miny, &maxx, &maxy) && minx <= 1.05 && maxx >= 1.0 && miny <= 2.05 &&
+               maxy >= 2.0,
+           "tolerance insertion survives");
+    ucad_drawing_free(&tol_back);
+
+    ucad_drawing_free(&drawing);
+    remove(sample_path);
+    remove("/tmp/ucad-modelspace.dxf");
+    remove("/tmp/ucad-paper.dxf");
+    remove("/tmp/ucad-bulge.dxf");
+    remove("/tmp/ucad-arc.dxf");
+    remove("/tmp/ucad-ellipse.dxf");
+    remove("/tmp/ucad-rot.dxf");
+    remove("/tmp/ucad-mtext.dxf");
+    remove("/tmp/ucad-bom.dxf");
+    remove("/tmp/ucad-not-dxf.txt");
+    remove("/tmp/ucad-binary.dxf");
+    remove("/tmp/ucad sample.dxf");
+    remove("/tmp/ucad-ocs.dxf");
+    remove("/tmp/ucad-rot90.dxf");
+    remove("/tmp/ucad-align.dxf");
+    remove("/tmp/ucad-ucode.dxf");
+    remove("/tmp/ucad-spline.dxf");
+    remove("/tmp/ucad-pdmode.dxf");
+    remove("/tmp/ucad-pdsize.dxf");
+    remove("/tmp/ucad-pdneg.dxf");
+    remove("/tmp/ucad-spline3.dxf");
+    remove("/tmp/ucad-hatch.dxf");
+    remove("/tmp/ucad-hole.dxf");
+    remove("/tmp/ucad-pat.dxf");
+    remove("/tmp/ucad-dim.dxf");
+    remove("/tmp/ucad-attrib.dxf");
+    remove("/tmp/ucad-leader.dxf");
+    remove("/tmp/ucad-wide.dxf");
+    remove("/tmp/ucad-xline.dxf");
+    remove("/tmp/ucad-ray.dxf");
+    remove("/tmp/ucad-solid.dxf");
+    remove("/tmp/ucad-trace.dxf");
+    remove("/tmp/ucad-tri.dxf");
+    remove("/tmp/ucad-hidden.dxf");
+    remove("/tmp/ucad-lw0.dxf");
+    remove("/tmp/ucad-lw1.dxf");
+    remove("/tmp/ucad-style.dxf");
+    remove("/tmp/ucad-wipeout.dxf");
+    remove("/tmp/ucad-mline.dxf");
+    remove("/tmp/ucad-ansi.dxf");
+    remove("/tmp/ucad-nope.dxf");
+    remove("/tmp/ucad-mleader.dxf");
+    remove("/tmp/ucad-tol.dxf");
+    remove("/tmp/ucad-round.dxf");
+    remove("/tmp/ucad round out.dxf");
+    remove("/tmp/ucad-noext");
+    remove("/tmp/ucad-noext.dxf");
+    remove("/tmp/ucad-rich.dxf");
+    remove("/tmp/ucad-rich-out.dxf");
+    remove("/tmp/ucad-wipe-out.dxf");
+    remove("/tmp/ucad-ansi-out.dxf");
+    remove("/tmp/ucad-spline-out.dxf");
+    remove("/tmp/ucad-mline-out.dxf");
+    remove("/tmp/ucad-mlead-out.dxf");
+    remove("/tmp/ucad-tol-out.dxf");
+}
+
+static void submit_text(UcadShell *shell, UcadView *view, UcadTuning *tune, UcadDrawing *drawing,
+                        const char *text)
+{
+    snprintf(shell->command, sizeof shell->command, "%s", text);
+    ucad_shell_submit(shell, view, tune, 2.0f, drawing, 800.0f, 600.0f);
+}
+
+static void test_draw(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    submit_text(&shell, &view, &tune, NULL, "line 0,0 10,0");
+    expect(strcmp(shell.status, "No drawing") == 0, "line with a null drawing");
+    expect(shell.draw_mode == UCAD_DRAW_NONE, "a null drawing does not start line");
+
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    expect(shell.command_open, "line keeps the command line open");
+    expect(strcmp(shell.status, "Specify first point:") == 0, "line asks for the first point");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.draw_mode == UCAD_DRAW_NONE, "enter with no previous point ends line");
+    expect(strcmp(shell.status, "Ready") == 0, "an empty first line ends quietly");
+
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 @10,0 @0,5");
+    expect(shell.draw_mode == UCAD_DRAW_LINE, "a point list stays in the line command");
+    expect(ucad_drawing_model_count(&drawing) == 2, "two segments from a relative chain");
+    expect(drawing.entities[0].kind == UCAD_ENT_LINE, "first entity is a line");
+    expect(drawing.entities[0].color == 256 && drawing.entities[0].layer == 0, "line is bylayer on layer 0");
+    expect(near(drawing.entities[0].x, 0.0) && near(drawing.entities[0].y, 0.0), "segment starts at 0,0");
+    expect(near(drawing.entities[0].x2, 10.0) && near(drawing.entities[0].y2, 0.0), "relative x step");
+    expect(near(drawing.entities[1].x, 10.0) && near(drawing.entities[1].y, 0.0), "second segment starts at the last point");
+    expect(near(drawing.entities[1].x2, 10.0) && near(drawing.entities[1].y2, 5.0), "relative y step");
+    expect(strcmp(shell.status, "Specify next point or [Close/Undo]:") == 0, "close is offered after two segments");
+
+    submit_text(&shell, &view, &tune, &drawing, "u 0,5");
+    expect(ucad_drawing_model_count(&drawing) == 2, "undo replaces the last segment");
+    expect(near(drawing.entities[1].x2, 0.0) && near(drawing.entities[1].y2, 5.0), "the replacement ends at 0,5");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    expect(shell.draw_mode == UCAD_DRAW_NONE, "close ends the line command");
+    expect(strcmp(shell.status, "Line") == 0, "close reports Line");
+    expect(ucad_drawing_model_count(&drawing) == 3, "close adds the segment back to the start");
+    expect(near(drawing.entities[2].x, 0.0) && near(drawing.entities[2].y, 5.0), "close starts at the last point");
+    expect(near(drawing.entities[2].x2, 0.0) && near(drawing.entities[2].y2, 0.0), "close ends at the first point");
+
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.draw_points == 1 && near(shell.draw_x, 0.0) && near(shell.draw_y, 0.0),
+           "a blank first prompt resumes the last point");
+    submit_text(&shell, &view, &tune, &drawing, "10<90");
+    expect(shell.draw_points == 2, "absolute polar is a second point");
+    expect(near(drawing.entities[3].x2, 0.0) && near(drawing.entities[3].y2, 10.0), "10<90 is straight up from the origin");
+    ucad_shell_text(&shell, '5');
+    ucad_shell_text(&shell, ',');
+    ucad_shell_text(&shell, '5');
+    expect(ucad_shell_key(&shell, UCAD_KEY_SPACE, 1) == UCAD_SHELL_SUBMIT, "space submits a draw point");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(near(drawing.entities[4].x, 0.0) && near(drawing.entities[4].y, 10.0), "space accepts the typed point");
+    expect(near(drawing.entities[4].x2, 5.0) && near(drawing.entities[4].y2, 5.0), "the typed point is 5,5");
+    expect(ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED, "escape cancels the draw command");
+    expect(strcmp(shell.status, "*Cancel*") == 0, "escape reports *Cancel*");
+    expect(shell.draw_mode == UCAD_DRAW_NONE && !shell.command_open, "escape closes the command");
+    expect(ucad_drawing_model_count(&drawing) == 5, "escape keeps segments already placed");
+
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 10,0 c");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "close needs two segments");
+    expect(ucad_drawing_model_count(&drawing) == 6, "the early close keeps the one segment");
+    submit_text(&shell, &view, &tune, &drawing, "nope");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "a bad point stays in the command");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(shell.draw_points == 0, "undo can remove the first point");
+    expect(shell.have_last && near(shell.last_x, 5.0) && near(shell.last_y, 5.0),
+           "undo of the first point restores the previous last point");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(strcmp(shell.status, "Nothing to undo.") == 0, "undo with no point reports that");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.draw_points == 1 && near(shell.draw_x, 5.0), "a blank first prompt resumes the restored point");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0, "a lone resumed point ends with no segment");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line @1,0");
+    expect(strcmp(shell.status, "No previous point.") == 0, "relative point needs a previous point");
+    expect(ucad_drawing_model_count(&drawing) == 0, "a rejected point adds nothing");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    submit_text(&shell, &view, &tune, &drawing, "rect");
+    expect(strcmp(shell.status, "Specify first corner point:") == 0, "rect asks for the first corner");
+    ucad_shell_pick(&shell, &drawing, 0.0, 0.0);
+    expect(shell.draw_points == 1, "a click enters the first corner");
+    expect(strcmp(shell.status, "Specify other corner point:") == 0, "rect asks for the other corner");
+    ucad_shell_pick(&shell, &drawing, 10.0, 4.0);
+    expect(shell.draw_mode == UCAD_DRAW_NONE, "the second corner ends rect");
+    expect(strcmp(shell.status, "Rectangle") == 0, "rect reports Rectangle");
+    expect(drawing.entities[0].kind == UCAD_ENT_POLY && (drawing.entities[0].flags & UCAD_POLY_CLOSED) &&
+               drawing.entities[0].nvert == 4,
+           "rect is a closed four-vertex polyline");
+    UcadVertex *verts = drawing.verts + drawing.entities[0].vert0;
+    expect(near(verts[0].x, 0.0) && near(verts[0].y, 0.0), "rect first corner");
+    expect(near(verts[1].x, 10.0) && near(verts[1].y, 0.0), "rect corner along x");
+    expect(near(verts[2].x, 10.0) && near(verts[2].y, 4.0), "rect opposite corner");
+    expect(near(verts[3].x, 0.0) && near(verts[3].y, 4.0), "rect corner along y");
+    double minx = 0.0;
+    double miny = 0.0;
+    double maxx = 0.0;
+    double maxy = 0.0;
+    expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy), "rect has bounds");
+    expect(near(minx, 0.0) && near(miny, 0.0) && near(maxx, 10.0) && near(maxy, 4.0), "rect bounds");
+
+    submit_text(&shell, &view, &tune, &drawing, "rectangle 1,2,0 @3,4");
+    expect(strcmp(shell.status, "Rectangle") == 0, "rectangle is an alias and ignores z");
+    expect(ucad_drawing_model_count(&drawing) == 2, "rectangle adds one polyline");
+    expect(near(drawing.verts[drawing.entities[1].vert0 + 2].x, 4.0) &&
+               near(drawing.verts[drawing.entities[1].vert0 + 2].y, 6.0),
+           "rectangle opposite corner follows the relative point");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 100,0 110,10");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Line") == 0, "blank entry after segments reports Line");
+    submit_text(&shell, &view, &tune, &drawing, "zoom extents");
+    ucad_view_smooth(&view, 1.0, &tune);
+    expect(near(view.center_x, 105.0) && near(view.center_y, 5.0), "zoom extents frames the new line");
+
+    UcadLayout layout;
+    ucad_layout_build(&layout, 200.0f, 100.0f, 1.0f, 0, 0.0f);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "draw preview job pool");
+    if (jobs) {
+        ucad_view_init(&view, 8.0);
+        view.center_x = 2.0;
+        view.center_y = 1.5;
+        view.target_center_x = 2.0;
+        view.target_center_y = 1.5;
+        ucad_shell_init(&shell);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 5.0, 0.0, 1, 60.0, "test", &drawing);
+        int base_lines = frame.line_count;
+        shell.draw_mode = UCAD_DRAW_LINE;
+        shell.draw_points = 1;
+        shell.draw_x = 0.0;
+        shell.draw_y = 0.0;
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 5.0, 0.0, 1, 60.0, "test", &drawing);
+        expect(frame.line_count == base_lines + 1, "line rubber-band adds one segment");
+        shell.draw_mode = UCAD_DRAW_RECT;
+        shell.draw_x0 = 0.0;
+        shell.draw_y0 = 0.0;
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 3.0, 1, 60.0, "test", &drawing);
+        expect(frame.line_count == base_lines + 4, "rect rubber-band adds four sides");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+    ucad_drawing_free(&drawing);
+}
+
+static void expect_snap(const UcadDrawing *drawing, const UcadShell *shell, double x, double y,
+                        int have_from, double from_x, double from_y, int use, int marker, int grid,
+                        double sx, double sy, const char *message)
+{
+    UcadSnap snap;
+    ucad_snap_resolve(drawing, shell, 10.0, from_x, from_y, have_from, x, y, &snap);
+    expect(snap.use == use && snap.marker == marker && snap.grid == grid && near(snap.x, sx) &&
+               near(snap.y, sy),
+           message);
+}
+
+static UcadEntity *add_kind(UcadDrawing *drawing, int kind)
+{
+    if (!ucad_drawing_add_line(drawing, 0.0, 0.0, 0.0, 0.0)) {
+        return NULL;
+    }
+    UcadEntity *entity = &drawing->entities[drawing->ent_count - 1];
+    entity->kind = kind;
+    return entity;
+}
+
+static void screen_point(const UcadView *view, UcadViewport viewport, double x, double y, float *sx,
+                         float *sy)
+{
+    double px = 0.0;
+    double py = 0.0;
+    ucad_view_world_to_screen(view, viewport, x, y, &px, &py);
+    *sx = floorf((float)px) + 0.5f;
+    *sy = floorf((float)py) + 0.5f;
+}
+
+static int has_segment(const UcadFrame *frame, float x0, float y0, float x1, float y1)
+{
+    for (int i = 0; i < frame->line_count; i++) {
+        const UcadLine *line = &frame->lines[i];
+        int forward = line->x0 == x0 && line->y0 == y0 && line->x1 == x1 && line->y1 == y1;
+        int backward = line->x0 == x1 && line->y0 == y1 && line->x1 == x0 && line->y1 == y0;
+        if (forward || backward) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int count_marker(const UcadFrame *frame)
+{
+    UcadColor color;
+    color.r = ucad_srgb_to_linear(240.0f / 255.0f);
+    color.g = ucad_srgb_to_linear(224.0f / 255.0f);
+    color.b = ucad_srgb_to_linear(64.0f / 255.0f);
+    color.a = 1.0f;
+    int count = 0;
+    for (int i = 0; i < frame->line_count; i++) {
+        UcadColor sample = frame->lines[i].color;
+        if (sample.r == color.r && sample.g == color.g && sample.b == color.b && sample.a == color.a) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void test_snap(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    submit_text(&shell, &view, &tune, &drawing, "snap");
+    expect(strcmp(shell.status, "Snap off") == 0, "snap starts off");
+    submit_text(&shell, &view, &tune, &drawing, "snap 0.5");
+    expect(strcmp(shell.status, "Snap 0.5") == 0 && shell.grid_on && near(shell.grid_spacing, 0.5),
+           "snap spacing turns the grid on");
+    submit_text(&shell, &view, &tune, &drawing, "snap off");
+    expect(strcmp(shell.status, "Snap off") == 0 && !shell.grid_on && near(shell.grid_spacing, 0.5),
+           "snap off keeps the spacing");
+    submit_text(&shell, &view, &tune, &drawing, "snap on");
+    expect(strcmp(shell.status, "Snap 0.5") == 0 && shell.grid_on, "snap on restores the spacing");
+    submit_text(&shell, &view, &tune, &drawing, "snap 0");
+    expect(strcmp(shell.status, "Snap spacing must be positive") == 0 && near(shell.grid_spacing, 0.5),
+           "a bad spacing leaves the grid");
+    submit_text(&shell, &view, &tune, &drawing, "snap 1 extra");
+    expect(strcmp(shell.status, "Unknown command: snap") == 0, "extra snap arguments stay unknown");
+
+    submit_text(&shell, &view, &tune, &drawing, "osnap");
+    expect(strcmp(shell.status, "Osnap end,mid,cen") == 0, "osnap reports the default modes");
+    submit_text(&shell, &view, &tune, &drawing, "osnap off");
+    expect(strcmp(shell.status, "Osnap off") == 0 && !shell.osnap_on, "osnap off");
+    expect((shell.osnap_modes & (UCAD_OSNAP_END | UCAD_OSNAP_MID | UCAD_OSNAP_CEN)) ==
+               (UCAD_OSNAP_END | UCAD_OSNAP_MID | UCAD_OSNAP_CEN),
+           "osnap off remembers the modes");
+    submit_text(&shell, &view, &tune, &drawing, "osnap foo");
+    expect(strcmp(shell.status, "Unknown osnap mode: foo") == 0 && !shell.osnap_on, "an unknown mode is rejected");
+    submit_text(&shell, &view, &tune, &drawing, "osnap on");
+    expect(strcmp(shell.status, "Osnap end,mid,cen") == 0 && shell.osnap_on, "osnap on restores the modes");
+    submit_text(&shell, &view, &tune, &drawing, "osnap end,mid");
+    expect(strcmp(shell.status, "Osnap end,mid") == 0 && shell.osnap_modes == (UCAD_OSNAP_END | UCAD_OSNAP_MID),
+           "osnap replaces the mode set");
+    submit_text(&shell, &view, &tune, &drawing, "osnap end,off");
+    expect(strcmp(shell.status, "Osnap off") == 0 && !shell.osnap_on && shell.osnap_modes == UCAD_OSNAP_END,
+           "osnap off keeps the new mask");
+    submit_text(&shell, &view, &tune, &drawing, "osnap on");
+    expect(strcmp(shell.status, "Osnap end") == 0, "osnap on uses the remembered mask");
+    submit_text(&shell, &view, &tune, &drawing, "osnap end mid cen");
+    expect(strcmp(shell.status, "Osnap end,mid,cen") == 0, "osnap accepts separated mode names");
+
+    shell.grid_on = 1;
+    shell.grid_spacing = 1.0;
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "end");
+    expect(strcmp(shell.status, "Endpoint of") == 0 && shell.osnap_override == UCAD_OSNAP_END,
+           "end is a one-shot override");
+    submit_text(&shell, &view, &tune, &drawing, "1.2,3.4");
+    expect(shell.osnap_override == 0 && shell.draw_points == 1 && near(shell.draw_x, 1.2) &&
+               near(shell.draw_y, 3.4),
+           "a typed point stays exact and clears the override");
+    submit_text(&shell, &view, &tune, &drawing, "2,2");
+    expect(ucad_drawing_model_count(&drawing) == 1, "the typed segment is stored");
+    expect(near(drawing.entities[0].x, 1.2) && near(drawing.entities[0].y, 3.4) &&
+               near(drawing.entities[0].x2, 2.0) && near(drawing.entities[0].y2, 2.0),
+           "grid snap does not move a typed point");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.osnap_override == 0,
+           "c still closes a line");
+    submit_text(&shell, &view, &tune, &drawing, "cen");
+    expect(strcmp(shell.status, "Center of") == 0 && shell.osnap_override == UCAD_OSNAP_CEN,
+           "cen is the center override");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_shell_init(&shell);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "snap line");
+    expect_snap(&drawing, &shell, 0.4, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 0.0,
+                "endpoint inside the aperture");
+    expect_snap(&drawing, &shell, 5.0, 0.4, 0, 0.0, 0.0, 1, UCAD_OSNAP_MID, 0, 5.0, 0.0, "midpoint");
+    expect_snap(&drawing, &shell, 0.0, 1.5, 0, 0.0, 0.0, 1, 0, 0, 0.0, 1.5, "outside the aperture stays raw");
+    shell.grid_on = 1;
+    shell.grid_spacing = 1.0;
+    expect_snap(&drawing, &shell, 0.4, 0.6, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 0.0,
+                "object snap beats the grid");
+    shell.osnap_on = 0;
+    expect_snap(&drawing, &shell, 0.4, 0.2, 0, 0.0, 0.0, 1, 0, 1, 0.0, 0.0, "osnap off does not snap an endpoint");
+    expect_snap(&drawing, &shell, 1.2, -0.2, 0, 0.0, 0.0, 1, 0, 1, 1.0, 0.0, "grid snap rounds to the spacing");
+    expect_snap(&drawing, &shell, 1.5, 0.0, 0, 0.0, 0.0, 1, 0, 1, 2.0, 0.0, "grid snap rounds halves away from zero");
+    expect_snap(&drawing, &shell, -1.5, 0.0, 0, 0.0, 0.0, 1, 0, 1, -2.0, 0.0, "grid snap rounds negative halves away from zero");
+    shell.osnap_on = 1;
+    shell.osnap_modes = UCAD_OSNAP_END | UCAD_OSNAP_MID | UCAD_OSNAP_CEN;
+    shell.grid_on = 0;
+    shell.osnap_modes = UCAD_OSNAP_END;
+    expect_snap(&drawing, &shell, 5.0, 0.4, 0, 0.0, 0.0, 1, 0, 0, 5.0, 0.4, "endpoint mode misses a midpoint");
+    shell.osnap_override = UCAD_OSNAP_MID;
+    expect_snap(&drawing, &shell, 5.0, 0.4, 0, 0.0, 0.0, 1, UCAD_OSNAP_MID, 0, 5.0, 0.0, "a midpoint override hits");
+    shell.osnap_override = UCAD_OSNAP_END;
+    expect_snap(&drawing, &shell, 50.0, 50.0, 0, 0.0, 0.0, 0, 0, 0, 50.0, 50.0, "a missed override rejects the point");
+    shell.osnap_override = UCAD_OSNAP_NONE;
+    shell.grid_on = 1;
+    expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, 0, 0, 0.2, 0.1, "none ignores object snap and the grid");
+    shell.grid_on = 0;
+    shell.osnap_override = 0;
+    shell.osnap_modes = UCAD_OSNAP_PER;
+    expect_snap(&drawing, &shell, 5.2, 0.3, 0, 5.0, 5.0, 1, 0, 0, 5.2, 0.3, "perpendicular needs a previous point");
+    expect_snap(&drawing, &shell, 5.2, 0.3, 1, 5.0, 5.0, 1, UCAD_OSNAP_PER, 0, 5.0, 0.0, "perpendicular foot");
+    shell.osnap_modes = UCAD_OSNAP_NEA;
+    expect_snap(&drawing, &shell, 4.0, 0.5, 0, 0.0, 0.0, 1, UCAD_OSNAP_NEA, 0, 4.0, 0.0, "nearest on a line");
+
+    shell.draw_mode = UCAD_DRAW_LINE;
+    shell.draw_points = 1;
+    shell.draw_x = 1.0;
+    shell.draw_y = 1.0;
+    shell.osnap_override = UCAD_OSNAP_END;
+    shell.osnap_modes = UCAD_OSNAP_END;
+    UcadSnap missed;
+    ucad_snap_resolve(&drawing, &shell, 10.0, shell.draw_x, shell.draw_y, 1, 50.0, 50.0, &missed);
+    expect(missed.use == 0 && shell.draw_points == 1, "a miss does not accept the point");
+    ucad_shell_snap_miss(&shell);
+    expect(strcmp(shell.status, "No endpoint found.") == 0 && shell.osnap_override == UCAD_OSNAP_END &&
+               shell.draw_mode == UCAD_DRAW_LINE,
+           "a miss keeps the override");
+    shell.osnap_override = UCAD_OSNAP_END;
+    UcadSnap hit;
+    ucad_snap_resolve(&drawing, &shell, 10.0, 1.0, 1.0, 1, 0.2, 0.1, &hit);
+    expect(hit.use == 1 && hit.marker == UCAD_OSNAP_END, "the endpoint is acquired");
+    ucad_shell_pick(&shell, &drawing, hit.x, hit.y);
+    expect(shell.osnap_override == 0 && shell.draw_points == 2, "a snapped pick clears the override");
+    expect(near(drawing.entities[drawing.ent_count - 1].x, 1.0) &&
+               near(drawing.entities[drawing.ent_count - 1].y, 1.0) &&
+               near(drawing.entities[drawing.ent_count - 1].x2, 0.0) &&
+               near(drawing.entities[drawing.ent_count - 1].y2, 0.0),
+           "the pick stores the snapped point");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    UcadEntity *circle = add_kind(&drawing, UCAD_ENT_CIRCLE);
+    expect(circle != NULL, "circle storage");
+    if (circle) {
+        circle->u0 = 5.0;
+        shell.osnap_modes = UCAD_OSNAP_CEN;
+        expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_CEN, 0, 0.0, 0.0, "circle center");
+        shell.osnap_modes = UCAD_OSNAP_QUA;
+        expect_snap(&drawing, &shell, 5.2, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_QUA, 0, 5.0, 0.0, "circle quadrant");
+        shell.osnap_modes = UCAD_OSNAP_PER;
+        expect_snap(&drawing, &shell, 5.2, 0.2, 1, 10.0, 0.0, 1, UCAD_OSNAP_PER, 0, 5.0, 0.0, "circle perpendicular");
+    }
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+    expect(arc != NULL, "arc storage");
+    if (arc) {
+        arc->u0 = 10.0;
+        arc->u1 = 0.0;
+        arc->u2 = 90.0;
+        shell.osnap_modes = UCAD_OSNAP_END;
+        expect_snap(&drawing, &shell, 9.7, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 10.0, 0.0, "arc start");
+        expect_snap(&drawing, &shell, 0.2, 9.7, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 10.0, "arc end");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_point(&drawing, 3.0, 4.0), "node point");
+    shell.osnap_modes = UCAD_OSNAP_NOD;
+    expect_snap(&drawing, &shell, 3.2, 4.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_NOD, 0, 3.0, 4.0, "node");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    UcadEntity *ellipse = add_kind(&drawing, UCAD_ENT_ELLIPSE);
+    expect(ellipse != NULL, "ellipse storage");
+    if (ellipse) {
+        ellipse->x2 = 4.0;
+        ellipse->u0 = 0.5;
+        shell.osnap_modes = UCAD_OSNAP_NEA;
+        expect_snap(&drawing, &shell, 0.0, 2.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_NEA, 0, 0.0, 2.0, "nearest on an ellipse");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "intersection base");
+    expect(ucad_drawing_add_line(&drawing, 2.0, -1.0, 6.0, 3.0), "intersection cross");
+    shell.osnap_modes = UCAD_OSNAP_INT;
+    expect_snap(&drawing, &shell, 3.2, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_INT, 0, 3.0, 0.0, "intersection");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "hidden line");
+    expect(drawing.layer_cap >= 2, "layer storage");
+    if (drawing.layer_cap >= 2) {
+        memset(&drawing.layers[1], 0, sizeof drawing.layers[1]);
+        drawing.layers[1].color = 7;
+        drawing.layers[1].frozen = 1;
+        drawing.layer_count = 2;
+        drawing.entities[0].layer = 1;
+        shell.osnap_modes = UCAD_OSNAP_END;
+        expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, 0, 0, 0.2, 0.1, "a frozen layer is not a target");
+        drawing.layers[1].frozen = 0;
+        drawing.layers[1].off = 1;
+        expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, 0, 0, 0.2, 0.1, "an off layer is not a target");
+        drawing.layers[1].off = 0;
+        expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 0.0, 0.0,
+                    "a visible layer is a target");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 2.0, 0.0), "block line");
+    expect(ucad_drawing_add_line(&drawing, 100.0, 50.0, 100.0, 50.0), "insert placeholder");
+    drawing.entities[0].block_owned = 1;
+    UcadBlock *blocks = calloc(1, sizeof(UcadBlock));
+    expect(blocks != NULL, "block storage");
+    if (blocks) {
+        blocks[0].ent0 = 0;
+        blocks[0].nent = 1;
+        drawing.blocks = blocks;
+        drawing.block_count = 1;
+        drawing.block_cap = 1;
+        drawing.entities[1].kind = UCAD_ENT_INSERT;
+        drawing.entities[1].block = 0;
+        drawing.entities[1].u0 = 0.0;
+        drawing.entities[1].u1 = 0.0;
+        shell.osnap_modes = UCAD_OSNAP_END;
+        expect_snap(&drawing, &shell, 100.2, 50.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_END, 0, 100.0, 50.0,
+                    "insert endpoint");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 0.0), "bulge polyline");
+    UcadVertex *verts = calloc(2, sizeof(UcadVertex));
+    expect(verts != NULL, "bulge vertices");
+    if (verts) {
+        verts[0].bulge = 1.0;
+        verts[1].x = 10.0;
+        drawing.verts = verts;
+        drawing.vert_count = 2;
+        drawing.vert_cap = 2;
+        drawing.entities[0].kind = UCAD_ENT_POLY;
+        drawing.entities[0].vert0 = 0;
+        drawing.entities[0].nvert = 2;
+        shell.osnap_modes = UCAD_OSNAP_MID | UCAD_OSNAP_CEN;
+        expect_snap(&drawing, &shell, 5.0, 4.7, 0, 0.0, 0.0, 1, UCAD_OSNAP_MID, 0, 5.0, 5.0, "bulge midpoint");
+        expect_snap(&drawing, &shell, 5.0, 0.2, 0, 0.0, 0.0, 1, UCAD_OSNAP_CEN, 0, 5.0, 0.0, "bulge center");
+    }
+
+    UcadLayout layout;
+    ucad_layout_build(&layout, 200.0f, 100.0f, 1.0f, 0, 0.0f);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "snap preview job pool");
+    if (jobs) {
+        ucad_view_init(&view, 8.0);
+        view.center_x = 2.0;
+        view.center_y = 1.5;
+        view.target_center_x = 2.0;
+        view.target_center_y = 1.5;
+        ucad_shell_init(&shell);
+        ucad_drawing_free(&drawing);
+        ucad_drawing_init(&drawing);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 1.2, -0.2, 1, 60.0, "test", &drawing);
+        int base_lines = frame.line_count;
+        shell.osnap_on = 0;
+        shell.grid_on = 1;
+        shell.grid_spacing = 1.0;
+        shell.draw_mode = UCAD_DRAW_LINE;
+        shell.draw_points = 0;
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 1.2, -0.2, 1, 60.0, "test", &drawing);
+        expect(frame.line_count == base_lines + 2 && count_marker(&frame) == 2,
+               "grid snap marks the first point");
+
+        expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "marker line");
+        shell.osnap_on = 1;
+        shell.osnap_modes = UCAD_OSNAP_END | UCAD_OSNAP_MID | UCAD_OSNAP_CEN;
+        shell.grid_on = 0;
+        shell.draw_points = 1;
+        shell.draw_x = 2.0;
+        shell.draw_y = 2.0;
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.4, 0.3, 1, 60.0, "test", &drawing);
+        float ax = 0.0f;
+        float ay = 0.0f;
+        float bx = 0.0f;
+        float by = 0.0f;
+        float rx = 0.0f;
+        float ry = 0.0f;
+        screen_point(&view, layout.viewport, 2.0, 2.0, &ax, &ay);
+        screen_point(&view, layout.viewport, 0.0, 0.0, &bx, &by);
+        screen_point(&view, layout.viewport, 0.4, 0.3, &rx, &ry);
+        expect(has_segment(&frame, ax, ay, bx, by), "the rubber-band aims at the snapped point");
+        expect(!has_segment(&frame, ax, ay, rx, ry), "the rubber-band leaves the raw cursor");
+        expect(count_marker(&frame) == 4, "endpoint marker is a square");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+    ucad_drawing_free(&drawing);
+}
+
+static void test_tabs(void)
+{
+    UcadShell shell;
+    UcadView view;
+    UcadTuning tune;
+    ucad_shell_init(&shell);
+    ucad_view_init(&view, 16.0);
+    ucad_tuning_default(&tune);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strlen(shell.status) + 1 < sizeof shell.status, "help fits in the status line");
+    expect(strstr(shell.status, " close ") != NULL && strstr(shell.status, " db <n>") != NULL, "help lists close and db");
+
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    expect(!drawing.modified, "a new drawing is unchanged");
+    snprintf(shell.command, sizeof shell.command, "line 0,0 4,1");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(drawing.modified && ucad_drawing_model_count(&drawing) == 1, "a line marks the drawing changed");
+    snprintf(shell.command, sizeof shell.command, "close");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, "Save changes to Drawing 1?") != NULL &&
+               strstr(shell.status, "[Yes/No/Cancel] <Y>") != NULL,
+           "close asks before discarding changes");
+    expect(shell.close_phase == 1 && ucad_drawing_model_count(&drawing) == 1, "the prompt keeps the drawing");
+    snprintf(shell.command, sizeof shell.command, "c");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && drawing.modified && ucad_drawing_model_count(&drawing) == 1,
+           "cancel keeps the changes");
+    snprintf(shell.command, sizeof shell.command, "close");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED, "escape cancels close");
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.close_phase == 0 && ucad_drawing_model_count(&drawing) == 1,
+           "escape leaves the drawing open");
+    snprintf(shell.command, sizeof shell.command, "db 1");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "No tab 1") == 0 && ucad_drawing_model_count(&drawing) == 1, "db rejects a missing tab");
+    snprintf(shell.command, sizeof shell.command, "close");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "y");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Save drawing as:") == 0 && shell.close_phase == 2, "yes on an unnamed drawing asks for a path");
+    snprintf(shell.command, sizeof shell.command, "/tmp/ucad-close-as");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Ready") == 0 && ucad_drawing_model_count(&drawing) == 0 && !drawing.modified,
+           "saving from close replaces the tab with a blank drawing");
+    UcadDrawing saved;
+    ucad_drawing_init(&saved);
+    char error[512];
+    expect(ucad_dxf_load(&saved, "/tmp/ucad-close-as.dxf", error, sizeof error) &&
+               ucad_drawing_model_count(&saved) == 1 && !saved.modified,
+           "the path given to close writes the dxf");
+    ucad_drawing_free(&saved);
+
+    snprintf(shell.command, sizeof shell.command, "line 0,0 1,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "save /tmp/ucad-close-yes");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(!drawing.modified && strcmp(drawing.name, "ucad-close-yes.dxf") == 0, "save clears the changed flag");
+    snprintf(shell.command, sizeof shell.command, "line 1,0 2,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(drawing.modified && ucad_drawing_model_count(&drawing) == 2, "a later line is a new change");
+    snprintf(shell.command, sizeof shell.command, "close");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, "ucad-close-yes.dxf") != NULL, "the prompt names the file");
+    shell.command[0] = 0;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(ucad_drawing_model_count(&drawing) == 0, "enter accepts the default yes");
+    ucad_drawing_init(&saved);
+    expect(ucad_dxf_load(&saved, "/tmp/ucad-close-yes.dxf", error, sizeof error) &&
+               ucad_drawing_model_count(&saved) == 2,
+           "yes writes the changes before closing");
+    ucad_drawing_free(&saved);
+    ucad_drawing_free(&drawing);
+
+    expect(write_text("/tmp/ucad-tab-a.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n"),
+           "write tab a");
+    expect(write_text("/tmp/ucad-tab-b.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n1\n11\n3\n21\n1\n0\nENDSEC\n0\nEOF\n"),
+           "write tab b");
+    UcadDocs docs;
+    ucad_docs_init(&docs, 16.0);
+    ucad_shell_init(&shell);
+    shell.docs = &docs;
+    snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-tab-a.dxf");
+    ucad_shell_submit(&shell, &docs.items[0].view, &tune, 2.0f, &docs.items[0].drawing, 800.0f, 600.0f);
+    expect(docs.count == 1 && docs.active == 0 && strcmp(docs.items[0].drawing.name, "ucad-tab-a.dxf") == 0 &&
+               !docs.items[0].drawing.modified,
+           "open replaces a blank tab");
+    snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-tab-b.dxf");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(docs.count == 2 && docs.active == 1 && strcmp(docs.items[1].drawing.name, "ucad-tab-b.dxf") == 0 &&
+               strcmp(docs.items[0].drawing.name, "ucad-tab-a.dxf") == 0,
+           "open adds a tab when the current drawing is kept");
+    snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-tab-a.dxf");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(docs.count == 3 && docs.active == 2, "a third open appends a tab");
+    UcadLayout layout;
+    ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+    expect(ucad_tab_at(&shell, &layout, 58.0f, 10.0f) == 0, "the first tab is leftmost");
+    expect(ucad_tab_at(&shell, &layout, 218.0f, 10.0f) == 1, "the second tab sits beside the first");
+    expect(ucad_tab_at(&shell, &layout, 378.0f, 10.0f) == 2, "the third tab sits beside the second");
+    docs.items[1].drawing.modified = 1;
+    snprintf(shell.command, sizeof shell.command, "db 0");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(docs.count == 2 && docs.active == 1 && strcmp(docs.items[0].drawing.name, "ucad-tab-b.dxf") == 0 &&
+               strcmp(docs.items[1].drawing.name, "ucad-tab-a.dxf") == 0 && docs.items[0].drawing.modified,
+           "db 0 closes the left tab and the others slide left");
+    expect(ucad_tab_at(&shell, &layout, 58.0f, 10.0f) == 0, "the old second tab now occupies the left slot");
+    docs.active = 1;
+    snprintf(shell.command, sizeof shell.command, "db 0");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(shell.close_phase == 1 && docs.active == 0 && docs.count == 2, "db on a changed tab asks and shows it");
+    snprintf(shell.command, sizeof shell.command, "n");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(docs.count == 1 && docs.active == 0 && strcmp(docs.items[0].drawing.name, "ucad-tab-a.dxf") == 0 &&
+               strcmp(shell.status, "Ready") == 0,
+           "no closes that tab and the tab on its right slides left");
+    snprintf(shell.command, sizeof shell.command, "db");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(docs.count == 1 && docs.items[0].drawing.untitled == 4 && !docs.items[0].drawing.name[0],
+           "db with no index closes the current tab and leaves a new blank one");
+    ucad_docs_free(&docs);
+    remove("/tmp/ucad-close-as.dxf");
+    remove("/tmp/ucad-close-yes.dxf");
+    remove("/tmp/ucad-tab-a.dxf");
+    remove("/tmp/ucad-tab-b.dxf");
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -236,8 +2768,13 @@ int ucad_self_test(void)
     test_font();
     test_jobs();
     test_shell();
+    test_ghost_draw();
     test_tune_file();
     test_spirv();
+    test_dxf();
+    test_draw();
+    test_snap();
+    test_tabs();
     if (!ucad_gpu_self_test()) {
         fprintf(stderr, "fail: gpu self-test\n");
         g_failed = 1;

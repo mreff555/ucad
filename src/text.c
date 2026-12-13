@@ -212,6 +212,8 @@ int ucad_text_glyphs(UcadGlyph *out, int cap, float x, float y, float scale, Uca
             glyph.v0 = quad.t0;
             glyph.u1 = quad.s1;
             glyph.v1 = quad.t1;
+            glyph.angle = 0.0f;
+            glyph.shear = 0.0f;
             glyph.color = color;
             out[count++] = glyph;
         }

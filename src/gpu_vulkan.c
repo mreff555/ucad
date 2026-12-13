@@ -12,6 +12,7 @@
 #include "ucad.h"
 #include "native.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +127,7 @@ typedef struct GpuQuad {
     float box[4];
     float uv[4];
     float color[4];
+    float edges[4];
 } GpuQuad;
 
 typedef struct GpuLineV {
@@ -163,6 +165,7 @@ struct UcadGpu {
     VkPipelineLayout layout;
     VkPipeline solid;
     VkPipeline lines;
+    VkPipeline tris;
     VkPipeline glyph;
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool desc_pool;
@@ -191,7 +194,7 @@ struct UcadGpu {
     char device_name[128];
 };
 
-_Static_assert(sizeof(GpuQuad) == 48, "quad stride");
+_Static_assert(sizeof(GpuQuad) == 64, "quad stride");
 _Static_assert(sizeof(GpuLineV) == 32, "line vertex stride");
 _Static_assert(sizeof(Pc) == 16, "push constant size");
 
@@ -856,12 +859,13 @@ static int build_pipelines(UcadGpu *gpu)
     }
     gpu->solid = make_pipeline(gpu, quad, solid, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     gpu->lines = make_pipeline(gpu, line, solid, VK_PRIMITIVE_TOPOLOGY_LINE_LIST);
+    gpu->tris = make_pipeline(gpu, line, solid, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     gpu->glyph = make_pipeline(gpu, quad, glyph, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     v.vkDestroyShaderModule(gpu->device, quad, NULL);
     v.vkDestroyShaderModule(gpu->device, line, NULL);
     v.vkDestroyShaderModule(gpu->device, solid, NULL);
     v.vkDestroyShaderModule(gpu->device, glyph, NULL);
-    return gpu->solid && gpu->lines && gpu->glyph;
+    return gpu->solid && gpu->lines && gpu->tris && gpu->glyph;
 }
 
 static int upload_font(UcadGpu *gpu)
@@ -1199,6 +1203,9 @@ void ucad_gpu_destroy(UcadGpu *gpu)
         }
         if (gpu->lines) {
             v.vkDestroyPipeline(gpu->device, gpu->lines, NULL);
+        }
+        if (gpu->tris) {
+            v.vkDestroyPipeline(gpu->device, gpu->tris, NULL);
         }
         if (gpu->glyph) {
             v.vkDestroyPipeline(gpu->device, gpu->glyph, NULL);
@@ -1546,6 +1553,10 @@ void ucad_gpu_rects(UcadGpu *gpu, const UcadRect *rects, int count)
         dst[i].color[1] = rects[i].color.g;
         dst[i].color[2] = rects[i].color.b;
         dst[i].color[3] = rects[i].color.a;
+        dst[i].edges[0] = rects[i].w;
+        dst[i].edges[1] = 0.0f;
+        dst[i].edges[2] = 0.0f;
+        dst[i].edges[3] = rects[i].h;
     }
     bind_draw(gpu, gpu->solid, offset);
     v.vkCmdDraw(gpu->frames[gpu->frame].cmd, 6, (uint32_t)count, 0, 0);
@@ -1579,6 +1590,36 @@ void ucad_gpu_lines(UcadGpu *gpu, const UcadLine *lines, int count)
     v.vkCmdDraw(gpu->frames[gpu->frame].cmd, (uint32_t)count * 2, 1, 0, 0);
 }
 
+void ucad_gpu_tris(UcadGpu *gpu, const UcadTri *tris, int count)
+{
+    if (!gpu || !gpu->recording || gpu->reject || count <= 0) {
+        return;
+    }
+    size_t bytes = (size_t)count * 3 * sizeof(GpuLineV);
+    size_t offset = 0;
+    GpuLineV *dst = bump(gpu, bytes, &offset);
+    if (!dst) {
+        fprintf(stderr, "ucad vulkan: triangle upload exceeds the frame buffer\n");
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        dst[i * 3].xy[0] = tris[i].x0;
+        dst[i * 3].xy[1] = tris[i].y0;
+        dst[i * 3 + 1].xy[0] = tris[i].x1;
+        dst[i * 3 + 1].xy[1] = tris[i].y1;
+        dst[i * 3 + 2].xy[0] = tris[i].x2;
+        dst[i * 3 + 2].xy[1] = tris[i].y2;
+        for (int vert = 0; vert < 3; vert++) {
+            dst[i * 3 + vert].color[0] = tris[i].color.r;
+            dst[i * 3 + vert].color[1] = tris[i].color.g;
+            dst[i * 3 + vert].color[2] = tris[i].color.b;
+            dst[i * 3 + vert].color[3] = tris[i].color.a;
+        }
+    }
+    bind_draw(gpu, gpu->tris, offset);
+    v.vkCmdDraw(gpu->frames[gpu->frame].cmd, (uint32_t)count * 3, 1, 0, 0);
+}
+
 void ucad_gpu_glyphs(UcadGpu *gpu, const UcadGlyph *glyphs, int count)
 {
     if (!gpu || !gpu->recording || gpu->reject || count <= 0) {
@@ -1604,6 +1645,13 @@ void ucad_gpu_glyphs(UcadGpu *gpu, const UcadGlyph *glyphs, int count)
         dst[i].color[1] = glyphs[i].color.g;
         dst[i].color[2] = glyphs[i].color.b;
         dst[i].color[3] = glyphs[i].color.a;
+        float c = cosf(glyphs[i].angle);
+        float s = sinf(glyphs[i].angle);
+        float shear = glyphs[i].shear;
+        dst[i].edges[0] = c * glyphs[i].w;
+        dst[i].edges[1] = -s * glyphs[i].w;
+        dst[i].edges[2] = (s - shear * c) * glyphs[i].h;
+        dst[i].edges[3] = (c + shear * s) * glyphs[i].h;
     }
     bind_draw(gpu, gpu->glyph, offset);
     v.vkCmdDraw(gpu->frames[gpu->frame].cmd, 6, (uint32_t)count, 0, 0);
