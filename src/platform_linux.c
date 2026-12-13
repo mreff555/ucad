@@ -6,6 +6,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/cursorfont.h>
 #ifdef UCAD_HAS_XI
 #include <X11/extensions/XInput2.h>
 #endif
@@ -26,6 +27,9 @@ struct UcadPlatform {
     Window window;
     int screen;
     Atom wm_delete;
+    Cursor cursor_arrow;
+    Cursor cursor_resize;
+    int cursor;
 #ifdef UCAD_HAS_XI
     int xi_opcode;
     int vscroll;
@@ -403,6 +407,8 @@ int ucad_platform_open(UcadPlatform **out, int width_pt, int height_pt)
         XSetWMHints(display, platform->window, hints);
         XFree(hints);
     }
+    platform->cursor_arrow = XCreateFontCursor(display, XC_left_ptr);
+    platform->cursor_resize = XCreateFontCursor(display, XC_sb_h_double_arrow);
     platform->native.display = display;
     platform->native.window = (uintptr_t)platform->window;
     platform->native.scale = scale;
@@ -441,6 +447,12 @@ void ucad_platform_close(UcadPlatform *platform)
         return;
     }
     if (platform->display) {
+        if (platform->cursor_arrow) {
+            XFreeCursor(platform->display, platform->cursor_arrow);
+        }
+        if (platform->cursor_resize) {
+            XFreeCursor(platform->display, platform->cursor_resize);
+        }
         if (platform->window) {
             XDestroyWindow(platform->display, platform->window);
         }
@@ -470,4 +482,17 @@ int ucad_platform_poll(UcadPlatform *platform, UcadEvent *out, int max_events)
 UcadNative *ucad_platform_native(UcadPlatform *platform)
 {
     return &platform->native;
+}
+
+void ucad_platform_set_cursor(UcadPlatform *platform, int cursor)
+{
+    if (!platform || !platform->display || !platform->window || platform->cursor == cursor) {
+        return;
+    }
+    platform->cursor = cursor;
+    Cursor chosen = cursor == UCAD_CURSOR_RESIZE_X ? platform->cursor_resize : platform->cursor_arrow;
+    if (chosen) {
+        XDefineCursor(platform->display, platform->window, chosen);
+        XFlush(platform->display);
+    }
 }

@@ -21,74 +21,120 @@ static float snap(float logical, float scale)
     return roundf(logical * scale);
 }
 
+float ucad_chrome_gap(float scale)
+{
+    if (scale <= 0.0f) {
+        scale = 1.0f;
+    }
+    float gap = snap(8.0f, scale);
+    if (gap < 1.0f) {
+        gap = 1.0f;
+    }
+    return gap;
+}
+
 void ucad_layout_build(UcadLayout *layout, float width_px, float height_px, float scale,
                        int command_open, float panel_px)
 {
     if (scale <= 0.0f) {
         scale = 1.0f;
     }
+    float gap = ucad_chrome_gap(scale);
     float activity = snap(48.0f, scale);
     float tabs = snap(35.0f, scale);
     float status = snap(22.0f, scale);
     float command = command_open ? snap(28.0f, scale) : 0.0f;
-    if (activity > width_px) {
-        activity = width_px;
+    if (width_px < gap * 2.0f + 1.0f || height_px < gap * 2.0f + 1.0f) {
+        gap = 0.0f;
     }
-    if (tabs + status + command > height_px) {
+    float inner_w = width_px - gap * 2.0f;
+    float inner_h = height_px - gap * 2.0f;
+    if (inner_w < 0.0f) {
+        inner_w = 0.0f;
+    }
+    if (inner_h < 0.0f) {
+        inner_h = 0.0f;
+    }
+    if (activity > inner_w) {
+        activity = inner_w;
+    }
+    float seams = gap;
+    if (tabs > 0.0f) {
+        seams += gap;
+    }
+    if (command > 0.0f) {
+        seams += gap;
+    }
+    if (tabs + status + command + seams > inner_h) {
         tabs = 0.0f;
         command = 0.0f;
     }
     float panel = panel_px > 0.0f ? panel_px : 0.0f;
-    float room = width_px - activity;
-    if (room < 0.0f) {
-        room = 0.0f;
+    float side = activity > 0.0f ? gap : 0.0f;
+    float splitter = panel > 0.0f ? gap : 0.0f;
+    float main_w = inner_w - activity - side - splitter - panel;
+    if (main_w < 0.0f) {
+        panel += main_w;
+        if (panel < 0.0f) {
+            panel = 0.0f;
+        }
+        splitter = panel > 0.0f ? gap : 0.0f;
+        main_w = inner_w - activity - side - splitter - panel;
+        if (main_w < 0.0f) {
+            main_w = 0.0f;
+        }
     }
-    if (panel > room) {
-        panel = room;
+    float status_h = status;
+    if (status_h > inner_h) {
+        status_h = inner_h;
     }
     layout->scale = scale;
-    layout->activity.x = 0.0f;
-    layout->activity.y = 0.0f;
+    layout->status.x = gap;
+    layout->status.y = gap + inner_h - status_h;
+    layout->status.w = inner_w;
+    layout->status.h = status_h;
+    layout->activity.x = gap;
+    layout->activity.y = gap;
     layout->activity.w = activity;
-    layout->activity.h = height_px - status;
-    layout->tabs.x = activity;
-    layout->tabs.y = 0.0f;
-    layout->tabs.w = room - panel;
-    layout->tabs.h = tabs;
-    layout->status.x = 0.0f;
-    layout->status.y = height_px - status;
-    layout->status.w = width_px;
-    layout->status.h = status;
-    layout->command.x = activity;
-    layout->command.y = height_px - status - command;
-    layout->command.w = room - panel;
-    layout->command.h = command;
-    layout->viewport.x = activity;
-    layout->viewport.y = tabs;
-    layout->viewport.w = room - panel;
-    layout->viewport.h = height_px - status - command - tabs;
-    layout->panel.x = width_px - panel;
-    layout->panel.y = 0.0f;
-    layout->panel.w = panel;
-    layout->panel.h = height_px - status;
-    if (layout->viewport.w < 0.0f) {
-        layout->viewport.w = 0.0f;
-    }
-    if (layout->viewport.h < 0.0f) {
-        layout->viewport.h = 0.0f;
-    }
-    if (layout->tabs.w < 0.0f) {
-        layout->tabs.w = 0.0f;
-    }
-    if (layout->command.w < 0.0f) {
-        layout->command.w = 0.0f;
-    }
+    layout->activity.h = layout->status.y - gap - gap;
     if (layout->activity.h < 0.0f) {
         layout->activity.h = 0.0f;
     }
-    if (layout->panel.h < 0.0f) {
-        layout->panel.h = 0.0f;
+    float main_x = gap + activity + side;
+    float panel_x = gap + inner_w - panel;
+    layout->tabs.x = main_x;
+    layout->tabs.y = gap;
+    layout->tabs.w = main_w;
+    layout->tabs.h = tabs;
+    float view_y = gap + tabs;
+    if (tabs > 0.0f) {
+        view_y += gap;
     }
+    float stack_bot = layout->status.y - gap;
+    layout->command.x = main_x;
+    layout->command.w = main_w;
+    if (command > 0.0f) {
+        layout->command.h = command;
+        layout->command.y = stack_bot - command;
+    } else {
+        layout->command.h = 0.0f;
+        layout->command.y = stack_bot;
+    }
+    float view_bot = command > 0.0f ? layout->command.y - gap : stack_bot;
+    layout->viewport.x = main_x;
+    layout->viewport.y = view_y;
+    layout->viewport.w = main_w;
+    layout->viewport.h = view_bot - view_y;
+    if (layout->viewport.h < 0.0f) {
+        layout->viewport.h = 0.0f;
+    }
+    if (layout->command.h > 0.0f && layout->command.y < layout->viewport.y) {
+        layout->command.y = layout->viewport.y;
+    }
+    layout->panel.x = panel > 0.0f ? panel_x : gap + inner_w;
+    layout->panel.y = gap;
+    layout->panel.w = panel;
+    layout->panel.h = layout->activity.h;
 }
 
 enum { PANEL_ROW_CAP = 48 };
@@ -145,6 +191,106 @@ static float panel_text_scale(float scale)
     return text_scale;
 }
 
+void ucad_layer_boxes(float scale, float card_x, UcadLayerBoxes *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    if (scale <= 0.0f) {
+        scale = 1.0f;
+    }
+    float text_scale = panel_text_scale(scale);
+    float value_scale = text_scale - scale / 6.0f;
+    if (value_scale < 0.5f) {
+        value_scale = 0.5f;
+    }
+    float text_h = 8.0f * text_scale;
+    float gap = 4.0f * scale;
+    float icon = text_h * 0.85f;
+    if (icon < 10.0f * scale) {
+        icon = 10.0f * scale;
+    }
+    float swatch = text_h * 0.7f;
+    if (swatch < 8.0f * scale) {
+        swatch = 8.0f * scale;
+    }
+    char sample[20];
+    memset(sample, 'M', 13);
+    memcpy(sample + 13, "...", 4);
+    float name_w = ucad_text_width(sample, text_scale);
+    float hex_w = ucad_text_width(" #FFFFFF", value_scale);
+    float x = card_x + 8.0f * scale;
+    out->pad = 8.0f * scale;
+    out->text_scale = text_scale;
+    out->value_scale = value_scale;
+    out->text_h = text_h;
+    out->row_h = text_h + 4.0f * scale;
+    out->active_x = x;
+    out->active_w = text_h;
+    x += text_h + gap;
+    out->name_x = x;
+    out->name_w = name_w;
+    x += name_w + gap;
+    out->bulb_x = x;
+    out->bulb_w = icon;
+    x += icon + gap;
+    out->swatch_x = x;
+    out->swatch_s = swatch;
+    x += swatch + gap * 0.5f;
+    out->hex_x = x;
+    out->hex_w = hex_w;
+    x += hex_w + 8.0f * scale;
+    out->width = x - card_x;
+    float title_w = ucad_text_width("Layers", text_scale);
+    float icon_x = card_x + 8.0f * scale + title_w + gap;
+    out->add_x = icon_x;
+    out->add_w = icon;
+    out->remove_x = icon_x + icon + gap * 0.5f;
+    out->remove_w = icon;
+}
+
+void ucad_layer_label(const char *name, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    out[0] = 0;
+    if (!name) {
+        name = "";
+    }
+    int offsets[14];
+    int points = 0;
+    int i = 0;
+    while (name[i] && points < 14) {
+        offsets[points] = i;
+        unsigned char lead = (unsigned char)name[i];
+        int n = 1;
+        if ((lead & 0x80) == 0) {
+            n = 1;
+        } else if ((lead & 0xE0) == 0xC0 && name[i + 1]) {
+            n = 2;
+        } else if ((lead & 0xF0) == 0xE0 && name[i + 1] && name[i + 2]) {
+            n = 3;
+        } else if ((lead & 0xF8) == 0xF0 && name[i + 1] && name[i + 2] && name[i + 3]) {
+            n = 4;
+        }
+        i += n;
+        points++;
+    }
+    if (points <= 13 && name[i] == 0) {
+        snprintf(out, out_n, "%s", name);
+        return;
+    }
+    int cut = offsets[13];
+    if ((size_t)cut + 4 > out_n) {
+        snprintf(out, out_n, "%s", name);
+        return;
+    }
+    memcpy(out, name, (size_t)cut);
+    memcpy(out + cut, "...", 4);
+}
+
 static float panel_content_width(const UcadShell *shell, const UcadDrawing *drawing, float scale)
 {
     float text_scale = panel_text_scale(scale);
@@ -152,6 +298,14 @@ static float panel_content_width(const UcadShell *shell, const UcadDrawing *draw
     float widest = 0.0f;
     if (shell) {
         for (int i = 0; i < shell->card_count; i++) {
+            if (shell->cards[i] == UCAD_CARD_LAYERS) {
+                UcadLayerBoxes boxes;
+                ucad_layer_boxes(scale, 0.0f, &boxes);
+                if (boxes.width > widest) {
+                    widest = boxes.width;
+                }
+                continue;
+            }
             if (shell->cards[i] != UCAD_CARD_STYLE) {
                 continue;
             }
@@ -184,7 +338,9 @@ static void panel_limits(float window_w, float scale, float *min_w, float *max_w
 {
     float activity = snap(48.0f, scale);
     float mark = snap(22.0f, scale);
-    float max_width = window_w - activity;
+    float gap = ucad_chrome_gap(scale);
+    /* Outer margins, the activity bar, and the splitter each keep their gap. */
+    float max_width = window_w - activity - 4.0f * gap;
     if (max_width < 0.0f) {
         max_width = 0.0f;
     }
@@ -222,6 +378,13 @@ float ucad_panel_width(const UcadShell *shell, const UcadDrawing *drawing, float
 
 static int card_rows(const UcadDrawing *drawing, int kind, PanelRows *rows)
 {
+    if (kind == UCAD_CARD_LAYERS) {
+        memset(rows, 0, sizeof *rows);
+        rows->weight_row = -1;
+        int n = drawing && drawing->layer_count > 0 ? drawing->layer_count : 0;
+        rows->count = 1 + n;
+        return rows->count;
+    }
     if (kind != UCAD_CARD_STYLE) {
         memset(rows, 0, sizeof *rows);
         rows->weight_row = -1;
@@ -229,6 +392,155 @@ static int card_rows(const UcadDrawing *drawing, int kind, PanelRows *rows)
     }
     style_rows(drawing, rows);
     return rows->count;
+}
+
+static int palette_slot(int aci, int *col, int *row)
+{
+    if (aci >= 1 && aci <= 9) {
+        *col = aci - 1;
+        *row = 0;
+        return 1;
+    }
+    if (aci >= 10 && aci <= 249) {
+        int k = aci - 10;
+        *col = k % 24;
+        *row = 1 + k / 24;
+        return 1;
+    }
+    if (aci >= 250 && aci <= 255) {
+        *col = aci - 250;
+        *row = 11;
+        return 1;
+    }
+    return 0;
+}
+
+int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s)
+{
+    if (!geom || !geom->palette) {
+        return 0;
+    }
+    int col = 0;
+    int row = 0;
+    if (!palette_slot(aci, &col, &row)) {
+        return 0;
+    }
+    float step = geom->pal_cell + geom->pal_gap;
+    if (x) {
+        *x = geom->pal_grid_x + (float)col * step;
+    }
+    if (y) {
+        *y = geom->pal_grid_y + (float)row * step;
+    }
+    if (s) {
+        *s = geom->pal_cell;
+    }
+    return 1;
+}
+
+int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y)
+{
+    if (!geom || !geom->palette) {
+        return 0;
+    }
+    float lx = x - geom->pal_grid_x;
+    float ly = y - geom->pal_grid_y;
+    if (lx < 0.0f || ly < 0.0f) {
+        return 0;
+    }
+    float step = geom->pal_cell + geom->pal_gap;
+    if (step <= 0.0f) {
+        return 0;
+    }
+    int col = (int)(lx / step);
+    int row = (int)(ly / step);
+    float fx = lx - (float)col * step;
+    float fy = ly - (float)row * step;
+    if (fx >= geom->pal_cell || fy >= geom->pal_cell) {
+        return 0;
+    }
+    if (row == 0) {
+        return col >= 0 && col <= 8 ? col + 1 : 0;
+    }
+    if (row >= 1 && row <= 10) {
+        if (col < 0 || col >= 24) {
+            return 0;
+        }
+        int aci = 10 + (row - 1) * 24 + col;
+        return aci <= 249 ? aci : 0;
+    }
+    if (row == 11 && col >= 0 && col <= 5) {
+        return 250 + col;
+    }
+    return 0;
+}
+
+static void palette_place(const UcadShell *shell, const UcadLayout *layout, UcadPanelGeom *geom)
+{
+    geom->palette = 0;
+    if (!shell || !shell->palette_on || !layout) {
+        return;
+    }
+    int card = -1;
+    for (int i = 0; i < geom->ncard; i++) {
+        if (geom->cards[i].kind == UCAD_CARD_LAYERS) {
+            card = i;
+        }
+    }
+    if (card < 0) {
+        return;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    float cell = snap(11.0f, scale);
+    if (cell < 8.0f) {
+        cell = 8.0f;
+    }
+    float gap = snap(3.0f, scale);
+    if (gap < 2.0f) {
+        gap = 2.0f;
+    }
+    float pad = 8.0f * scale;
+    float header = geom->header > 0.0f ? geom->header : snap(22.0f, scale);
+    float width = pad * 2.0f + 24.0f * cell + 23.0f * gap;
+    float height = header + pad + 12.0f * cell + 11.0f * gap + pad;
+    float window_gap = ucad_chrome_gap(scale);
+    float window_w = layout->status.x + layout->status.w + window_gap;
+    float window_h = layout->status.y + layout->status.h + window_gap;
+    const UcadCardGeom *layer_card = &geom->cards[card];
+    float x = layer_card->x - window_gap - width;
+    if (x < window_gap) {
+        x = window_gap;
+    }
+    if (x + width > window_w - window_gap) {
+        x = window_w - window_gap - width;
+    }
+    if (x < 0.0f) {
+        x = 0.0f;
+    }
+    UcadLayerBoxes boxes;
+    ucad_layer_boxes(scale, layer_card->x, &boxes);
+    int index = shell->palette_layer;
+    if (index < 0) {
+        index = 0;
+    }
+    float row_y = layer_card->y + boxes.pad + (float)(index + 1) * boxes.row_h;
+    float y = row_y;
+    if (y + height > window_h - window_gap) {
+        y = window_h - window_gap - height;
+    }
+    if (y < window_gap) {
+        y = window_gap;
+    }
+    geom->palette = 1;
+    geom->pal_x = x;
+    geom->pal_y = y;
+    geom->pal_w = width;
+    geom->pal_h = height;
+    geom->pal_cell = cell;
+    geom->pal_gap = gap;
+    geom->pal_header = header;
+    geom->pal_grid_x = x + pad;
+    geom->pal_grid_y = y + header + pad;
 }
 
 void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
@@ -249,6 +561,10 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
     out->w = layout->panel.w;
     out->h = layout->panel.h;
     out->header = layout->status.h;
+    out->body = out->y + out->header + ucad_chrome_gap(scale);
+    if (out->body > out->y + out->h) {
+        out->body = out->y + out->h;
+    }
     out->scroll = shell->panel_scroll;
     if (out->scroll < 0.0f) {
         out->scroll = 0.0f;
@@ -270,7 +586,7 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
         content += height;
     }
     out->content_h = content;
-    float view_h = out->h - out->header;
+    float view_h = out->y + out->h - out->body;
     if (view_h < 0.0f) {
         view_h = 0.0f;
     }
@@ -279,7 +595,7 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
         out->gutter = out->w;
     }
     float body_w = out->w - out->gutter;
-    float y = out->y + out->header - out->scroll;
+    float y = out->body - out->scroll;
     out->ncard = n;
     for (int i = 0; i < n; i++) {
         UcadCardGeom *card = &out->cards[i];
@@ -311,11 +627,72 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
     out->close_h = mark;
     out->close_x = out->x + out->w - mark;
     out->close_y = out->y;
+    palette_place(shell, layout, out);
 }
 
 static int point_in(float x, float y, float rx, float ry, float rw, float rh)
 {
     return rw > 0.0f && rh > 0.0f && x >= rx && y >= ry && x < rx + rw && y < ry + rh;
+}
+
+int ucad_split_metrics(const UcadLayout *layout, float *cx, float *cy, float *radius, float *spacing)
+{
+    if (!layout || layout->panel.w <= 0.0f || layout->panel.h <= 0.0f) {
+        return 0;
+    }
+    float left = layout->viewport.x + layout->viewport.w;
+    float right = layout->panel.x;
+    float gutter = right - left;
+    if (gutter < 2.0f) {
+        return 0;
+    }
+    float r = gutter * 0.18f;
+    if (r < 1.0f) {
+        r = 1.0f;
+    }
+    if (r * 2.0f > gutter - 1.0f) {
+        r = (gutter - 1.0f) * 0.5f;
+    }
+    if (r < 0.6f) {
+        r = 0.6f;
+    }
+    float space = r * 3.2f;
+    float limit = layout->panel.h * 0.45f;
+    if (space + r > limit && limit > r) {
+        space = limit - r;
+    }
+    if (cx) {
+        *cx = (left + right) * 0.5f;
+    }
+    if (cy) {
+        *cy = layout->panel.y + layout->panel.h * 0.5f;
+    }
+    if (radius) {
+        *radius = r;
+    }
+    if (spacing) {
+        *spacing = space;
+    }
+    return 1;
+}
+
+int ucad_split_hit(const UcadLayout *layout, float x, float y)
+{
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float r = 0.0f;
+    float space = 0.0f;
+    if (!ucad_split_metrics(layout, &cx, &cy, &r, &space)) {
+        return 0;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    float pad = roundf(6.0f * scale);
+    if (pad < 4.0f) {
+        pad = 4.0f;
+    }
+    float half_w = r + pad;
+    float half_h = space + r + pad;
+    return x >= cx - half_w && x < cx + half_w && y >= cy - half_h && y < cy + half_h;
 }
 
 int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, float x,
@@ -324,9 +701,43 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
     if (hit) {
         hit->action = UCAD_PANEL_NONE;
         hit->card = -1;
+        hit->row = -1;
+        hit->part = 0;
+        hit->value = 0;
+    }
+    if (ucad_split_hit(layout, x, y)) {
+        if (hit) {
+            hit->action = UCAD_PANEL_DRAG;
+        }
+        return 1;
     }
     UcadPanelGeom geom;
     ucad_panel_geometry(shell, layout, drawing, &geom);
+    if (geom.palette && hit) {
+        int aci = ucad_palette_aci_at(&geom, x, y);
+        if (aci > 0) {
+            hit->action = UCAD_PANEL_LAYER;
+            hit->part = UCAD_LAYER_SWATCH;
+            hit->value = aci;
+            hit->row = shell->palette_layer;
+            return 1;
+        }
+        float mark = geom.pal_header;
+        if (point_in(x, y, geom.pal_x + geom.pal_w - mark, geom.pal_y, mark, mark)) {
+            hit->action = UCAD_PANEL_LAYER;
+            hit->part = UCAD_LAYER_DISMISS;
+            return 1;
+        }
+        if (point_in(x, y, geom.pal_x, geom.pal_y, geom.pal_w, geom.pal_h)) {
+            hit->action = UCAD_PANEL_LAYER;
+            return 1;
+        }
+        if (point_in(x, y, geom.x, geom.y, geom.w, geom.h)) {
+            hit->action = UCAD_PANEL_LAYER;
+            hit->part = UCAD_LAYER_DISMISS;
+            return 1;
+        }
+    }
     if (!geom.open || !point_in(x, y, geom.x, geom.y, geom.w, geom.h)) {
         return 0;
     }
@@ -337,13 +748,7 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
         hit->action = UCAD_PANEL_COLLAPSE;
         return 1;
     }
-    float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
-    float grab = 6.0f * scale;
-    if (x >= geom.x && x < geom.x + grab) {
-        hit->action = UCAD_PANEL_DRAG;
-        return 1;
-    }
-    float view_top = geom.y + geom.header;
+    float view_top = geom.body;
     float view_bot = geom.y + geom.h;
     for (int i = 0; i < geom.ncard; i++) {
         const UcadCardGeom *card = &geom.cards[i];
@@ -362,6 +767,60 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
             hit->action = UCAD_PANEL_LINEWEIGHT;
             hit->card = i;
             return 1;
+        }
+        if (card->kind == UCAD_CARD_LAYERS) {
+            float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
+            UcadLayerBoxes boxes;
+            ucad_layer_boxes(scale, card->x, &boxes);
+            float title_y = card->y + boxes.pad;
+            int title_shown = title_y + boxes.row_h > view_top && title_y < view_bot && x >= card->x &&
+                              x < card->x + card->w;
+            if (title_shown && boxes.add_x + boxes.add_w <= card->close_x &&
+                point_in(x, y, boxes.add_x, title_y, boxes.add_w, boxes.row_h)) {
+                hit->action = UCAD_PANEL_LAYER;
+                hit->card = i;
+                hit->part = UCAD_LAYER_ADD;
+                return 1;
+            }
+            if (title_shown && boxes.remove_x + boxes.remove_w <= card->close_x &&
+                point_in(x, y, boxes.remove_x, title_y, boxes.remove_w, boxes.row_h)) {
+                int row = shell->layer_row;
+                if (!drawing || row < 0 || row >= drawing->layer_count) {
+                    row = 0;
+                }
+                hit->action = UCAD_PANEL_LAYER;
+                hit->card = i;
+                hit->row = row;
+                hit->part = UCAD_LAYER_REMOVE;
+                return 1;
+            }
+            if (drawing && drawing->layer_count > 0) {
+                float row0 = card->y + boxes.pad + boxes.row_h;
+                if (y >= row0 && y < card->y + card->h && boxes.row_h > 0.0f) {
+                    int index = (int)((y - row0) / boxes.row_h);
+                    if (index >= 0 && index < drawing->layer_count) {
+                        float ry = row0 + (float)index * boxes.row_h;
+                        if (ry + boxes.row_h > view_top && ry < view_bot && x >= card->x && x < card->x + card->w) {
+                            hit->action = UCAD_PANEL_LAYER;
+                            hit->card = i;
+                            hit->row = index;
+                            if (point_in(x, y, boxes.bulb_x, ry, boxes.bulb_w, boxes.row_h)) {
+                                hit->part = UCAD_LAYER_BULB;
+                            } else if (point_in(x, y, boxes.swatch_x, ry,
+                                                boxes.hex_x + boxes.hex_w - boxes.swatch_x, boxes.row_h)) {
+                                hit->part = UCAD_LAYER_COLOR;
+                            } else if (point_in(x, y, boxes.active_x, ry, boxes.active_w, boxes.row_h)) {
+                                hit->part = UCAD_LAYER_ACTIVE;
+                            } else if (point_in(x, y, boxes.name_x, ry, boxes.name_w, boxes.row_h)) {
+                                hit->part = UCAD_LAYER_NAME;
+                            } else {
+                                hit->part = UCAD_LAYER_PICK;
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
         }
     }
     return 1;
@@ -388,6 +847,459 @@ void ucad_shell_show_style(UcadShell *shell)
     shell->panel_reveal = shell->card_count - 1;
 }
 
+void ucad_shell_show_layers(UcadShell *shell, const UcadDrawing *drawing)
+{
+    if (!shell) {
+        return;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_LAYERS) {
+            shell->panel_open = 1;
+            shell->panel_reveal = i;
+            return;
+        }
+    }
+    if (shell->card_count >= 4) {
+        shell->panel_open = 1;
+        return;
+    }
+    shell->cards[shell->card_count++] = UCAD_CARD_LAYERS;
+    shell->panel_open = 1;
+    shell->panel_reveal = shell->card_count - 1;
+    shell->layer_edit = 0;
+    shell->palette_on = 0;
+    int row = 0;
+    if (drawing && drawing->current_layer >= 0 && drawing->layer_count > 0 &&
+        drawing->current_layer < drawing->layer_count) {
+        row = drawing->current_layer;
+    }
+    shell->layer_row = row;
+}
+
+static int commit_layer_edit(UcadShell *shell, UcadDrawing *drawing)
+{
+    if (!shell || !shell->layer_edit) {
+        return 1;
+    }
+    int rc = ucad_layer_rename(drawing, shell->layer_row, shell->layer_text);
+    if (rc == 1) {
+        shell->layer_edit = 0;
+        return 1;
+    }
+    if (rc < 0) {
+        snprintf(shell->status, sizeof shell->status, "A layer with that name exists");
+    } else {
+        snprintf(shell->status, sizeof shell->status, "Invalid layer name");
+    }
+    return 0;
+}
+
+static void begin_layer_edit(UcadShell *shell, const UcadDrawing *drawing, int index)
+{
+    if (!shell || !drawing || index < 0 || index >= drawing->layer_count || !drawing->layers) {
+        return;
+    }
+    shell->layer_row = index;
+    shell->layer_edit = 1;
+    shell->palette_on = 0;
+    if (shell->layer_delete_phase) {
+        shell->layer_delete_phase = 0;
+        shell->layer_delete_index = 0;
+        snprintf(shell->status, sizeof shell->status, "Ready");
+    }
+    snprintf(shell->layer_text, sizeof shell->layer_text, "%s", drawing->layers[index].name);
+    shell->layer_len = (int)strlen(shell->layer_text);
+    shell->layer_caret = shell->layer_len;
+    shell->command_open = 0;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+}
+
+static void shift_layer_index(int *choice, int removed, int count)
+{
+    if (!choice) {
+        return;
+    }
+    if (*choice == removed) {
+        if (*choice >= count) {
+            *choice = count - 1;
+        }
+    } else if (*choice > removed) {
+        (*choice)--;
+    }
+    if (*choice < 0) {
+        *choice = 0;
+    }
+}
+
+static void reveal_layer_row(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, int index)
+{
+    if (!shell || !layout || index < 0) {
+        return;
+    }
+    UcadPanelGeom geom;
+    ucad_panel_geometry(shell, layout, drawing, &geom);
+    if (!geom.open) {
+        return;
+    }
+    int card = -1;
+    for (int i = 0; i < geom.ncard; i++) {
+        if (geom.cards[i].kind == UCAD_CARD_LAYERS) {
+            card = i;
+        }
+    }
+    if (card < 0) {
+        return;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    UcadLayerBoxes boxes;
+    ucad_layer_boxes(scale, geom.cards[card].x, &boxes);
+    float screen_y = geom.cards[card].y + boxes.pad + (float)(index + 1) * boxes.row_h;
+    float view_top = geom.body;
+    float view_bot = geom.y + geom.h;
+    float delta = 0.0f;
+    if (screen_y < view_top) {
+        delta = screen_y - view_top;
+    } else if (screen_y + boxes.row_h > view_bot) {
+        delta = screen_y + boxes.row_h - view_bot;
+    }
+    shell->panel_scroll += delta;
+    float view_h = view_bot - view_top;
+    float max_scroll = geom.content_h - view_h;
+    if (max_scroll < 0.0f) {
+        max_scroll = 0.0f;
+    }
+    if (shell->panel_scroll < 0.0f) {
+        shell->panel_scroll = 0.0f;
+    }
+    if (shell->panel_scroll > max_scroll) {
+        shell->panel_scroll = max_scroll;
+    }
+}
+
+static int layer_char_ok(unsigned codepoint)
+{
+    if (codepoint < 32 || codepoint > 126) {
+        return 0;
+    }
+    return codepoint != '<' && codepoint != '>' && codepoint != '/' && codepoint != '\\' && codepoint != '"' &&
+           codepoint != ':' && codepoint != ';' && codepoint != '?' && codepoint != '*' && codepoint != '|' &&
+           codepoint != ',' && codepoint != '=' && codepoint != '`';
+}
+
+static void open_layer_prompt(UcadShell *shell)
+{
+    shell->command_open = 1;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+}
+
+static void finish_layer_delete_prompt(UcadShell *shell, const char *status)
+{
+    shell->layer_delete_phase = 0;
+    shell->layer_delete_index = 0;
+    shell->command_open = 0;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+    if (status) {
+        snprintf(shell->status, sizeof shell->status, "%s", status);
+    }
+}
+
+static int layer_index_ok(const UcadDrawing *drawing, int index)
+{
+    return drawing && drawing->layers && index >= 0 && index < drawing->layer_count;
+}
+
+static void ask_layer_name(UcadShell *shell, const UcadDrawing *drawing)
+{
+    int index = 0;
+    if (drawing && layer_index_ok(drawing, drawing->current_layer)) {
+        index = drawing->current_layer;
+    }
+    shell->layer_delete_phase = 1;
+    shell->layer_delete_index = index;
+    open_layer_prompt(shell);
+    const char *name = layer_index_ok(drawing, index) ? drawing->layers[index].name : "";
+    snprintf(shell->status, sizeof shell->status, "Enter layer name or [?] <%s>:", name);
+}
+
+static void ask_layer_confirm(UcadShell *shell, const UcadDrawing *drawing, int index)
+{
+    shell->layer_delete_phase = 2;
+    shell->layer_delete_index = index;
+    open_layer_prompt(shell);
+    snprintf(shell->status, sizeof shell->status, "Delete layer \"%s\" and its objects? [Yes/No] <N>",
+             drawing->layers[index].name);
+}
+
+static void list_layer_names(UcadShell *shell, const UcadDrawing *drawing)
+{
+    char list[300];
+    size_t used = 0;
+    list[0] = 0;
+    int more = 0;
+    if (drawing && drawing->layers) {
+        for (int i = 0; i < drawing->layer_count; i++) {
+            const char *name = drawing->layers[i].name;
+            size_t n = strlen(name);
+            size_t extra = (used > 0 ? 2 : 0) + n;
+            if (used + extra + 4 >= sizeof list) {
+                more = 1;
+                break;
+            }
+            if (used > 0) {
+                list[used++] = ',';
+                list[used++] = ' ';
+                list[used] = 0;
+            }
+            memcpy(list + used, name, n);
+            used += n;
+            list[used] = 0;
+        }
+    }
+    if (more && used + 3 < sizeof list) {
+        memcpy(list + used, "...", 4);
+    }
+    shell->layer_delete_phase = 1;
+    open_layer_prompt(shell);
+    snprintf(shell->status, sizeof shell->status, "Enter layer name or [?]: %s", list);
+}
+
+static void apply_layer_removed(UcadShell *shell, int index, int count)
+{
+    shift_layer_index(&shell->layer_row, index, count);
+    if (shell->palette_on) {
+        if (shell->palette_layer == index) {
+            shell->palette_on = 0;
+        } else {
+            shift_layer_index(&shell->palette_layer, index, count);
+        }
+    }
+}
+
+/* purge deletes objects on the layer. Otherwise a layer with objects asks first. */
+static void perform_layer_delete(UcadShell *shell, UcadDrawing *drawing, int index, int purge)
+{
+    if (!layer_index_ok(drawing, index)) {
+        finish_layer_delete_prompt(shell, "No layer");
+        return;
+    }
+    char name[256];
+    snprintf(name, sizeof name, "%s", drawing->layers[index].name);
+    if (drawing->layer_count <= 1) {
+        finish_layer_delete_prompt(shell, "Cannot delete the only layer");
+        return;
+    }
+    if (!purge && ucad_layer_has_objects(drawing, index)) {
+        ask_layer_confirm(shell, drawing, index);
+        return;
+    }
+    int rc = purge ? ucad_layer_delete(drawing, index) : ucad_layer_remove(drawing, index);
+    if (rc == 0) {
+        finish_layer_delete_prompt(shell, "Cannot delete the only layer");
+        return;
+    }
+    if (rc < 0) {
+        ask_layer_confirm(shell, drawing, index);
+        return;
+    }
+    apply_layer_removed(shell, index, drawing->layer_count);
+    finish_layer_delete_prompt(shell, NULL);
+    snprintf(shell->status, sizeof shell->status, "Deleted layer %s", name);
+}
+
+static void take_line(const char *text, char *out, size_t out_n);
+static int one_word(const char *text, char *out, size_t out_n);
+
+static void answer_layer_delete(UcadShell *shell, UcadDrawing *drawing, const char *buffer)
+{
+    if (shell->layer_delete_phase == 1) {
+        char name[256];
+        take_line(buffer, name, sizeof name);
+        if (!name[0]) {
+            perform_layer_delete(shell, drawing, shell->layer_delete_index, 0);
+            return;
+        }
+        if (strcmp(name, "?") == 0) {
+            list_layer_names(shell, drawing);
+            return;
+        }
+        int index = ucad_layer_find(drawing, name);
+        if (index < 0) {
+            shell->layer_delete_phase = 1;
+            open_layer_prompt(shell);
+            snprintf(shell->status, sizeof shell->status, "Cannot find layer %s", name);
+            return;
+        }
+        perform_layer_delete(shell, drawing, index, 0);
+        return;
+    }
+    char word[32];
+    int single = one_word(buffer, word, sizeof word);
+    int yes = single && (strcmp(word, "y") == 0 || strcmp(word, "yes") == 0);
+    int no = single && (word[0] == 0 || strcmp(word, "n") == 0 || strcmp(word, "no") == 0);
+    int cancel = single && (strcmp(word, "c") == 0 || strcmp(word, "cancel") == 0);
+    if (no || cancel) {
+        finish_layer_delete_prompt(shell, "*Cancel*");
+        return;
+    }
+    if (!yes) {
+        if (layer_index_ok(drawing, shell->layer_delete_index)) {
+            ask_layer_confirm(shell, drawing, shell->layer_delete_index);
+        } else {
+            finish_layer_delete_prompt(shell, "No layer");
+        }
+        return;
+    }
+    perform_layer_delete(shell, drawing, shell->layer_delete_index, 1);
+}
+
+static void layer_insert(UcadShell *shell, char ch)
+{
+    if (shell->layer_len >= (int)sizeof shell->layer_text - 1) {
+        return;
+    }
+    int caret = shell->layer_caret;
+    if (caret < 0 || caret > shell->layer_len) {
+        caret = shell->layer_len;
+    }
+    memmove(shell->layer_text + caret + 1, shell->layer_text + caret, (size_t)(shell->layer_len - caret + 1));
+    shell->layer_text[caret] = ch;
+    shell->layer_len++;
+    shell->layer_caret = caret + 1;
+}
+
+void ucad_layer_click(UcadShell *shell, UcadDrawing *drawing, const UcadLayout *layout, const UcadPanelHit *hit,
+                      double now)
+{
+    if (!shell || !hit) {
+        return;
+    }
+    if (hit->part == UCAD_LAYER_DISMISS || hit->part == 0) {
+        if (shell->layer_edit && !commit_layer_edit(shell, drawing)) {
+            shell->layer_edit = 0;
+        }
+        shell->palette_on = 0;
+        return;
+    }
+    if (hit->part == UCAD_LAYER_SWATCH) {
+        if (shell->layer_edit && !commit_layer_edit(shell, drawing)) {
+            return;
+        }
+        if (shell->layer_delete_phase) {
+            finish_layer_delete_prompt(shell, "Ready");
+        }
+        ucad_layer_set_color(drawing, shell->palette_layer, hit->value);
+        shell->palette_on = 0;
+        return;
+    }
+    if (shell->layer_edit && !commit_layer_edit(shell, drawing)) {
+        return;
+    }
+    if (hit->part != UCAD_LAYER_REMOVE && shell->layer_delete_phase) {
+        finish_layer_delete_prompt(shell, "Ready");
+    }
+    if (hit->part == UCAD_LAYER_ADD) {
+        int added = ucad_layer_add(drawing);
+        if (added < 0) {
+            snprintf(shell->status, sizeof shell->status, "Too many layers");
+            return;
+        }
+        shell->layer_row = added;
+        shell->palette_on = 0;
+        reveal_layer_row(shell, layout, drawing, added);
+        return;
+    }
+    if (hit->part == UCAD_LAYER_REMOVE) {
+        perform_layer_delete(shell, drawing, hit->row, 0);
+        return;
+    }
+    int row = hit->row;
+    if (!drawing || !drawing->layers || row < 0 || row >= drawing->layer_count) {
+        return;
+    }
+    shell->layer_row = row;
+    if (hit->part == UCAD_LAYER_BULB) {
+        ucad_layer_set_off(drawing, row, !drawing->layers[row].off);
+        return;
+    }
+    if (hit->part == UCAD_LAYER_ACTIVE) {
+        ucad_layer_set_current(drawing, row);
+        return;
+    }
+    if (hit->part == UCAD_LAYER_COLOR) {
+        shell->palette_on = 1;
+        shell->palette_layer = row;
+        return;
+    }
+    if (hit->part == UCAD_LAYER_NAME) {
+        int doubled = shell->layer_click_time > 0.0 && shell->layer_click_row == row && now > shell->layer_click_time &&
+                      (now - shell->layer_click_time) <= 0.4;
+        shell->layer_click_row = row;
+        shell->layer_click_time = now;
+        if (doubled) {
+            begin_layer_edit(shell, drawing, row);
+        }
+    }
+}
+
+int ucad_layer_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text)
+{
+    if (!shell) {
+        return 0;
+    }
+    if (!shell->layer_edit) {
+        if (!is_text && key == UCAD_KEY_ESCAPE && shell->palette_on) {
+            shell->palette_on = 0;
+            return shell->command_open ? 0 : 1;
+        }
+        return 0;
+    }
+    if (is_text) {
+        if (!layer_char_ok(text)) {
+            return 1;
+        }
+        layer_insert(shell, (char)text);
+        return 1;
+    }
+    if (key == UCAD_KEY_ESCAPE) {
+        shell->layer_edit = 0;
+        snprintf(shell->status, sizeof shell->status, "Ready");
+        return 1;
+    }
+    if (key == UCAD_KEY_RETURN) {
+        commit_layer_edit(shell, drawing);
+        return 1;
+    }
+    if (key == UCAD_KEY_BACKSPACE) {
+        if (shell->layer_caret > 0) {
+            int caret = shell->layer_caret;
+            memmove(shell->layer_text + caret - 1, shell->layer_text + caret,
+                    (size_t)(shell->layer_len - caret + 1));
+            shell->layer_caret = caret - 1;
+            shell->layer_len--;
+        }
+        return 1;
+    }
+    if (key == UCAD_KEY_LEFT && shell->layer_caret > 0) {
+        shell->layer_caret--;
+        return 1;
+    }
+    if (key == UCAD_KEY_RIGHT && shell->layer_caret < shell->layer_len) {
+        shell->layer_caret++;
+        return 1;
+    }
+    if (key == UCAD_KEY_SPACE) {
+        layer_insert(shell, ' ');
+        return 1;
+    }
+    return 1;
+}
+
 void ucad_panel_collapse(UcadShell *shell)
 {
     if (!shell) {
@@ -400,6 +1312,8 @@ void ucad_panel_collapse(UcadShell *shell)
     shell->panel_scroll = 0.0f;
     shell->panel_drag = 0;
     shell->panel_reveal = -1;
+    shell->layer_edit = 0;
+    shell->palette_on = 0;
 }
 
 void ucad_panel_close_card(UcadShell *shell, int index)
@@ -407,8 +1321,13 @@ void ucad_panel_close_card(UcadShell *shell, int index)
     if (!shell || index < 0 || index >= shell->card_count) {
         return;
     }
+    int kind = shell->cards[index];
     memmove(&shell->cards[index], &shell->cards[index + 1],
             (size_t)(shell->card_count - index - 1) * sizeof shell->cards[0]);
+    if (kind == UCAD_CARD_LAYERS) {
+        shell->layer_edit = 0;
+        shell->palette_on = 0;
+    }
     shell->card_count--;
     if (shell->card_count <= 0) {
         ucad_panel_collapse(shell);
@@ -422,7 +1341,7 @@ void ucad_panel_scroll(UcadShell *shell, const UcadLayout *layout, const UcadDra
     }
     UcadPanelGeom geom;
     ucad_panel_geometry(shell, layout, drawing, &geom);
-    float view_h = geom.h - geom.header;
+    float view_h = geom.y + geom.h - geom.body;
     float max_scroll = geom.content_h - view_h;
     if (max_scroll < 0.0f) {
         max_scroll = 0.0f;
@@ -436,7 +1355,7 @@ void ucad_panel_scroll(UcadShell *shell, const UcadLayout *layout, const UcadDra
     }
 }
 
-void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float scale, float edge_x)
+void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float scale, float cursor_x)
 {
     (void)window_h;
     if (!shell || !shell->panel_open) {
@@ -448,7 +1367,8 @@ void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float 
     float min_w = 0.0f;
     float max_w = 0.0f;
     panel_limits(window_w, scale, &min_w, &max_w);
-    float width = window_w - edge_x;
+    float gap = ucad_chrome_gap(scale);
+    float width = window_w - gap - cursor_x - gap * 0.5f;
     if (width < min_w) {
         width = min_w;
     }
@@ -471,8 +1391,8 @@ void ucad_panel_reveal(UcadShell *shell, const UcadLayout *layout, const UcadDra
     if (!geom.open || index < 0 || index >= geom.ncard) {
         return;
     }
-    float view_top = geom.y + geom.header;
-    float view_h = geom.h - geom.header;
+    float view_top = geom.body;
+    float view_h = geom.y + geom.h - geom.body;
     if (view_h < 1.0f) {
         return;
     }
@@ -529,22 +1449,42 @@ int ucad_tab_rect(const UcadShell *shell, const UcadLayout *layout, int index, f
         return 0;
     }
     float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
-    float tab_w = 160.0f * scale;
-    float fit = layout->tabs.w / (float)count;
+    float pad = snap(4.0f, scale);
+    float sep = snap(4.0f, scale);
+    if (pad < 1.0f) {
+        pad = 1.0f;
+    }
+    if (sep < 1.0f) {
+        sep = 1.0f;
+    }
+    float tab_h = layout->tabs.h - pad * 2.0f;
+    if (tab_h < 1.0f) {
+        return 0;
+    }
+    float inner = layout->tabs.w - pad * 2.0f;
+    float gaps = sep * (float)(count - 1);
+    if (inner <= gaps) {
+        return 0;
+    }
+    float tab_w = snap(160.0f, scale);
+    float fit = (inner - gaps) / (float)count;
     if (tab_w > fit) {
         tab_w = fit;
     }
+    if (tab_w < 1.0f) {
+        return 0;
+    }
     if (x) {
-        *x = layout->tabs.x + tab_w * (float)index;
+        *x = layout->tabs.x + pad + (tab_w + sep) * (float)index;
     }
     if (y) {
-        *y = layout->tabs.y;
+        *y = layout->tabs.y + pad;
     }
     if (w) {
         *w = tab_w;
     }
     if (h) {
-        *h = layout->tabs.h;
+        *h = tab_h;
     }
     return 1;
 }
@@ -671,6 +1611,36 @@ static const char *match_command(const char *token, int token_len)
             return name;
         }
     }
+    /* Kept off the alphabetical list so "l" still completes to line. "la" completes here. */
+    const char *layer_cmd = "layer";
+    int layer_len = (int)strlen(layer_cmd);
+    if (token_len > 0 && token_len <= layer_len) {
+        int same = 1;
+        for (int j = 0; j < token_len; j++) {
+            if (tolower((unsigned char)token[j]) != (unsigned char)layer_cmd[j]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            return layer_cmd;
+        }
+    }
+    /* "la" is layer. "layd" is laydel, which stays off the list so "l" is still line. */
+    const char *laydel_cmd = "laydel";
+    int laydel_len = (int)strlen(laydel_cmd);
+    if (token_len > 0 && token_len <= laydel_len) {
+        int same = 1;
+        for (int j = 0; j < token_len; j++) {
+            if (tolower((unsigned char)token[j]) != (unsigned char)laydel_cmd[j]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            return laydel_cmd;
+        }
+    }
     return NULL;
 }
 
@@ -743,6 +1713,8 @@ static void command_value(const UcadShell *shell, const char *name, const UcadVi
         } else {
             snprintf(out, out_n, "-");
         }
+    } else if (strcmp(name, "laydel") == 0) {
+        snprintf(out, out_n, "name");
     } else if (strcmp(name, "line") == 0 || strcmp(name, "rect") == 0 || strcmp(name, "rectangle") == 0) {
         snprintf(out, out_n, "x,y");
     } else if (strcmp(name, "snap") == 0) {
@@ -837,8 +1809,9 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         return UCAD_SHELL_IGNORED;
     }
     if (key == UCAD_KEY_ESCAPE) {
-        int cancel = shell->draw_mode != UCAD_DRAW_NONE || shell->close_phase != 0;
+        int cancel = shell->draw_mode != UCAD_DRAW_NONE || shell->close_phase != 0 || shell->layer_delete_phase != 0;
         shell->close_phase = 0;
+        shell->layer_delete_phase = 0;
         shell->command_open = 0;
         shell->command_len = 0;
         shell->caret = 0;
@@ -871,7 +1844,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         return UCAD_SHELL_HANDLED;
     }
     if (key == UCAD_KEY_TAB) {
-        if (shell->close_phase) {
+        if (shell->close_phase || shell->layer_delete_phase) {
             return UCAD_SHELL_HANDLED;
         }
         if (shell->caret != shell->command_len) {
@@ -1918,12 +2891,13 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     memcpy(buffer, shell->command, sizeof buffer);
     int drawing_command = shell->draw_mode != UCAD_DRAW_NONE;
     int closing = shell->close_phase != 0;
+    int deleting = shell->layer_delete_phase != 0;
     shell->command_open = 0;
     shell->command_len = 0;
     shell->caret = 0;
     shell->command[0] = 0;
 
-    if (!drawing_command && !closing) {
+    if (!drawing_command && !closing && !deleting) {
         int any = 0;
         for (const char *scan = buffer; *scan; scan++) {
             if (!isspace((unsigned char)*scan)) {
@@ -1940,6 +2914,10 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
 
     if (closing) {
         answer_close(shell, drawing, buffer);
+        return;
+    }
+    if (deleting) {
+        answer_layer_delete(shell, drawing, buffer);
         return;
     }
 
@@ -1965,7 +2943,33 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     }
     if (strcmp(argv[0], "help") == 0) {
         snprintf(shell->status, sizeof shell->status,
-                 "help  line <x,y>...  rect <x,y> <x,y>  rectangle <x,y> <x,y>  snap <n|on|off>  osnap <modes|on|off>  new <file>  open <file>  save <file>  close  db <n>  zoom <%%|e|extents>  ppu <n>  pan <x> <y>  smooth <sec>  sens <n>  zoomfactor <n>  gain <n>  trackpad pan|zoom");
+                 "help  layer  laydel <name>  line <x,y>...  rect <x,y> <x,y>  rectangle <x,y> <x,y>  snap <n|on|off>  osnap <modes|on|off>  new <file>  open <file>  save <file>  close  db <n>  zoom <%%|e|extents>  ppu <n>  pan <x> <y>  smooth <sec>  sens <n>  zoomfactor <n>  gain <n>  trackpad pan|zoom");
+        return;
+    }
+    if (strcmp(argv[0], "layer") == 0 || strcmp(argv[0], "la") == 0) {
+        ucad_shell_show_layers(shell, drawing);
+        snprintf(shell->status, sizeof shell->status, "Layers");
+        return;
+    }
+    if (strcmp(argv[0], "laydel") == 0) {
+        if (!drawing) {
+            snprintf(shell->status, sizeof shell->status, "No drawing");
+            return;
+        }
+        if (!argument[0]) {
+            ask_layer_name(shell, drawing);
+            return;
+        }
+        if (strcmp(argument, "?") == 0) {
+            list_layer_names(shell, drawing);
+            return;
+        }
+        int index = ucad_layer_find(drawing, argument);
+        if (index < 0) {
+            snprintf(shell->status, sizeof shell->status, "Cannot find layer %s", argument);
+            return;
+        }
+        perform_layer_delete(shell, drawing, index, 0);
         return;
     }
     if (strcmp(argv[0], "line") == 0) {

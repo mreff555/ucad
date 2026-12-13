@@ -138,10 +138,16 @@ typedef struct UcadEvent {
 typedef struct UcadNative UcadNative;
 typedef struct UcadPlatform UcadPlatform;
 
+enum {
+    UCAD_CURSOR_ARROW = 0,
+    UCAD_CURSOR_RESIZE_X = 1
+};
+
 int ucad_platform_open(UcadPlatform **out, int width_pt, int height_pt);
 void ucad_platform_close(UcadPlatform *platform);
 int ucad_platform_poll(UcadPlatform *platform, UcadEvent *out, int max_events);
 UcadNative *ucad_platform_native(UcadPlatform *platform);
+void ucad_platform_set_cursor(UcadPlatform *platform, int cursor);
 double ucad_time_sec(void);
 
 void ucad_view_init(UcadView *view, double pixels_per_unit);
@@ -240,22 +246,68 @@ typedef struct UcadShell {
     /* 1 asks Yes/No/Cancel. 2 asks for a path. close_index is the tab. */
     int close_phase;
     int close_index;
+    /* Layer manager. layer_row is the selected layer. layer_edit renames it. */
+    int layer_row;
+    int layer_edit;
+    char layer_text[256];
+    int layer_len;
+    int layer_caret;
+    int palette_on;
+    int palette_layer;
+    double layer_click_time;
+    int layer_click_row;
+    /* 1 asks for a LAYDEL name. 2 asks Yes/No before deleting a layer that has objects. */
+    int layer_delete_phase;
+    int layer_delete_index;
 } UcadShell;
 
-enum { UCAD_CARD_STYLE = 1 };
+enum { UCAD_CARD_STYLE = 1, UCAD_CARD_LAYERS = 2 };
 
 enum {
     UCAD_PANEL_NONE = 0,
     UCAD_PANEL_COLLAPSE = 1,
     UCAD_PANEL_DRAG = 2,
     UCAD_PANEL_CLOSE = 3,
-    UCAD_PANEL_LINEWEIGHT = 4
+    UCAD_PANEL_LINEWEIGHT = 4,
+    UCAD_PANEL_LAYER = 5
+};
+
+enum {
+    UCAD_LAYER_PICK = 1,
+    UCAD_LAYER_ACTIVE = 2,
+    UCAD_LAYER_BULB = 3,
+    UCAD_LAYER_ADD = 4,
+    UCAD_LAYER_REMOVE = 5,
+    UCAD_LAYER_NAME = 6,
+    UCAD_LAYER_COLOR = 7,
+    UCAD_LAYER_SWATCH = 8,
+    UCAD_LAYER_DISMISS = 9
 };
 
 typedef struct UcadPanelHit {
     int action;
     int card;
+    int row;
+    int part;
+    int value;
 } UcadPanelHit;
+
+/* Column positions for one layer row. y is the row top passed by the caller. */
+typedef struct UcadLayerBoxes {
+    float row_h;
+    float pad;
+    float text_scale;
+    float value_scale;
+    float text_h;
+    float active_x, active_w;
+    float name_x, name_w;
+    float add_x, add_w;
+    float remove_x, remove_w;
+    float bulb_x, bulb_w;
+    float swatch_x, swatch_s;
+    float hex_x, hex_w;
+    float width;
+} UcadLayerBoxes;
 
 typedef struct UcadCardGeom {
     int kind;
@@ -268,12 +320,19 @@ typedef struct UcadPanelGeom {
     int open;
     float x, y, w, h;
     float header;
+    /* Top of the card stack. A chrome gap sits between the header bar and this. */
+    float body;
     float gutter;
     float scroll;
     float content_h;
     float close_x, close_y, close_w, close_h;
     int ncard;
     UcadCardGeom cards[4];
+    int palette;
+    float pal_x, pal_y, pal_w, pal_h;
+    float pal_cell, pal_gap;
+    float pal_grid_x, pal_grid_y;
+    float pal_header;
 } UcadPanelGeom;
 
 typedef struct UcadSnap {
@@ -296,8 +355,13 @@ typedef struct UcadLayout {
 typedef struct UcadDrawing UcadDrawing;
 
 void ucad_shell_init(UcadShell *shell);
+/* Logical pixels between chrome windows, snapped to device pixels. */
+float ucad_chrome_gap(float scale);
 void ucad_layout_build(UcadLayout *layout, float width_px, float height_px, float scale,
                        int command_open, float panel_px);
+/* The three resize dots, stacked vertically. spacing is the center pitch. */
+int ucad_split_metrics(const UcadLayout *layout, float *cx, float *cy, float *radius, float *spacing);
+int ucad_split_hit(const UcadLayout *layout, float x, float y);
 float ucad_panel_width(const UcadShell *shell, const UcadDrawing *drawing, float width_px,
                        float height_px, float scale);
 void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
@@ -305,10 +369,20 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
 int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, float x,
                    float y, UcadPanelHit *hit);
 void ucad_shell_show_style(UcadShell *shell);
+void ucad_shell_show_layers(UcadShell *shell, const UcadDrawing *drawing);
+void ucad_layer_boxes(float scale, float card_x, UcadLayerBoxes *out);
+void ucad_layer_label(const char *name, char *out, size_t out_n);
+int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s);
+int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y);
+void ucad_layer_click(UcadShell *shell, UcadDrawing *drawing, const UcadLayout *layout,
+                      const UcadPanelHit *hit, double now);
+/* 1 when the layer rename or palette consumed the key or text. */
+int ucad_layer_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
 void ucad_panel_collapse(UcadShell *shell);
 void ucad_panel_close_card(UcadShell *shell, int index);
 void ucad_panel_scroll(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, double dy);
-void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float scale, float edge_x);
+/* cursor_x is the pointer. The dots stay centered on it. */
+void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float scale, float cursor_x);
 void ucad_panel_reveal(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing);
 int ucad_shell_text(UcadShell *shell, unsigned codepoint);
 int ucad_shell_key(UcadShell *shell, int key, int pressed);
@@ -470,6 +544,7 @@ struct UcadDrawing {
     UcadLayer *layers;
     int layer_count;
     int layer_cap;
+    int current_layer; /* Active layer. New entities are created on it. */
     UcadBlock *blocks;
     int block_count;
     int block_cap;
@@ -549,6 +624,20 @@ int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1,
 int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
 int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
 int ucad_drawing_pop_line(UcadDrawing *drawing, double *x, double *y);
+/* add returns the new index, or -1. remove returns 1, 0 if it is the only layer, -1 if it has objects. */
+int ucad_layer_add(UcadDrawing *drawing);
+int ucad_layer_remove(UcadDrawing *drawing, int index);
+/* 1 when a non-empty entity, including one owned by a block, uses the layer. */
+int ucad_layer_has_objects(const UcadDrawing *drawing, int index);
+/* Deletes objects on the layer, then removes it. Returns 1, or 0 if it is the only layer. */
+int ucad_layer_delete(UcadDrawing *drawing, int index);
+/* Case-insensitive layer lookup. -1 when the name is missing. */
+int ucad_layer_find(const UcadDrawing *drawing, const char *name);
+/* rename returns 1, 0 if the name is invalid, -1 if another layer already uses it. */
+int ucad_layer_rename(UcadDrawing *drawing, int index, const char *name);
+void ucad_layer_set_current(UcadDrawing *drawing, int index);
+void ucad_layer_set_off(UcadDrawing *drawing, int index, int off);
+void ucad_layer_set_color(UcadDrawing *drawing, int index, int aci);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
                        double from_x, double from_y, int have_from, double x, double y, UcadSnap *out);
 
@@ -582,6 +671,10 @@ typedef struct UcadFrame {
     UcadMask *mask_spans;
     int mask_span_count;
     int mask_span_cap;
+    /* Lines and triangles before these indexes are clipped to the drawing.
+       Chrome after them is drawn on top of the window fills. */
+    int chrome_line;
+    int chrome_tri;
 } UcadFrame;
 
 void ucad_drawing_draw(UcadFrame *frame, const UcadView *view, UcadViewport viewport,

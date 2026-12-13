@@ -48,6 +48,7 @@ typedef struct DxfIn {
     int oom;
     int saw_section;
     char error[160];
+    char clayer[256];
 } DxfIn;
 
 typedef struct Scratch {
@@ -379,6 +380,9 @@ static UcadEntity *new_model_entity(UcadDrawing *drawing)
     UcadEntity *entity = &drawing->entities[drawing->ent_count++];
     entity_clear(entity);
     entity->layer = 0;
+    if (drawing->current_layer >= 0 && drawing->current_layer < drawing->layer_count) {
+        entity->layer = drawing->current_layer;
+    }
     entity->source = 1;
     return entity;
 }
@@ -480,6 +484,246 @@ static int find_layer(const UcadDrawing *drawing, const char *name)
         }
     }
     return -1;
+}
+
+/* "Layer N" with N all digits. Edited names do not count, so a delete does not reuse or rename. */
+static int default_layer_number(const char *name, int *out)
+{
+    static const char prefix[] = "Layer ";
+    if (!name) {
+        return 0;
+    }
+    for (int i = 0; prefix[i]; i++) {
+        if (name[i] != prefix[i]) {
+            return 0;
+        }
+    }
+    const char *num = name + 6;
+    if (!num[0]) {
+        return 0;
+    }
+    int n = 0;
+    for (const char *scan = num; *scan; scan++) {
+        if (*scan < '0' || *scan > '9') {
+            return 0;
+        }
+        n = n * 10 + (*scan - '0');
+        if (n > 1000000) {
+            return 0;
+        }
+    }
+    if (out) {
+        *out = n;
+    }
+    return 1;
+}
+
+static int layer_name_ok(const char *name)
+{
+    if (!name || !name[0]) {
+        return 0;
+    }
+    for (const char *scan = name; *scan; scan++) {
+        unsigned char ch = (unsigned char)*scan;
+        if (ch < 32 || ch == '<' || ch == '>' || ch == '/' || ch == '\\' || ch == '"' || ch == ':' ||
+            ch == ';' || ch == '?' || ch == '*' || ch == '|' || ch == ',' || ch == '=' || ch == '`') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int ucad_layer_add(UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return -1;
+    }
+    if (!grow_to((void **)&drawing->layers, &drawing->layer_cap, drawing->layer_count + 1, DXF_MAX_LAYERS,
+                 sizeof(UcadLayer))) {
+        return -1;
+    }
+    /* "0" is the drawing's first layer, so generated names start at Layer 1. */
+    int number = 1;
+    for (int i = 0; i < drawing->layer_count; i++) {
+        int n = 0;
+        if (default_layer_number(drawing->layers[i].name, &n) && n >= number) {
+            number = n + 1;
+        }
+    }
+    char name[256];
+    for (;;) {
+        snprintf(name, sizeof name, "Layer %d", number);
+        if (find_layer(drawing, name) < 0) {
+            break;
+        }
+        number++;
+        if (number > 1000000) {
+            return -1;
+        }
+    }
+    UcadLayer *layer = &drawing->layers[drawing->layer_count];
+    memset(layer, 0, sizeof *layer);
+    copy_str(layer->name, sizeof layer->name, name);
+    layer->color = 7;
+    layer->ltype = -1;
+    layer->lineweight = -3;
+    drawing->layer_count++;
+    drawing->modified = 1;
+    return drawing->layer_count - 1;
+}
+
+int ucad_layer_remove(UcadDrawing *drawing, int index)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return 0;
+    }
+    if (drawing->layer_count <= 1) {
+        return 0;
+    }
+    if (drawing->entities) {
+        for (int i = 0; i < drawing->ent_count; i++) {
+            UcadEntity *entity = &drawing->entities[i];
+            if (entity->kind != UCAD_ENT_NONE && entity->layer == index) {
+                return -1;
+            }
+        }
+    }
+    memmove(&drawing->layers[index], &drawing->layers[index + 1],
+            (size_t)(drawing->layer_count - index - 1) * sizeof(UcadLayer));
+    drawing->layer_count--;
+    if (drawing->entities) {
+        for (int i = 0; i < drawing->ent_count; i++) {
+            if (drawing->entities[i].layer > index) {
+                drawing->entities[i].layer--;
+            }
+        }
+    }
+    if (drawing->current_layer > index) {
+        drawing->current_layer--;
+    } else if (drawing->current_layer >= drawing->layer_count) {
+        drawing->current_layer = drawing->layer_count - 1;
+    }
+    if (drawing->current_layer < 0) {
+        drawing->current_layer = 0;
+    }
+    drawing->modified = 1;
+    return 1;
+}
+
+int ucad_layer_has_objects(const UcadDrawing *drawing, int index)
+{
+    if (!drawing || !drawing->layers || !drawing->entities || index < 0 || index >= drawing->layer_count) {
+        return 0;
+    }
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (entity->kind != UCAD_ENT_NONE && entity->layer == index) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int ucad_layer_delete(UcadDrawing *drawing, int index)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return 0;
+    }
+    if (drawing->layer_count <= 1) {
+        return 0;
+    }
+    if (drawing->entities) {
+        for (int i = 0; i < drawing->ent_count; i++) {
+            UcadEntity *entity = &drawing->entities[i];
+            if (entity->kind != UCAD_ENT_NONE && entity->layer == index) {
+                entity->kind = UCAD_ENT_NONE;
+                entity->layer = 0;
+            }
+        }
+    }
+    return ucad_layer_remove(drawing, index);
+}
+
+int ucad_layer_find(const UcadDrawing *drawing, const char *name)
+{
+    if (!drawing || !drawing->layers || !name) {
+        return -1;
+    }
+    return find_layer(drawing, name);
+}
+
+int ucad_layer_rename(UcadDrawing *drawing, int index, const char *name)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return 0;
+    }
+    char trimmed[256];
+    const char *start = name ? name : "";
+    while (*start == ' ') {
+        start++;
+    }
+    copy_str(trimmed, sizeof trimmed, start);
+    int len = (int)strlen(trimmed);
+    while (len > 0 && trimmed[len - 1] == ' ') {
+        trimmed[--len] = 0;
+    }
+    if (!layer_name_ok(trimmed)) {
+        return 0;
+    }
+    if (strcmp(drawing->layers[index].name, trimmed) == 0) {
+        return 1;
+    }
+    for (int i = 0; i < drawing->layer_count; i++) {
+        if (i != index && same_text(drawing->layers[i].name, trimmed)) {
+            return -1;
+        }
+    }
+    copy_str(drawing->layers[index].name, sizeof drawing->layers[index].name, trimmed);
+    drawing->modified = 1;
+    return 1;
+}
+
+void ucad_layer_set_current(UcadDrawing *drawing, int index)
+{
+    if (!drawing || index < 0 || index >= drawing->layer_count) {
+        return;
+    }
+    if (drawing->current_layer == index) {
+        return;
+    }
+    drawing->current_layer = index;
+    drawing->modified = 1;
+}
+
+void ucad_layer_set_off(UcadDrawing *drawing, int index, int off)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return;
+    }
+    off = off ? 1 : 0;
+    if (drawing->layers[index].off == off) {
+        return;
+    }
+    drawing->layers[index].off = off;
+    drawing->modified = 1;
+}
+
+void ucad_layer_set_color(UcadDrawing *drawing, int index, int aci)
+{
+    if (!drawing || !drawing->layers || index < 0 || index >= drawing->layer_count) {
+        return;
+    }
+    if (aci < 1) {
+        aci = 1;
+    }
+    if (aci > 255) {
+        aci = 255;
+    }
+    if (drawing->layers[index].color == aci) {
+        return;
+    }
+    drawing->layers[index].color = aci;
+    drawing->modified = 1;
 }
 
 static int find_ltype(const UcadDrawing *drawing, const char *name)
@@ -3451,6 +3695,8 @@ static int parse_header(DxfIn *in, UcadDrawing *drawing)
             drawing->dimscale = num(in->value);
         } else if (same_text(name, "$INSUNITS") && in->code == 70) {
             drawing->insunits = atoi(in->value);
+        } else if (same_text(name, "$CLAYER") && in->code == 8) {
+            copy_str(in->clayer, sizeof in->clayer, in->value);
         }
     }
     return 1;
@@ -3610,6 +3856,12 @@ static int parse_dxf(DxfIn *in, UcadDrawing *drawing)
         }
         if (!parse_section_body(in, drawing, section)) {
             return 0;
+        }
+    }
+    if (in->clayer[0]) {
+        int found = find_layer(drawing, in->clayer);
+        if (found >= 0) {
+            drawing->current_layer = found;
         }
     }
     return !in->oom;

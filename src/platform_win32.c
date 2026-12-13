@@ -22,6 +22,7 @@ struct UcadPlatform {
     HWND window;
     HINSTANCE instance;
     int buttons;
+    int cursor;
 };
 
 static void push_event(UcadPlatform *platform, UcadEvent event)
@@ -179,8 +180,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         push_resize(platform);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT) {
+            SetCursor(LoadCursor(NULL, platform->cursor == UCAD_CURSOR_RESIZE_X ? IDC_SIZEWE : IDC_ARROW));
+            return TRUE;
+        }
+        break;
     case WM_MOUSEMOVE:
         push_pointer(platform, UCAD_EVENT_MOUSE_MOVE, lparam, 0, 0);
+        SetCursor(LoadCursor(NULL, platform->cursor == UCAD_CURSOR_RESIZE_X ? IDC_SIZEWE : IDC_ARROW));
         return 0;
     case WM_LBUTTONDOWN:
         on_button(platform, 0, 1, lparam);
@@ -366,4 +374,13 @@ int ucad_platform_poll(UcadPlatform *platform, UcadEvent *out, int max_events)
 UcadNative *ucad_platform_native(UcadPlatform *platform)
 {
     return &platform->native;
+}
+
+void ucad_platform_set_cursor(UcadPlatform *platform, int cursor)
+{
+    if (!platform || platform->cursor == cursor) {
+        return;
+    }
+    platform->cursor = cursor;
+    SetCursor(LoadCursor(NULL, cursor == UCAD_CURSOR_RESIZE_X ? IDC_SIZEWE : IDC_ARROW));
 }

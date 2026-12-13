@@ -21,6 +21,7 @@ struct UcadPlatform {
     NSWindow *window;
     NSView *view;
     id delegate;
+    int cursor;
 };
 
 static void push_event(UcadPlatform *platform, UcadEvent event)
@@ -166,6 +167,25 @@ static int key_of(unsigned short code)
     [area release];
 }
 
+- (void)applyCursor
+{
+    if (!self.platform) {
+        return;
+    }
+    NSCursor *chosen = self.platform->cursor == UCAD_CURSOR_RESIZE_X ? [NSCursor resizeLeftRightCursor]
+                                                                      : [NSCursor arrowCursor];
+    [chosen set];
+}
+
+- (void)resetCursorRects
+{
+    [super resetCursorRects];
+    NSCursor *chosen = (self.platform && self.platform->cursor == UCAD_CURSOR_RESIZE_X)
+                           ? [NSCursor resizeLeftRightCursor]
+                           : [NSCursor arrowCursor];
+    [self addCursorRect:self.bounds cursor:chosen];
+}
+
 - (void)pushMove:(NSEvent *)event
 {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
@@ -192,10 +212,26 @@ static int key_of(unsigned short code)
     push_event(self.platform, out);
 }
 
-- (void)mouseMoved:(NSEvent *)event { [self pushMove:event]; }
-- (void)mouseDragged:(NSEvent *)event { [self pushMove:event]; }
-- (void)rightMouseDragged:(NSEvent *)event { [self pushMove:event]; }
-- (void)otherMouseDragged:(NSEvent *)event { [self pushMove:event]; }
+- (void)mouseMoved:(NSEvent *)event
+{
+    [self pushMove:event];
+    [self applyCursor];
+}
+- (void)mouseDragged:(NSEvent *)event
+{
+    [self pushMove:event];
+    [self applyCursor];
+}
+- (void)rightMouseDragged:(NSEvent *)event
+{
+    [self pushMove:event];
+    [self applyCursor];
+}
+- (void)otherMouseDragged:(NSEvent *)event
+{
+    [self pushMove:event];
+    [self applyCursor];
+}
 - (void)mouseDown:(NSEvent *)event { [self pushButton:event pressed:1 button:0]; }
 - (void)mouseUp:(NSEvent *)event { [self pushButton:event pressed:0 button:0]; }
 - (void)rightMouseDown:(NSEvent *)event { [self pushButton:event pressed:1 button:1]; }
@@ -380,4 +416,17 @@ int ucad_platform_poll(UcadPlatform *platform, UcadEvent *out, int max_events)
 UcadNative *ucad_platform_native(UcadPlatform *platform)
 {
     return &platform->native;
+}
+
+void ucad_platform_set_cursor(UcadPlatform *platform, int cursor)
+{
+    if (!platform || platform->cursor == cursor) {
+        return;
+    }
+    platform->cursor = cursor;
+    NSCursor *chosen = cursor == UCAD_CURSOR_RESIZE_X ? [NSCursor resizeLeftRightCursor] : [NSCursor arrowCursor];
+    [chosen set];
+    if (platform->window && platform->view) {
+        [platform->window invalidateCursorRectsForView:platform->view];
+    }
 }

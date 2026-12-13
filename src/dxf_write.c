@@ -679,6 +679,8 @@ static void write_header(Writer *w, const UcadDrawing *drawing)
     emit_pair(w, 1, "AC1015");
     emit_pair(w, 9, "$INSUNITS");
     emit_int(w, 70, drawing->insunits);
+    emit_pair(w, 9, "$CLAYER");
+    emit_pair(w, 8, layer_name(drawing, drawing->current_layer));
     emit_pair(w, 9, "$LTSCALE");
     emit_real(w, 40, drawing->ltscale);
     emit_pair(w, 9, "$LWDISPLAY");

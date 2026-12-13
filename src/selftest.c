@@ -1436,30 +1436,44 @@ static void test_dxf(void)
     ucad_shell_show_style(&cards);
     ucad_shell_show_style(&cards);
     expect(cards.card_count == 1 && cards.panel_open, "an open style card is not added twice");
+    float chrome_gap = ucad_chrome_gap(1.0f);
     float column = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
-    expect(column >= 200.0f && column <= 1000.0f - 48.0f, "the column is at least a fifth and leaves the activity bar");
+    expect(column >= 200.0f && column <= 1000.0f - 48.0f - 4.0f * chrome_gap,
+           "the column is at least a fifth and leaves the activity bar");
     UcadLayout column_layout;
     ucad_layout_build(&column_layout, 1000.0f, 800.0f, 1.0f, 1, column);
-    expect(column_layout.status.w == 1000.0f && column_layout.status.x == 0.0f, "the status bar stays full width");
-    expect(near(column_layout.command.x + column_layout.command.w, column_layout.panel.x),
-           "the command line stops at the column");
-    expect(near(column_layout.viewport.x + column_layout.viewport.w, column_layout.panel.x),
-           "the drawing stops at the column");
-    expect(near(column_layout.tabs.x + column_layout.tabs.w, column_layout.panel.x), "the tabs stop at the column");
-    expect(column_layout.panel.y == 0.0f &&
-               near(column_layout.panel.y + column_layout.panel.h, column_layout.status.y),
-           "the column stops at the status bar");
+    expect(near(column_layout.status.x, chrome_gap) && near(column_layout.status.w, 1000.0f - 2.0f * chrome_gap),
+           "the status bar spans the window inside the margin");
+    expect(near(column_layout.command.x + column_layout.command.w + chrome_gap, column_layout.panel.x),
+           "a margin separates the command line from the column");
+    expect(near(column_layout.viewport.x + column_layout.viewport.w + chrome_gap, column_layout.panel.x),
+           "a margin separates the drawing from the column");
+    expect(near(column_layout.tabs.x + column_layout.tabs.w + chrome_gap, column_layout.panel.x),
+           "a margin separates the tabs from the column");
+    expect(near(column_layout.panel.y, chrome_gap) &&
+               near(column_layout.panel.y + column_layout.panel.h + chrome_gap, column_layout.status.y),
+           "a margin separates the column from the status bar");
+    expect(near(column_layout.activity.x + column_layout.activity.w + chrome_gap, column_layout.viewport.x),
+           "a margin separates the activity bar from the drawing");
     UcadLayout closed_layout;
     ucad_layout_build(&closed_layout, 200.0f, 100.0f, 1.0f, 0, 0.0f);
     expect(closed_layout.activity.w == 48.0f && closed_layout.tabs.h == 35.0f && closed_layout.status.h == 22.0f,
            "a closed column keeps the old chrome");
-    expect(closed_layout.viewport.x == 48.0f && closed_layout.viewport.y == 35.0f &&
-               closed_layout.viewport.w == 152.0f && closed_layout.viewport.h == 43.0f &&
-               closed_layout.panel.w == 0.0f,
-           "a closed column leaves the drawing where it was");
+    expect(closed_layout.activity.x == chrome_gap && closed_layout.activity.y == chrome_gap &&
+               closed_layout.status.x == chrome_gap && near(closed_layout.status.w, 200.0f - 2.0f * chrome_gap),
+           "chrome keeps a margin inside the window");
+    expect(near(closed_layout.viewport.x, chrome_gap + 48.0f + chrome_gap) &&
+               near(closed_layout.viewport.y, chrome_gap + 35.0f + chrome_gap) &&
+               near(closed_layout.viewport.x + closed_layout.viewport.w, 200.0f - chrome_gap) &&
+               near(closed_layout.viewport.y + closed_layout.viewport.h + chrome_gap, closed_layout.status.y) &&
+               closed_layout.viewport.h > 0.0f && closed_layout.panel.w == 0.0f &&
+               !ucad_split_metrics(&closed_layout, NULL, NULL, NULL, NULL),
+           "a closed column leaves a margin around the drawing and no resize dots");
     UcadPanelGeom geom;
     ucad_panel_geometry(&cards, &column_layout, &card_drawing, &geom);
     expect(geom.open && geom.ncard == 1, "the style card is measured");
+    expect(near(geom.cards[0].y, geom.y + geom.header + chrome_gap),
+           "the top card keeps the window margin under the bar");
     UcadPanelHit hit;
     expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.close_x + 2.0f, geom.close_y + 2.0f, &hit) &&
                hit.action == UCAD_PANEL_COLLAPSE,
@@ -1582,17 +1596,137 @@ static void test_dxf(void)
             }
         }
         expect(saw_value && name_h > value_h + 0.4f, "a value is one point smaller and darker than its name");
+        float outline_c = ucad_srgb_to_linear(0x4a / 255.0f);
+        UcadViewport windows[6];
+        windows[0] = column_layout.activity;
+        windows[1] = column_layout.tabs;
+        windows[2] = column_layout.viewport;
+        windows[3] = column_layout.command;
+        windows[4] = column_layout.status;
+        windows[5] = column_layout.panel;
+        int window_outlines = 0;
+        for (int w = 0; w < 6; w++) {
+            UcadViewport box = windows[w];
+            int top = 0;
+            int corner = 0;
+            for (int i = style_frame.chrome_line; i < style_frame.line_count; i++) {
+                UcadLine line = style_frame.lines[i];
+                if (fabsf(line.color.r - outline_c) > 0.001f || fabsf(line.color.g - outline_c) > 0.001f ||
+                    fabsf(line.color.b - outline_c) > 0.001f) {
+                    continue;
+                }
+                if (line.y0 == line.y1 && fabsf(line.y0 - (box.y + 0.5f)) < 0.2f && line.x0 >= box.x - 0.1f &&
+                    line.x1 <= box.x + box.w + 0.1f && (line.x1 - line.x0) > box.w * 0.4f) {
+                    top = 1;
+                }
+                float dx = line.x1 - line.x0;
+                float dy = line.y1 - line.y0;
+                if (fabsf(dx) > 0.05f && fabsf(dy) > 0.05f) {
+                    float reach = 3.0f;
+                    int near0 = line.x0 >= box.x - 0.2f && line.x0 <= box.x + reach && line.y0 >= box.y - 0.2f &&
+                                line.y0 <= box.y + reach;
+                    int near1 = line.x1 >= box.x - 0.2f && line.x1 <= box.x + reach && line.y1 >= box.y - 0.2f &&
+                                line.y1 <= box.y + reach;
+                    if (near0 && near1) {
+                        corner = 1;
+                    }
+                }
+            }
+            if (top && corner) {
+                window_outlines++;
+            }
+        }
+        expect(window_outlines == 6, "each window has a light rounded outline");
+        float chip_x = 0.0f;
+        float chip_y = 0.0f;
+        float chip_w = 0.0f;
+        float chip_h = 0.0f;
+        int chip_corner = 0;
+        if (ucad_tab_rect(&cards, &column_layout, 0, &chip_x, &chip_y, &chip_w, &chip_h)) {
+            for (int i = style_frame.chrome_line; i < style_frame.line_count; i++) {
+                UcadLine line = style_frame.lines[i];
+                if (fabsf(line.color.r - outline_c) > 0.001f) {
+                    continue;
+                }
+                float dx = line.x1 - line.x0;
+                float dy = line.y1 - line.y0;
+                if (fabsf(dx) <= 0.05f || fabsf(dy) <= 0.05f) {
+                    continue;
+                }
+                float reach = 3.0f;
+                int near0 = line.x0 >= chip_x - 0.2f && line.x0 <= chip_x + reach && line.y0 >= chip_y - 0.2f &&
+                            line.y0 <= chip_y + reach;
+                int near1 = line.x1 >= chip_x - 0.2f && line.x1 <= chip_x + reach && line.y1 >= chip_y - 0.2f &&
+                            line.y1 <= chip_y + reach;
+                if (near0 && near1) {
+                    chip_corner = 1;
+                }
+            }
+        }
+        expect(chip_corner, "each tab has a rounded outline");
+        float dot_c = ucad_srgb_to_linear(0x6a / 255.0f);
+        float split_cx = 0.0f;
+        float split_cy = 0.0f;
+        float split_r = 0.0f;
+        float split_space = 0.0f;
+        int dot_at[3] = {0, 0, 0};
+        expect(ucad_split_metrics(&column_layout, &split_cx, &split_cy, &split_r, &split_space),
+               "resize dots are measured while the column is open");
+        float dot_centers[3] = {split_cy - split_space, split_cy, split_cy + split_space};
+        for (int i = style_frame.chrome_tri; i < style_frame.tri_count; i++) {
+            UcadTri tri = style_frame.tris[i];
+            if (fabsf(tri.color.r - dot_c) > 0.001f || fabsf(tri.color.g - dot_c) > 0.001f ||
+                fabsf(tri.color.b - dot_c) > 0.001f) {
+                continue;
+            }
+            float mx = (tri.x0 + tri.x1 + tri.x2) / 3.0f;
+            float my = (tri.y0 + tri.y1 + tri.y2) / 3.0f;
+            if (fabsf(mx - split_cx) > split_r) {
+                continue;
+            }
+            for (int j = 0; j < 3; j++) {
+                if (fabsf(my - dot_centers[j]) <= split_r) {
+                    dot_at[j]++;
+                }
+            }
+        }
+        expect(dot_at[0] >= 4 && dot_at[1] >= 4 && dot_at[2] >= 4, "three resize dots stack in the margin");
         ucad_frame_free(&style_frame);
         ucad_jobs_destroy(style_jobs);
     }
-    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, geom.x + 1.0f, geom.y + geom.header + 4.0f,
-                          &hit) &&
+    float split_cx = 0.0f;
+    float split_cy = 0.0f;
+    float split_r = 0.0f;
+    float split_space = 0.0f;
+    expect(ucad_split_metrics(&column_layout, &split_cx, &split_cy, &split_r, &split_space),
+           "the resize handle is the dots");
+    expect(fabsf(split_cx - 0.5f * (column_layout.viewport.x + column_layout.viewport.w + column_layout.panel.x)) <
+                   0.51f,
+           "the dots are centered in the margin");
+    expect(fabsf(split_cy - (column_layout.panel.y + column_layout.panel.h * 0.5f)) < 0.51f,
+           "the dots are centered on the windows");
+    expect(split_space > split_r, "the dots are separated");
+    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, split_cx, split_cy, &hit) &&
                hit.action == UCAD_PANEL_DRAG,
-           "the left edge drags the column");
-    ucad_panel_drag_to(&cards, 1000.0f, 800.0f, 1.0f, 1000.0f - 40.0f);
+           "the dots drag the column");
+    expect(ucad_panel_hit(&cards, &column_layout, &card_drawing, column_layout.panel.x + 24.0f, split_cy, &hit) &&
+               hit.action != UCAD_PANEL_DRAG,
+           "the column body is not the resize handle");
+    expect(!ucad_panel_hit(&cards, &column_layout, &card_drawing, split_cx, column_layout.panel.y + 3.0f, &hit),
+           "the margin away from the dots does not drag");
+    ucad_panel_drag_to(&cards, 1000.0f, 800.0f, 1.0f, split_cx);
     expect(cards.panel_user && cards.panel_width >= 22.0f, "a drag sticks");
-    float dragged = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
-    expect(dragged + 48.0f <= 1000.0f, "a drag cannot cover the activity bar");
+    float follow = 640.0f;
+    ucad_panel_drag_to(&cards, 1000.0f, 800.0f, 1.0f, follow);
+    float followed = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
+    UcadLayout follow_layout;
+    ucad_layout_build(&follow_layout, 1000.0f, 800.0f, 1.0f, 1, followed);
+    float follow_cx = 0.0f;
+    expect(ucad_split_metrics(&follow_layout, &follow_cx, NULL, NULL, NULL) && fabsf(follow_cx - follow) < 0.6f,
+           "dragging keeps the dots under the pointer");
+    ucad_panel_drag_to(&cards, 1000.0f, 800.0f, 1.0f, 0.0f);
+    float clamped = ucad_panel_width(&cards, &card_drawing, 1000.0f, 800.0f, 1.0f);
+    expect(clamped + 48.0f + 4.0f * chrome_gap <= 1000.0f + 0.5f, "a drag cannot cover the activity bar");
     ucad_panel_close_card(&cards, 0);
     expect(!cards.panel_open && cards.card_count == 0 && !cards.panel_user, "the last card closes the column");
     ucad_shell_show_style(&cards);
@@ -2334,7 +2468,7 @@ static void test_draw(void)
     expect(near(view.center_x, 105.0) && near(view.center_y, 5.0), "zoom extents frames the new line");
 
     UcadLayout layout;
-    ucad_layout_build(&layout, 200.0f, 100.0f, 1.0f, 0, 0.0f);
+    ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
     UcadFrame frame;
     memset(&frame, 0, sizeof frame);
     UcadJobs *jobs = ucad_jobs_create(0);
@@ -2680,7 +2814,7 @@ static void test_snap(void)
     }
 
     UcadLayout layout;
-    ucad_layout_build(&layout, 200.0f, 100.0f, 1.0f, 0, 0.0f);
+    ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
     UcadFrame frame;
     memset(&frame, 0, sizeof frame);
     UcadJobs *jobs = ucad_jobs_create(0);
@@ -2844,9 +2978,34 @@ static void test_tabs(void)
     expect(docs.count == 3 && docs.active == 2, "a third open appends a tab");
     UcadLayout layout;
     ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
-    expect(ucad_tab_at(&shell, &layout, 58.0f, 10.0f) == 0, "the first tab is leftmost");
-    expect(ucad_tab_at(&shell, &layout, 218.0f, 10.0f) == 1, "the second tab sits beside the first");
-    expect(ucad_tab_at(&shell, &layout, 378.0f, 10.0f) == 2, "the third tab sits beside the second");
+    float tab_x0 = 0.0f;
+    float tab_y0 = 0.0f;
+    float tab_w0 = 0.0f;
+    float tab_h0 = 0.0f;
+    float tab_x1 = 0.0f;
+    float tab_y1 = 0.0f;
+    float tab_w1 = 0.0f;
+    float tab_h1 = 0.0f;
+    float tab_x2 = 0.0f;
+    float tab_y2 = 0.0f;
+    float tab_w2 = 0.0f;
+    float tab_h2 = 0.0f;
+    expect(ucad_tab_rect(&shell, &layout, 0, &tab_x0, &tab_y0, &tab_w0, &tab_h0) &&
+               ucad_tab_rect(&shell, &layout, 1, &tab_x1, &tab_y1, &tab_w1, &tab_h1) &&
+               ucad_tab_rect(&shell, &layout, 2, &tab_x2, &tab_y2, &tab_w2, &tab_h2),
+           "three tabs have rectangles");
+    expect(tab_x0 + tab_w0 + 1.0f <= tab_x1 && tab_x1 + tab_w1 + 1.0f <= tab_x2, "a margin separates the tabs");
+    expect(tab_y0 > layout.tabs.y && tab_y0 + tab_h0 < layout.tabs.y + layout.tabs.h,
+           "each tab is inset in the tab strip");
+    expect(ucad_tab_at(&shell, &layout, tab_x0 + tab_w0 * 0.5f, tab_y0 + tab_h0 * 0.5f) == 0,
+           "the first tab is leftmost");
+    expect(ucad_tab_at(&shell, &layout, tab_x1 + tab_w1 * 0.5f, tab_y1 + tab_h1 * 0.5f) == 1,
+           "the second tab sits beside the first");
+    expect(ucad_tab_at(&shell, &layout, tab_x2 + tab_w2 * 0.5f, tab_y2 + tab_h2 * 0.5f) == 2,
+           "the third tab sits beside the second");
+    expect(ucad_tab_at(&shell, &layout, tab_x0 + tab_w0 + 0.5f * (tab_x1 - tab_x0 - tab_w0),
+                       tab_y0 + tab_h0 * 0.5f) < 0,
+           "the gap between tabs is not a tab");
     docs.items[1].drawing.modified = 1;
     snprintf(shell.command, sizeof shell.command, "db 0");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
@@ -2854,7 +3013,9 @@ static void test_tabs(void)
     expect(docs.count == 2 && docs.active == 1 && strcmp(docs.items[0].drawing.name, "ucad-tab-b.dxf") == 0 &&
                strcmp(docs.items[1].drawing.name, "ucad-tab-a.dxf") == 0 && docs.items[0].drawing.modified,
            "db 0 closes the left tab and the others slide left");
-    expect(ucad_tab_at(&shell, &layout, 58.0f, 10.0f) == 0, "the old second tab now occupies the left slot");
+    expect(ucad_tab_rect(&shell, &layout, 0, &tab_x0, &tab_y0, &tab_w0, &tab_h0) &&
+               ucad_tab_at(&shell, &layout, tab_x0 + tab_w0 * 0.5f, tab_y0 + tab_h0 * 0.5f) == 0,
+           "the old second tab now occupies the left slot");
     docs.active = 1;
     snprintf(shell.command, sizeof shell.command, "db 0");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
@@ -2936,6 +3097,417 @@ static void test_tabs(void)
     remove("/tmp/ucad-new-noext.dxf");
 }
 
+static int same_rgb(UcadColor color, unsigned rgb)
+{
+    float r = ucad_srgb_to_linear(((rgb >> 16) & 255) / 255.0f);
+    float g = ucad_srgb_to_linear(((rgb >> 8) & 255) / 255.0f);
+    float b = ucad_srgb_to_linear((rgb & 255) / 255.0f);
+    return fabsf(color.r - r) < 0.002f && fabsf(color.g - g) < 0.002f && fabsf(color.b - b) < 0.002f;
+}
+
+static void test_layers(void)
+{
+    char label[64];
+    ucad_layer_label("Layer 0", label, sizeof label);
+    expect(strcmp(label, "Layer 0") == 0, "a short layer name is kept");
+    ucad_layer_label("ABCDEFGHIJKLM", label, sizeof label);
+    expect(strcmp(label, "ABCDEFGHIJKLM") == 0, "thirteen characters are not truncated");
+    ucad_layer_label("ABCDEFGHIJKLMN", label, sizeof label);
+    expect(strcmp(label, "ABCDEFGHIJKLM...") == 0, "a longer name keeps thirteen characters and an ellipsis");
+
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    expect(drawing.layer_count == 1 && strcmp(drawing.layers[0].name, "0") == 0 && drawing.current_layer == 0 &&
+               drawing.layers[0].color == 7 && !drawing.layers[0].off && !drawing.modified,
+           "a new drawing starts on layer 0");
+    int first = ucad_layer_add(&drawing);
+    int second = ucad_layer_add(&drawing);
+    int third = ucad_layer_add(&drawing);
+    expect(first == 1 && second == 2 && third == 3, "new layers append");
+    expect(strcmp(drawing.layers[1].name, "Layer 1") == 0 && strcmp(drawing.layers[2].name, "Layer 2") == 0 &&
+               strcmp(drawing.layers[3].name, "Layer 3") == 0,
+           "new layers are named Layer 1, Layer 2, Layer 3");
+    expect(ucad_layer_remove(&drawing, 2) == 1, "an empty layer can be deleted");
+    expect(drawing.layer_count == 3 && strcmp(drawing.layers[0].name, "0") == 0 &&
+               strcmp(drawing.layers[1].name, "Layer 1") == 0 && strcmp(drawing.layers[2].name, "Layer 3") == 0,
+           "deleting a layer shifts the list and keeps the other names");
+    int next = ucad_layer_add(&drawing);
+    expect(next == 3 && strcmp(drawing.layers[3].name, "Layer 4") == 0,
+           "the next layer continues past the highest Layer N");
+    int layer2 = -1;
+    for (int i = 0; i < drawing.layer_count; i++) {
+        if (strcmp(drawing.layers[i].name, "Layer 3") == 0) {
+            layer2 = i;
+        }
+    }
+    ucad_layer_set_current(&drawing, layer2);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 5.0, 0.0) && drawing.entities[0].layer == layer2,
+           "a new line is created on the active layer");
+    int before = drawing.entities[0].layer;
+    expect(ucad_layer_remove(&drawing, 1) == 1, "an empty layer below the active one can be deleted");
+    expect(drawing.entities[0].layer == before - 1 &&
+               strcmp(drawing.layers[drawing.entities[0].layer].name, "Layer 3") == 0,
+           "entities follow the layer and the name stays Layer 3");
+    int used = drawing.entities[0].layer;
+    int count_before = drawing.layer_count;
+    expect(ucad_layer_remove(&drawing, used) == -1 && drawing.layer_count == count_before &&
+               strcmp(drawing.layers[used].name, "Layer 3") == 0,
+           "a layer with objects stays");
+    expect(ucad_layer_remove(&drawing, drawing.layer_count - 1) == 1, "an empty layer at the end can be deleted");
+    expect(ucad_layer_remove(&drawing, 0) == 1 && drawing.layer_count == 1 &&
+               strcmp(drawing.layers[0].name, "Layer 3") == 0 && drawing.entities[0].layer == 0,
+           "deleting layer 0 shifts the named layer up");
+    expect(ucad_layer_remove(&drawing, 0) == 0 && drawing.layer_count == 1, "the only layer cannot be deleted");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_layer_add(&drawing) == 1, "a layer for renaming");
+    expect(ucad_layer_rename(&drawing, 1, "Walls") == 1 && strcmp(drawing.layers[1].name, "Walls") == 0 &&
+               strcmp(drawing.layers[0].name, "0") == 0,
+           "renaming one layer leaves the others");
+    expect(ucad_layer_add(&drawing) == 2, "a second new layer");
+    expect(ucad_layer_rename(&drawing, 2, "walls") == -1 && strcmp(drawing.layers[1].name, "Walls") == 0 &&
+               strcmp(drawing.layers[2].name, "Layer 1") == 0,
+           "layer names are case-insensitive");
+    expect(ucad_layer_rename(&drawing, 1, "  ") == 0 && ucad_layer_rename(&drawing, 1, "Bad/Name") == 0,
+           "an empty or illegal layer name is rejected");
+    ucad_layer_set_off(&drawing, 1, 1);
+    ucad_layer_set_color(&drawing, 1, 1);
+    ucad_layer_set_current(&drawing, 1);
+    char error[256];
+    int unwritten = 0;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-layers.dxf", &unwritten, error, sizeof error), "the layer table saves");
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-layers.dxf", error, sizeof error), "the layer table loads");
+    int walls = -1;
+    for (int i = 0; i < loaded.layer_count; i++) {
+        if (strcmp(loaded.layers[i].name, "Walls") == 0) {
+            walls = i;
+        }
+    }
+    expect(walls > 0 && loaded.layers[walls].off && loaded.layers[walls].color == 1 && loaded.current_layer == walls &&
+               strcmp(loaded.layers[0].name, "0") == 0,
+           "off, color, and the active layer survive");
+    ucad_drawing_free(&loaded);
+    ucad_drawing_free(&drawing);
+    remove("/tmp/ucad-layers.dxf");
+
+    UcadShell shell;
+    UcadView view;
+    UcadTuning tune;
+    ucad_shell_init(&shell);
+    ucad_view_init(&view, 16.0);
+    ucad_tuning_default(&tune);
+    ucad_shell_text(&shell, 'l');
+    char ghost[80];
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ine <x,y>: ") == 0, "l still completes to line");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab on l is handled");
+    expect(strcmp(shell.command, "line ") == 0, "tab on l writes line");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "yer") == 0, "la completes to layer");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_text(&shell, 'y');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "er") == 0, "lay still completes to layer");
+    ucad_shell_text(&shell, 'd');
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "el <name>: ") == 0, "layd completes to laydel");
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED, "tab on layd is handled");
+    expect(strcmp(shell.command, "laydel ") == 0, "tab on layd writes laydel");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_drawing_init(&drawing);
+    snprintf(shell.command, sizeof shell.command, "la");
+    shell.command_len = 2;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_LAYERS && strcmp(shell.status, "Layers") == 0,
+           "la opens the layer manager");
+    snprintf(shell.command, sizeof shell.command, "LAYER");
+    shell.command_len = 5;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_LAYERS, "layer does not add a second card");
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = 4;
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, " layer ") != NULL && strstr(shell.status, "laydel <name>") != NULL &&
+               strlen(shell.status) + 1 < sizeof shell.status,
+           "help lists layer and laydel and still fits");
+
+    expect(ucad_layer_add(&drawing) == 1 && ucad_layer_add(&drawing) == 2, "two rows for the manager");
+    ucad_shell_show_layers(&shell, &drawing);
+    float width_before = ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f);
+    expect(ucad_layer_rename(&drawing, 2, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 1, "a long layer name is stored whole");
+    float width_after = ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f);
+    expect(near(width_before, width_after), "a long name does not widen the column");
+    ucad_layer_set_current(&drawing, 2);
+    ucad_layer_set_color(&drawing, 2, 1);
+    ucad_layer_set_off(&drawing, 0, 1);
+    shell.layer_row = 0;
+    UcadLayout layout;
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, width_after);
+    UcadPanelGeom geom;
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    int card_index = -1;
+    for (int i = 0; i < geom.ncard; i++) {
+        if (geom.cards[i].kind == UCAD_CARD_LAYERS) {
+            card_index = i;
+        }
+    }
+    expect(card_index == 0 && near(geom.cards[0].y, geom.y + geom.header + ucad_chrome_gap(1.0f)),
+           "the layer card keeps the gap under the bar");
+    UcadLayerBoxes boxes;
+    ucad_layer_boxes(1.0f, geom.cards[0].x, &boxes);
+    float row0 = geom.cards[0].y + boxes.pad + boxes.row_h;
+    float row2 = row0 + 2.0f * boxes.row_h;
+    UcadPanelHit hit;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.active_x + 2.0f, row2 + 2.0f, &hit) &&
+               hit.action == UCAD_PANEL_LAYER && hit.part == UCAD_LAYER_ACTIVE && hit.row == 2,
+           "the active column is a click target left of the name");
+    expect(boxes.name_x > boxes.active_x, "the name sits to the right of the active column");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.bulb_x + 2.0f, row0 + 2.0f, &hit) &&
+               hit.part == UCAD_LAYER_BULB && hit.row == 0,
+           "the bulb is a click target");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 5.0);
+    expect(!drawing.layers[0].off && shell.layer_row == 0, "the bulb toggles visibility and selects the row");
+    ucad_layer_set_off(&drawing, 0, 1);
+    float title_y = geom.cards[0].y + boxes.pad;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.add_x + 2.0f, title_y + 2.0f, &hit) &&
+               hit.part == UCAD_LAYER_ADD && hit.row < 0,
+           "plus on the title adds a layer");
+    int before_add = drawing.layer_count;
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 6.0);
+    expect(drawing.layer_count == before_add + 1 && strcmp(drawing.layers[drawing.layer_count - 1].name, "Layer 2") == 0,
+           "plus appends the next Layer name");
+    expect(strcmp(drawing.layers[2].name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0, "adding a layer does not rename the others");
+    int added = drawing.layer_count - 1;
+    expect(shell.layer_row == added, "plus selects the new layer");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    title_y = geom.cards[0].y + boxes.pad;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.remove_x + 2.0f, title_y + 2.0f, &hit) &&
+               hit.part == UCAD_LAYER_REMOVE && hit.row == added,
+           "minus on the title targets the highlighted layer");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 7.0);
+    expect(drawing.layer_count == before_add && strcmp(drawing.layers[2].name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 0,
+           "minus shifts the list without renaming");
+
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    row0 = geom.cards[0].y + boxes.pad + boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.name_x + 4.0f, row0 + 4.0f, &hit) &&
+               hit.part == UCAD_LAYER_NAME && hit.row == 0,
+           "the name is a click target");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 10.0);
+    expect(!shell.layer_edit, "one click selects the layer");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 10.2);
+    expect(shell.layer_edit && strcmp(shell.layer_text, "0") == 0, "a double click renames the layer");
+    snprintf(shell.last_command, sizeof shell.last_command, "zoom");
+    shell.last_len = 4;
+    expect(ucad_layer_input(&shell, &drawing, UCAD_KEY_BACKSPACE, 0, 0) == 1, "backspace edits the name");
+    expect(ucad_layer_input(&shell, &drawing, 0, 'A', 1) == 1, "typing edits the name");
+    expect(strcmp(shell.layer_text, "A") == 0, "the name buffer is A");
+    expect(ucad_layer_input(&shell, &drawing, UCAD_KEY_RETURN, 0, 0) == 1, "enter commits the name");
+    expect(!shell.layer_edit && strcmp(drawing.layers[0].name, "A") == 0 && strcmp(shell.last_command, "zoom") == 0,
+           "enter renames the layer and does not repeat the last command");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 12.0);
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 12.2);
+    expect(shell.layer_edit, "the name can be edited again");
+    expect(ucad_layer_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0) == 1 && !shell.layer_edit &&
+               strcmp(drawing.layers[0].name, "A") == 0,
+           "escape cancels the rename");
+
+    row2 = row0 + 2.0f * boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.swatch_x + 2.0f, row2 + 4.0f, &hit) &&
+               hit.part == UCAD_LAYER_COLOR && hit.row == 2,
+           "the swatch opens the palette");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 13.0);
+    expect(shell.palette_on && shell.palette_layer == 2, "the color palette is open");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    float cell_x = 0.0f;
+    float cell_y = 0.0f;
+    float cell_s = 0.0f;
+    expect(geom.palette && ucad_palette_cell(&geom, 5, &cell_x, &cell_y, &cell_s), "the palette has a blue cell");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, cell_x + cell_s * 0.5f, cell_y + cell_s * 0.5f, &hit) &&
+               hit.part == UCAD_LAYER_SWATCH && hit.value == 5,
+           "a palette cell is a click target");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 13.2);
+    expect(!shell.palette_on && drawing.layers[2].color == 5, "the palette sets the layer color");
+    int red = 0;
+    int green = 0;
+    int blue = 0;
+    ucad_aci_rgb(5, &red, &green, &blue);
+    expect(red == 0 && green == 0 && blue == 255, "ACI 5 is blue");
+
+    ucad_shell_show_style(&shell);
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.ncard == 2, "style and layers can both be open");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.cards[1].row_x + 8.0f, geom.cards[1].row_y + 2.0f, &hit) &&
+               hit.action == UCAD_PANEL_LINEWEIGHT,
+           "the style row still toggles lineweights");
+
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "layer card jobs");
+    if (jobs) {
+        shell.layer_row = 0;
+        shell.palette_on = 0;
+        ucad_layer_set_color(&drawing, 2, 1);
+        ucad_layer_set_off(&drawing, 0, 1);
+        ucad_layer_set_off(&drawing, 2, 0);
+        ucad_layer_set_current(&drawing, 2);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+        ucad_layer_boxes(1.0f, geom.cards[0].x, &boxes);
+        row0 = geom.cards[0].y + boxes.pad + boxes.row_h;
+        title_y = geom.cards[0].y + boxes.pad;
+        row2 = row0 + 2.0f * boxes.row_h;
+        int highlight = 0;
+        int swatch = 0;
+        int plus = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x3C3C3C) && rect.x >= geom.cards[0].x && rect.y >= row0 - 1.0f &&
+                rect.y < row0 + boxes.row_h && rect.w > geom.cards[0].w * 0.5f) {
+                highlight++;
+            }
+            if (same_rgb(rect.color, 0xFF0000) && rect.x >= boxes.swatch_x - 1.0f &&
+                rect.x < boxes.swatch_x + boxes.swatch_s && rect.y >= row2 && rect.y < row2 + boxes.row_h) {
+                swatch++;
+            }
+            if (same_rgb(rect.color, 0x6A6A6A) && rect.x >= boxes.add_x && rect.x < boxes.add_x + boxes.add_w &&
+                rect.y >= title_y && rect.y < title_y + boxes.row_h) {
+                plus++;
+            }
+        }
+        expect(highlight == 1, "the selected layer row uses the theme highlight");
+        expect(swatch == 1, "the color column shows a filled swatch");
+        expect(plus >= 1, "plus is a dark gray icon");
+        int blue_x = 0;
+        int bulb_lines = 0;
+        for (int i = frame.chrome_line; i < frame.line_count; i++) {
+            UcadLine line = frame.lines[i];
+            float min_x = line.x0 < line.x1 ? line.x0 : line.x1;
+            float max_x = line.x0 > line.x1 ? line.x0 : line.x1;
+            float min_y = line.y0 < line.y1 ? line.y0 : line.y1;
+            float max_y = line.y0 > line.y1 ? line.y0 : line.y1;
+            if (same_rgb(line.color, 0x007ACC) && min_x >= boxes.active_x - 1.0f &&
+                max_x <= boxes.active_x + boxes.active_w + 1.0f && min_y >= row2 && max_y <= row2 + boxes.row_h) {
+                blue_x++;
+            }
+            if (same_rgb(line.color, 0x9A9A9A) && min_x >= boxes.bulb_x - 1.0f &&
+                max_x <= boxes.bulb_x + boxes.bulb_w + 1.0f && min_y >= row0 && max_y <= row0 + boxes.row_h) {
+                bulb_lines++;
+            }
+        }
+        expect(blue_x == 2, "the active layer shows a blue X");
+        expect(bulb_lines >= 8, "an off layer shows an outline bulb");
+        int bulb_on = 0;
+        int bulb_off = 0;
+        for (int i = frame.chrome_tri; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (!same_rgb(tri.color, 0x9A9A9A)) {
+                continue;
+            }
+            float mx = (tri.x0 + tri.x1 + tri.x2) / 3.0f;
+            float my = (tri.y0 + tri.y1 + tri.y2) / 3.0f;
+            if (mx >= boxes.bulb_x && mx < boxes.bulb_x + boxes.bulb_w && my >= row2 && my < row2 + boxes.row_h) {
+                bulb_on++;
+            }
+            if (mx >= boxes.bulb_x && mx < boxes.bulb_x + boxes.bulb_w && my >= row0 && my < row0 + boxes.row_h) {
+                bulb_off++;
+            }
+        }
+        expect(bulb_on >= 6 && bulb_off == 0, "an on layer shows a filled bulb and an off layer does not");
+        int name_glyphs = 0;
+        int hex_glyphs = 0;
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            if (glyph.x >= boxes.name_x - 1.0f && glyph.x < boxes.name_x + boxes.name_w && glyph.y >= row2 - 1.0f &&
+                glyph.y < row2 + boxes.text_h) {
+                name_glyphs++;
+            }
+            if (glyph.x >= boxes.hex_x - 1.0f && glyph.x < boxes.hex_x + boxes.hex_w + 2.0f &&
+                glyph.y >= row2 - 1.0f && glyph.y < row2 + boxes.row_h && same_rgb(glyph.color, 0x8A8A8A)) {
+                hex_glyphs++;
+            }
+        }
+        expect(name_glyphs == 16, "the manager draws thirteen characters and an ellipsis");
+        expect(hex_glyphs >= 7, "the swatch is followed by a smaller hex code");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_layer_add(&drawing) == 1 && ucad_layer_add(&drawing) == 2 &&
+               strcmp(drawing.layers[1].name, "Layer 1") == 0 && strcmp(drawing.layers[2].name, "Layer 2") == 0,
+           "laydel sees Layer 1 and Layer 2");
+    ucad_layer_set_current(&drawing, 1);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 2.0, 0.0) && drawing.entities[0].layer == 1,
+           "laydel's line is on Layer 1");
+    drawing.entities[0].block_owned = 1;
+    expect(ucad_layer_has_objects(&drawing, 1) == 1, "a block-owned object counts as layer content");
+    snprintf(shell.command, sizeof shell.command, "laydel Layer 1");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 2 && drawing.layer_count == 3 && drawing.entities[0].kind != UCAD_ENT_NONE &&
+               strstr(shell.status, "Delete layer \"Layer 1\"") != NULL,
+           "laydel asks before deleting a layer with objects");
+    snprintf(shell.last_command, sizeof shell.last_command, "zoom");
+    shell.last_len = 4;
+    snprintf(shell.command, sizeof shell.command, "n");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 0 && drawing.layer_count == 3 && strcmp(shell.status, "*Cancel*") == 0 &&
+               strcmp(shell.last_command, "zoom") == 0,
+           "no keeps the layer and does not replace the last command");
+    shell.layer_row = 2;
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    ucad_layer_boxes(1.0f, geom.cards[0].x, &boxes);
+    title_y = geom.cards[0].y + boxes.pad;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.remove_x + 2.0f, title_y + 2.0f, &hit) &&
+               hit.part == UCAD_LAYER_REMOVE && hit.row == 2,
+           "minus uses the highlighted layer");
+    ucad_layer_click(&shell, &drawing, &layout, &hit, 20.0);
+    expect(shell.layer_delete_phase == 0 && drawing.layer_count == 2 &&
+               strcmp(drawing.layers[1].name, "Layer 1") == 0 && strcmp(shell.status, "Deleted layer Layer 2") == 0,
+           "minus deletes an empty highlighted layer without asking");
+    snprintf(shell.command, sizeof shell.command, "laydel");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 1 && strstr(shell.status, "Enter layer name") != NULL &&
+               strstr(shell.status, "<Layer 1>") != NULL,
+           "laydel with no name asks, and the default is the active layer");
+    snprintf(shell.command, sizeof shell.command, "?");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 1 && strstr(shell.status, "0") != NULL && strstr(shell.status, "Layer 1") != NULL,
+           "laydel ? lists the layer names");
+    snprintf(shell.command, sizeof shell.command, "Missing");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 1 && strcmp(shell.status, "Cannot find layer Missing") == 0,
+           "an unknown laydel name is rejected");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(shell.layer_delete_phase == 0 && strcmp(shell.status, "*Cancel*") == 0, "escape cancels laydel");
+    snprintf(shell.command, sizeof shell.command, "laydel Layer 1");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 2, "laydel asks again");
+    snprintf(shell.command, sizeof shell.command, "y");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 0 && drawing.layer_count == 1 && strcmp(drawing.layers[0].name, "0") == 0 &&
+               drawing.entities[0].kind == UCAD_ENT_NONE && strcmp(shell.status, "Deleted layer Layer 1") == 0,
+           "yes deletes the layer and its objects");
+    snprintf(shell.command, sizeof shell.command, "laydel 0");
+    ucad_shell_submit(&shell, &view, &tune, 1.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.layer_delete_phase == 0 && drawing.layer_count == 1 &&
+               strcmp(shell.status, "Cannot delete the only layer") == 0,
+           "laydel cannot delete the only layer");
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -2952,6 +3524,7 @@ int ucad_self_test(void)
     test_draw();
     test_snap();
     test_tabs();
+    test_layers();
     if (!ucad_gpu_self_test()) {
         fprintf(stderr, "fail: gpu self-test\n");
         g_failed = 1;
