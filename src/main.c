@@ -183,6 +183,8 @@ int main(int argc, char **argv)
                 double y = event->y * (double)scale;
                 if (shell.panel_drag) {
                     ucad_panel_drag_to(&shell, (float)width, (float)height, scale, (float)x);
+                } else if (shell.settings_drag) {
+                    ucad_settings_drag(&shell, &layout, drawing, (float)x);
                 } else if (panning && have_cursor) {
                     shell.sel_down = 0;
                     shell.sel_dragging = 0;
@@ -203,6 +205,7 @@ int main(int argc, char **argv)
                 }
                 if (!left) {
                     shell.panel_drag = 0;
+                    shell.settings_drag = 0;
                     ucad_shell_label_release(&shell);
                 }
                 panning = middle || (space && left);
@@ -222,7 +225,8 @@ int main(int argc, char **argv)
                         select_tab(&shell, &docs, tab);
                         bind_doc(&docs, &drawing, &view);
                     } else if (ucad_panel_hit(&shell, &layout, drawing, px, py, &panel_hit)) {
-                        if (panel_hit.action != UCAD_PANEL_UNITS && (shell.units_menu || shell.units_edit)) {
+                        if (panel_hit.action != UCAD_PANEL_UNITS && panel_hit.action != UCAD_PANEL_SETTINGS &&
+                            (shell.units_menu || shell.units_edit)) {
                             UcadPanelHit dismiss;
                             memset(&dismiss, 0, sizeof dismiss);
                             dismiss.action = UCAD_PANEL_UNITS;
@@ -230,7 +234,8 @@ int main(int argc, char **argv)
                             dismiss.row = -1;
                             ucad_units_click(&shell, drawing, &dismiss);
                         }
-                        if (panel_hit.action != UCAD_PANEL_HATCH && (shell.hatch_menu || shell.hatch_edit)) {
+                        if (panel_hit.action != UCAD_PANEL_HATCH && panel_hit.action != UCAD_PANEL_SETTINGS &&
+                            (shell.hatch_menu || shell.hatch_edit)) {
                             UcadPanelHit dismiss;
                             memset(&dismiss, 0, sizeof dismiss);
                             dismiss.action = UCAD_PANEL_HATCH;
@@ -255,6 +260,8 @@ int main(int argc, char **argv)
                             ucad_units_click(&shell, drawing, &panel_hit);
                         } else if (panel_hit.action == UCAD_PANEL_HATCH) {
                             ucad_hatch_click(&shell, drawing, &panel_hit);
+                        } else if (panel_hit.action == UCAD_PANEL_SETTINGS) {
+                            ucad_settings_click(&shell, &panel_hit);
                         }
                     } else if (shell.palette_on || shell.layer_edit || shell.units_menu || shell.units_edit ||
                                shell.hatch_menu || shell.hatch_edit) {
@@ -326,9 +333,11 @@ int main(int argc, char **argv)
                         if (activity >= 0) {
                             shell.activity = activity;
                             if (shell.draw_mode == UCAD_DRAW_NONE) {
-                                const char *names[] = {"Drawings", "Layers", "Settings"};
+                                const char *names[] = {"Drawings", "Layers", "Global settings"};
                                 if (activity == 1) {
                                     ucad_shell_show_layers(&shell, drawing);
+                                } else if (activity == 2) {
+                                    ucad_shell_show_settings(&shell);
                                 }
                                 snprintf(shell.status, sizeof shell.status, "%s", names[activity]);
                             }
@@ -496,14 +505,42 @@ int main(int argc, char **argv)
             ucad_gpu_lines(gpu, frame.lines + line_cursor, content_lines - line_cursor);
         }
         ucad_gpu_scissor(gpu, 0, 0, -1, -1);
-        ucad_gpu_rects(gpu, frame.rects, frame.rect_count);
-        if (content_tris < frame.tri_count) {
-            ucad_gpu_tris(gpu, frame.tris + content_tris, frame.tri_count - content_tris);
+        int overlay_rect = frame.overlay_rect;
+        int overlay_line = frame.overlay_line;
+        int overlay_tri = frame.overlay_tri;
+        int overlay_glyph = frame.overlay_glyph;
+        if (overlay_rect < 0 || overlay_rect > frame.rect_count) {
+            overlay_rect = frame.rect_count;
         }
-        if (content_lines < frame.line_count) {
-            ucad_gpu_lines(gpu, frame.lines + content_lines, frame.line_count - content_lines);
+        if (overlay_line < content_lines || overlay_line > frame.line_count) {
+            overlay_line = frame.line_count;
         }
-        ucad_gpu_glyphs(gpu, frame.glyphs, frame.glyph_count);
+        if (overlay_tri < content_tris || overlay_tri > frame.tri_count) {
+            overlay_tri = frame.tri_count;
+        }
+        if (overlay_glyph < 0 || overlay_glyph > frame.glyph_count) {
+            overlay_glyph = frame.glyph_count;
+        }
+        ucad_gpu_rects(gpu, frame.rects, overlay_rect);
+        if (content_tris < overlay_tri) {
+            ucad_gpu_tris(gpu, frame.tris + content_tris, overlay_tri - content_tris);
+        }
+        if (content_lines < overlay_line) {
+            ucad_gpu_lines(gpu, frame.lines + content_lines, overlay_line - content_lines);
+        }
+        ucad_gpu_glyphs(gpu, frame.glyphs, overlay_glyph);
+        if (overlay_rect < frame.rect_count) {
+            ucad_gpu_rects(gpu, frame.rects + overlay_rect, frame.rect_count - overlay_rect);
+        }
+        if (overlay_tri < frame.tri_count) {
+            ucad_gpu_tris(gpu, frame.tris + overlay_tri, frame.tri_count - overlay_tri);
+        }
+        if (overlay_line < frame.line_count) {
+            ucad_gpu_lines(gpu, frame.lines + overlay_line, frame.line_count - overlay_line);
+        }
+        if (overlay_glyph < frame.glyph_count) {
+            ucad_gpu_glyphs(gpu, frame.glyphs + overlay_glyph, frame.glyph_count - overlay_glyph);
+        }
         ucad_gpu_end(gpu);
     }
 

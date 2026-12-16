@@ -343,6 +343,14 @@ typedef struct UcadShell {
     char hatch_text[32];
     int hatch_len;
     int hatch_caret;
+    /* Global settings. One copy for the window. A drawing does not store these.
+       grid_intensity is 0 (grid hidden) through 100 (full major and minor color).
+       menu_opacity is how solid an open list is, 0 through 100.
+       settings_open expands a section. settings_drag is the slider under the pointer. */
+    int grid_intensity;
+    int menu_opacity;
+    int settings_open;
+    int settings_drag;
     /* Join, break, move, and fillet. pick_line is the line being broken, or the first fillet line.
        pick_x, pick_y is the move base or that fillet pick. The sel box is a screen drag. */
     int pick_phase;
@@ -380,7 +388,13 @@ typedef struct UcadShell {
     int history_draft_open;
 } UcadShell;
 
-enum { UCAD_CARD_STYLE = 1, UCAD_CARD_LAYERS = 2, UCAD_CARD_UNITS = 3, UCAD_CARD_HATCH = 4 };
+enum {
+    UCAD_CARD_STYLE = 1,
+    UCAD_CARD_LAYERS = 2,
+    UCAD_CARD_UNITS = 3,
+    UCAD_CARD_HATCH = 4,
+    UCAD_CARD_SETTINGS = 5
+};
 
 enum {
     UCAD_PANEL_NONE = 0,
@@ -390,7 +404,8 @@ enum {
     UCAD_PANEL_LINEWEIGHT = 4,
     UCAD_PANEL_LAYER = 5,
     UCAD_PANEL_UNITS = 6,
-    UCAD_PANEL_HATCH = 7
+    UCAD_PANEL_HATCH = 7,
+    UCAD_PANEL_SETTINGS = 8
 };
 
 enum {
@@ -447,6 +462,10 @@ enum {
 
 enum { UCAD_HATCH_OPEN_APPEAR = 1, UCAD_HATCH_OPEN_BEHAVE = 2 };
 
+enum { UCAD_SETTINGS_APPEAR = 1, UCAD_SETTINGS_GRID = 2, UCAD_SETTINGS_MENU = 3 };
+
+enum { UCAD_SETTINGS_OPEN_APPEAR = 1 };
+
 enum { UCAD_HATCH_MENU_PATTERN = 1, UCAD_HATCH_MENU_COLOR = 2, UCAD_HATCH_MENU_ORDER = 3 };
 
 /* Short pill. Flat top and bottom, round ends, 2.5 times the knob width, right justified.
@@ -457,6 +476,18 @@ typedef struct UcadSwitchGeom {
     unsigned track;
     unsigned knob;
 } UcadSwitchGeom;
+
+/* Long pill in the value column. The track and the readout together are box_w.
+   0 keeps the knob on the left. 100 keeps it on the right. text is the readout. */
+typedef struct UcadSliderGeom {
+    float x, y, w, h;
+    float knob_x, knob_y, knob_r;
+    float zero_x, span;
+    float value_x, value_y;
+    float gap;
+    float reserved;
+    char text[8];
+} UcadSliderGeom;
 
 enum {
     UCAD_LAYER_PICK = 1,
@@ -603,6 +634,16 @@ void ucad_hatch_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit
 /* 1 when a typed hatch field or an open dropdown consumed the key or text. */
 int ucad_hatch_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
 void ucad_hatch_scroll(UcadShell *shell, double dy);
+void ucad_shell_show_settings(UcadShell *shell);
+void ucad_settings_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+int ucad_settings_row_count(int open_mask);
+int ucad_settings_row_kind(int open_mask, int row);
+/* percent appends %. The readout column is wide enough for "100%". */
+void ucad_slider_geom(float box_x, float box_y, float box_w, float box_h, float scale, float value_scale,
+                      int value, int percent, UcadSliderGeom *out);
+int ucad_slider_value_at(const UcadSliderGeom *slider, float x);
+void ucad_settings_click(UcadShell *shell, const UcadPanelHit *hit);
+void ucad_settings_drag(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, float x);
 void ucad_layer_label(const char *name, char *out, size_t out_n);
 int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s);
 int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y);
@@ -1106,9 +1147,16 @@ typedef struct UcadFrame {
     int mask_span_count;
     int mask_span_cap;
     /* Lines and triangles before these indexes are clipped to the drawing.
-       Chrome after them is drawn on top of the window fills. */
+       Chrome after them is drawn on top of the window fills.
+       Dropdown fills start at the overlay indexes and are drawn after the
+       chrome glyphs, so a paper list can cover the rows behind it.
+       -1 means there is no dropdown. */
     int chrome_line;
     int chrome_tri;
+    int overlay_rect;
+    int overlay_line;
+    int overlay_tri;
+    int overlay_glyph;
 } UcadFrame;
 
 void ucad_drawing_draw(UcadFrame *frame, const UcadView *view, UcadViewport viewport,

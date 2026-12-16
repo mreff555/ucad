@@ -28,6 +28,9 @@ void ucad_shell_init(UcadShell *shell)
     shell->fillet_trim = 1;
     shell->history_limit = UCAD_HISTORY_MAX;
     shell->history_browse = -1;
+    shell->grid_intensity = 100;
+    shell->menu_opacity = 95;
+    shell->settings_open = UCAD_SETTINGS_OPEN_APPEAR;
     snprintf(shell->status, sizeof shell->status, "Ready");
 }
 
@@ -722,6 +725,14 @@ static float panel_content_width(const UcadShell *shell, const UcadDrawing *draw
                 }
                 continue;
             }
+            if (shell->cards[i] == UCAD_CARD_SETTINGS) {
+                UcadUnitsBoxes boxes;
+                ucad_settings_boxes(scale, 0.0f, &boxes);
+                if (boxes.width > widest) {
+                    widest = boxes.width;
+                }
+                continue;
+            }
             if (shell->cards[i] != UCAD_CARD_STYLE) {
                 continue;
             }
@@ -804,6 +815,12 @@ static int card_rows(const UcadShell *shell, const UcadDrawing *drawing, int kin
         memset(rows, 0, sizeof *rows);
         rows->weight_row = -1;
         rows->count = ucad_hatch_row_count(shell ? shell->hatch_open : 0);
+        return rows->count;
+    }
+    if (kind == UCAD_CARD_SETTINGS) {
+        memset(rows, 0, sizeof *rows);
+        rows->weight_row = -1;
+        rows->count = ucad_settings_row_count(shell ? shell->settings_open : 0);
         return rows->count;
     }
     if (kind == UCAD_CARD_LAYERS) {
@@ -1580,6 +1597,41 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
                             hit->part = kind;
                         } else if (field && point_in(x, y, boxes.box_x, ry, boxes.box_w, boxes.row_h)) {
                             hit->part = kind;
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
+        if (card->kind == UCAD_CARD_SETTINGS && shell) {
+            float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
+            UcadUnitsBoxes boxes;
+            ucad_settings_boxes(scale, card->x, &boxes);
+            if (boxes.row_h > 0.0f && y >= card->y + boxes.pad && x >= card->x && x < card->x + card->w) {
+                int index = (int)((y - (card->y + boxes.pad)) / boxes.row_h);
+                int count = ucad_settings_row_count(shell->settings_open);
+                if (index >= 0 && index < count) {
+                    float ry = card->y + boxes.pad + (float)index * boxes.row_h;
+                    if (ry + boxes.row_h > view_top && ry < view_bot) {
+                        int kind = ucad_settings_row_kind(shell->settings_open, index);
+                        hit->action = UCAD_PANEL_SETTINGS;
+                        hit->card = i;
+                        hit->row = index;
+                        if (kind == UCAD_SETTINGS_APPEAR) {
+                            hit->part = kind;
+                        } else if (kind == UCAD_SETTINGS_GRID || kind == UCAD_SETTINGS_MENU) {
+                            float box_y = ry + boxes.text_h - boxes.value_h - 2.0f * scale;
+                            if (box_y < ry) {
+                                box_y = ry;
+                            }
+                            int current = kind == UCAD_SETTINGS_GRID ? shell->grid_intensity : shell->menu_opacity;
+                            UcadSliderGeom slider;
+                            ucad_slider_geom(boxes.box_x, box_y, boxes.box_w, boxes.box_h, scale, boxes.value_scale,
+                                             current, kind == UCAD_SETTINGS_MENU, &slider);
+                            if (x >= slider.x && x < slider.x + slider.w) {
+                                hit->part = kind;
+                                hit->value = ucad_slider_value_at(&slider, x);
+                            }
                         }
                         return 1;
                     }
@@ -2631,6 +2683,7 @@ void ucad_panel_collapse(UcadShell *shell)
     shell->hatch_menu = 0;
     shell->hatch_edit = 0;
     shell->hatch_scroll = 0;
+    shell->settings_drag = 0;
 }
 
 void ucad_panel_close_card(UcadShell *shell, int index)
@@ -2654,6 +2707,9 @@ void ucad_panel_close_card(UcadShell *shell, int index)
         shell->hatch_menu = 0;
         shell->hatch_edit = 0;
         shell->hatch_scroll = 0;
+    }
+    if (kind == UCAD_CARD_SETTINGS) {
+        shell->settings_drag = 0;
     }
     shell->card_count--;
     if (shell->card_count <= 0) {
@@ -2898,6 +2954,7 @@ static const char *k_commands[] = {
     "rectangle",
     "save",
     "sens",
+    "settings",
     "smooth",
     "snap",
     "trackpad",
@@ -6658,6 +6715,11 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     if (strcmp(argv[0], "units") == 0) {
         ucad_shell_show_units(shell);
         snprintf(shell->status, sizeof shell->status, "Drawing Units");
+        return;
+    }
+    if (strcmp(argv[0], "settings") == 0) {
+        ucad_shell_show_settings(shell);
+        snprintf(shell->status, sizeof shell->status, "Global settings");
         return;
     }
     if (strcmp(argv[0], "hatch") == 0) {

@@ -8860,6 +8860,366 @@ static void test_hatch(void)
     ucad_drawing_free(&drawing);
 }
 
+static int count_rgb_lines(const UcadFrame *frame, unsigned rgb, int before_chrome)
+{
+    int n = 0;
+    int limit = frame->line_count;
+    if (before_chrome && frame->chrome_line >= 0 && frame->chrome_line < limit) {
+        limit = frame->chrome_line;
+    }
+    for (int i = 0; i < limit; i++) {
+        if (same_rgb(frame->lines[i].color, rgb)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void test_settings(void)
+{
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    expect(shell.grid_intensity == 100 && shell.menu_opacity == 95 &&
+               (shell.settings_open & UCAD_SETTINGS_OPEN_APPEAR) != 0,
+           "grid intensity is 100 and dropdowns are 95 percent solid");
+    expect(ucad_settings_row_count(shell.settings_open) == 4, "appearance starts open with both sliders");
+    expect(ucad_settings_row_kind(shell.settings_open, 1) == UCAD_SETTINGS_APPEAR, "appearance is the section");
+    expect(ucad_settings_row_kind(shell.settings_open, 2) == UCAD_SETTINGS_GRID, "grid intensity is the first slider");
+    expect(ucad_settings_row_kind(shell.settings_open, 3) == UCAD_SETTINGS_MENU,
+           "dropdown transparency is the second slider");
+    expect(ucad_settings_row_count(0) == 2, "a folded appearance leaves the title and the section");
+
+    UcadView view;
+    UcadTuning tune;
+    UcadDrawing drawing;
+    ucad_view_init(&view, 16.0);
+    ucad_tuning_default(&tune);
+    ucad_drawing_init(&drawing);
+    drawing.modified = 0;
+    char ghost[80];
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ave <->: ") == 0, "s still completes to save");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'e');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ns <0.0025>: ") == 0, "se still completes to sens");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'n');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ap <off>: ") == 0, "sn still completes to snap");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'm');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strncmp(ghost, "ooth", 4) == 0, "sm still completes to smooth");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'e');
+    ucad_shell_text(&shell, 't');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tings") == 0, "set completes to settings");
+
+    submit_text(&shell, &view, &tune, &drawing, "settings now");
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_SETTINGS &&
+               strcmp(shell.status, "Global settings") == 0,
+           "settings opens the global settings card");
+    expect(!drawing.modified, "opening settings leaves the drawing unchanged");
+
+    UcadLayout layout;
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    UcadPanelGeom geom;
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.ncard == 1 && geom.cards[0].kind == UCAD_CARD_SETTINGS, "the settings card is in the column");
+    UcadUnitsBoxes boxes;
+    ucad_settings_boxes(1.0f, geom.cards[0].x, &boxes);
+    UcadUnitsBoxes hatch_boxes;
+    UcadUnitsBoxes unit_boxes;
+    ucad_hatch_boxes(1.0f, geom.cards[0].x, &hatch_boxes);
+    ucad_units_boxes(1.0f, geom.cards[0].x, &unit_boxes);
+    float field_w = hatch_boxes.box_w > unit_boxes.box_w ? hatch_boxes.box_w : unit_boxes.box_w;
+    expect(fabsf(boxes.box_w - field_w) < 0.01f, "the slider column matches a dropdown field");
+    expect(fabsf(boxes.value_scale - (boxes.text_scale - 1.0f / 6.0f)) < 0.001f,
+           "the slider readout is one point smaller");
+    float grid_y = geom.cards[0].y + boxes.pad + 2.0f * boxes.row_h;
+    float menu_row = grid_y + boxes.row_h;
+    float grid_box_y = grid_y + boxes.text_h - boxes.value_h - 2.0f;
+    if (grid_box_y < grid_y) {
+        grid_box_y = grid_y;
+    }
+    float menu_box_y = menu_row + boxes.text_h - boxes.value_h - 2.0f;
+    if (menu_box_y < menu_row) {
+        menu_box_y = menu_row;
+    }
+    UcadSliderGeom grid_slider;
+    UcadSliderGeom menu_slider;
+    ucad_slider_geom(boxes.box_x, grid_box_y, boxes.box_w, boxes.box_h, 1.0f, boxes.value_scale, 100, 0, &grid_slider);
+    ucad_slider_geom(boxes.box_x, menu_box_y, boxes.box_w, boxes.box_h, 1.0f, boxes.value_scale, 95, 1, &menu_slider);
+    expect(strcmp(grid_slider.text, "100") == 0 && strcmp(menu_slider.text, "95%") == 0,
+           "the readouts are 100 and 95%");
+    expect(fabsf(grid_slider.x - boxes.box_x) < 0.01f &&
+               fabsf(grid_slider.w + grid_slider.gap + grid_slider.reserved - boxes.box_w) < 0.05f,
+           "the slider and its readout fill the value field");
+    expect(fabsf(menu_slider.w + menu_slider.gap + menu_slider.reserved - boxes.box_w) < 0.05f &&
+               fabsf(menu_slider.value_x + ucad_text_width(menu_slider.text, boxes.value_scale) -
+                     (boxes.box_x + boxes.box_w)) < 0.05f,
+           "the percent readout ends on the field");
+    expect(fabsf(grid_slider.knob_x - (grid_slider.zero_x + grid_slider.span)) < 0.05f,
+           "100 keeps the knob at the right end");
+    UcadSliderGeom off_slider;
+    ucad_slider_geom(boxes.box_x, grid_box_y, boxes.box_w, boxes.box_h, 1.0f, boxes.value_scale, 0, 0, &off_slider);
+    expect(fabsf(off_slider.knob_x - off_slider.zero_x) < 0.05f, "0 keeps the knob at the left end");
+
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "settings card jobs");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        int gray = 0;
+        int black = 0;
+        int white = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            int on_grid = rect.y + rect.h > grid_slider.y - 0.5f && rect.y < grid_slider.y + grid_slider.h + 0.5f &&
+                          rect.x < grid_slider.x + grid_slider.w && rect.x + rect.w > grid_slider.x;
+            if (!on_grid) {
+                continue;
+            }
+            if (same_rgb(rect.color, 0x3A3A3A)) {
+                gray++;
+            }
+            if (same_rgb(rect.color, 0x000000)) {
+                black++;
+            }
+        }
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            if (!same_rgb(tri.color, 0xFFFFFF)) {
+                continue;
+            }
+            float xs[3] = {tri.x0, tri.x1, tri.x2};
+            float ys[3] = {tri.y0, tri.y1, tri.y2};
+            for (int v = 0; v < 3; v++) {
+                if (fabsf(xs[v] - grid_slider.knob_x) <= grid_slider.knob_r + 0.5f &&
+                    fabsf(ys[v] - grid_slider.knob_y) <= grid_slider.knob_r + 0.5f) {
+                    white++;
+                }
+            }
+        }
+        expect(gray > 0 && black > 0 && white > 0, "the grid slider is a gray and black pill with a white knob");
+        int value_glyphs = 0;
+        float value_h = 0.0f;
+        float name_h = 0.0f;
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            if (same_rgb(glyph.color, 0x8A8A8A) && glyph.x >= menu_slider.value_x - 1.0f &&
+                glyph.x <= boxes.box_x + boxes.box_w + 1.0f) {
+                value_glyphs++;
+                if (glyph.h > value_h) {
+                    value_h = glyph.h;
+                }
+            }
+            if (same_rgb(glyph.color, 0xCCCCCC) && glyph.x >= geom.cards[0].x && glyph.x < boxes.box_x &&
+                glyph.h > name_h) {
+                name_h = glyph.h;
+            }
+        }
+        expect(value_glyphs > 0 && name_h > value_h && value_h > 0.0f, "the readout is dark gray and one point smaller");
+        int outline = 0;
+        for (int i = frame.chrome_line; i < frame.line_count; i++) {
+            UcadLine line = frame.lines[i];
+            if (!same_rgb(line.color, 0x6A6A6A) || fabsf(line.y0 - line.y1) > 0.6f) {
+                continue;
+            }
+            float x0 = line.x0 < line.x1 ? line.x0 : line.x1;
+            float x1 = line.x0 > line.x1 ? line.x0 : line.x1;
+            if (x0 >= boxes.box_x - 1.0f && x1 <= boxes.box_x + boxes.box_w + 1.0f && x1 - x0 > boxes.box_w * 0.8f) {
+                outline++;
+            }
+        }
+        expect(outline == 0, "a slider has no value-box outline");
+
+        ucad_frame_reset(&frame);
+        UcadLayout grid_layout;
+        ucad_layout_build(&grid_layout, 1000.0f, 800.0f, 1.0f, 0, 0.0f);
+        ucad_scene_build(&frame, jobs, &view, &grid_layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        expect(count_rgb_lines(&frame, 0x454545, 1) > 0 && count_rgb_lines(&frame, 0x2C2C2C, 1) > 0,
+               "full intensity draws the major and minor grid");
+        shell.grid_intensity = 0;
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &grid_layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        expect(count_rgb_lines(&frame, 0x454545, 1) == 0 && count_rgb_lines(&frame, 0x2C2C2C, 1) == 0,
+               "zero intensity turns the grid off");
+        shell.grid_intensity = 50;
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &grid_layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        expect(count_rgb_lines(&frame, 0x313131, 1) > 0 && count_rgb_lines(&frame, 0x252525, 1) > 0 &&
+                   count_rgb_lines(&frame, 0x454545, 1) == 0,
+               "half intensity fades both grid colors toward the paper");
+        shell.grid_intensity = 100;
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+
+    UcadPanelHit hit;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, grid_slider.zero_x, grid_y + 2.0f, &hit) &&
+               hit.part == UCAD_SETTINGS_GRID && hit.value == 0,
+           "the left end of the grid slider is 0");
+    ucad_settings_click(&shell, &hit);
+    expect(shell.grid_intensity == 0 && shell.settings_drag == UCAD_SETTINGS_GRID, "a click moves grid intensity");
+    ucad_settings_drag(&shell, &layout, &drawing, grid_slider.zero_x + grid_slider.span);
+    expect(shell.grid_intensity == 100, "dragging the knob returns grid intensity to 100");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, menu_slider.zero_x + menu_slider.span * 0.5f, menu_row + 2.0f,
+                          &hit) &&
+               hit.part == UCAD_SETTINGS_MENU && hit.value == 50,
+           "the middle of the transparency slider is 50");
+    ucad_settings_click(&shell, &hit);
+    expect(shell.menu_opacity == 50 && !drawing.modified, "dropdown transparency does not change the drawing");
+    shell.settings_drag = 0;
+    float appear_y = geom.cards[0].y + boxes.pad + boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, appear_y + 2.0f, &hit) &&
+               hit.part == UCAD_SETTINGS_APPEAR,
+           "the appearance header is a hit");
+    ucad_settings_click(&shell, &hit);
+    expect(ucad_settings_row_count(shell.settings_open) == 2, "appearance folds");
+    ucad_settings_click(&shell, &hit);
+    expect(ucad_settings_row_count(shell.settings_open) == 4, "appearance opens again");
+
+    shell.menu_opacity = 40;
+    ucad_shell_show_units(&shell);
+    shell.units_open = UCAD_UNITS_OPEN_LENGTH;
+    shell.units_menu = UCAD_UNITS_MENU_LTYPE;
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.units_menu, "the units list is open for the opacity check");
+    memset(&frame, 0, sizeof frame);
+    jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "dropdown opacity jobs");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        int veil = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x1E1E1E) && rect.color.a > 0.39f && rect.color.a < 0.41f &&
+                rect.x >= geom.menu_x - 1.0f && rect.y >= geom.menu_y - 1.0f) {
+                veil++;
+            }
+        }
+        int veil_late = 0;
+        int behind = 0;
+        int list_text = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x1E1E1E) && rect.color.a > 0.39f && rect.color.a < 0.41f &&
+                rect.x >= geom.menu_x - 1.0f && rect.y >= geom.menu_y - 1.0f && i >= frame.overlay_rect) {
+                veil_late++;
+            }
+        }
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            float gx1 = glyph.x + glyph.w;
+            float gy1 = glyph.y + glyph.h;
+            int hit = gx1 > geom.menu_x && glyph.x < geom.menu_x + geom.menu_w && gy1 > geom.menu_y &&
+                      glyph.y < geom.menu_y + geom.menu_h;
+            if (!hit) {
+                continue;
+            }
+            if (i < frame.overlay_glyph) {
+                behind++;
+            } else {
+                list_text++;
+            }
+        }
+        expect(veil > 0 && veil_late > 0 && frame.overlay_glyph > 0 && behind > 0 && list_text > 0,
+               "dropdown transparency 40 draws the list over the rows behind it");
+        shell.menu_opacity = 95;
+        shell.units_menu = 0;
+        ucad_shell_show_hatch(&shell);
+        shell.hatch_open = UCAD_HATCH_OPEN_BEHAVE;
+        shell.hatch_menu = UCAD_HATCH_MENU_ORDER;
+        ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+        ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        veil = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x1E1E1E) && rect.color.a > 0.90f && rect.color.a < 1.0f) {
+                veil++;
+            }
+        }
+        expect(veil > 0 && geom.units_menu, "the hatch list uses the same 95 percent solidity");
+        shell.menu_opacity = 40;
+        shell.hatch_menu = 0;
+        shell.units_menu = 0;
+        ucad_shell_show_layers(&shell, &drawing);
+        shell.palette_on = 1;
+        shell.palette_layer = 0;
+        ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+        ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        int palette_fill = 0;
+        int palette_header = 0;
+        int solid_chip = 0;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (i < frame.overlay_rect) {
+                continue;
+            }
+            if (same_rgb(rect.color, 0x1E1E1E) && rect.color.a > 0.39f && rect.color.a < 0.41f &&
+                fabsf(rect.x - geom.pal_x) < 1.0f && fabsf(rect.y - geom.pal_y) < 1.0f) {
+                palette_fill++;
+            }
+            if (same_rgb(rect.color, 0x333333) && rect.color.a > 0.39f && rect.color.a < 0.41f &&
+                fabsf(rect.x - geom.pal_x) < 1.0f && fabsf(rect.y - geom.pal_y) < 1.0f) {
+                palette_header++;
+            }
+            if (rect.color.a > 0.99f && rect.x >= geom.pal_x && rect.y >= geom.pal_grid_y &&
+                rect.x + rect.w <= geom.pal_x + geom.pal_w + 1.0f) {
+                solid_chip++;
+            }
+        }
+        expect(geom.palette && frame.overlay_rect >= 0 && geom.pal_x < layout.panel.x && palette_fill > 0 &&
+                   palette_header > 0 && solid_chip > 0,
+               "dropdown transparency 40 draws the color list over the drawing");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "settings") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list settings");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "settings");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && shell.card_count == 0 &&
+               strcmp(shell.status, "Point or option keyword required.") == 0,
+           "settings during line stays a point");
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_shell_show_units(&shell);
+    ucad_shell_show_hatch(&shell);
+    ucad_shell_show_settings(&shell);
+    expect(shell.card_count == 4, "a fifth card waits until the column has room");
+    int saw_settings = 0;
+    for (int i = 0; i < shell.card_count; i++) {
+        if (shell.cards[i] == UCAD_CARD_SETTINGS) {
+            saw_settings = 1;
+        }
+    }
+    expect(!saw_settings, "settings does not replace a card that is already open");
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -8880,6 +9240,7 @@ int ucad_self_test(void)
     test_line_labels();
     test_units();
     test_hatch();
+    test_settings();
     test_circles();
     test_select();
     test_circle_select();

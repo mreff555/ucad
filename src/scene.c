@@ -33,6 +33,10 @@ void ucad_frame_reset(UcadFrame *frame)
     frame->mask_span_count = 0;
     frame->chrome_line = 0;
     frame->chrome_tri = 0;
+    frame->overlay_rect = -1;
+    frame->overlay_line = -1;
+    frame->overlay_tri = -1;
+    frame->overlay_glyph = -1;
 }
 
 void ucad_frame_free(UcadFrame *frame)
@@ -268,10 +272,27 @@ static int reserve_lines(UcadFrame *frame, int count)
     return base;
 }
 
-static void build_grid(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
-                       UcadViewport viewport, const UcadTuning *tune)
+static UcadColor grid_shade(unsigned full, int intensity)
 {
-    if (viewport.w < 2.0f || viewport.h < 2.0f || view->pixels_per_unit <= 0.0) {
+    if (intensity < 0) {
+        intensity = 0;
+    }
+    if (intensity > 100) {
+        intensity = 100;
+    }
+    int fr = (int)((full >> 16) & 255);
+    int fg = (int)((full >> 8) & 255);
+    int fb = (int)(full & 255);
+    int r = 0x1E + (fr - 0x1E) * intensity / 100;
+    int g = 0x1E + (fg - 0x1E) * intensity / 100;
+    int b = 0x1E + (fb - 0x1E) * intensity / 100;
+    return hex(((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)b);
+}
+
+static void build_grid(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
+                       UcadViewport viewport, const UcadTuning *tune, int intensity)
+{
+    if (intensity <= 0 || viewport.w < 2.0f || viewport.h < 2.0f || view->pixels_per_unit <= 0.0) {
         return;
     }
     double minor = nice_step(tune->grid_minor_px / view->pixels_per_unit);
@@ -310,8 +331,8 @@ static void build_grid(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
     grid.viewport = viewport;
     grid.step = minor;
     grid.major = minor * 10.0;
-    grid.minor_color = hex(0x2C2C2C);
-    grid.major_color = hex(0x454545);
+    grid.minor_color = grid_shade(0x2C2C2C, intensity);
+    grid.major_color = grid_shade(0x454545, intensity);
     grid.vertical = 1;
     grid.origin = vx0;
     grid.lines = frame->lines + base;
@@ -470,6 +491,8 @@ static void draw_icon(UcadFrame *frame, int index, float x, float y, float size,
 
 static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
                        const UcadDrawing *drawing, float text_scale, float text_h);
+static void draw_dropdowns(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
+                           const UcadDrawing *drawing, float scale);
 static void stroke_round_rect(UcadFrame *frame, float x, float y, float w, float h, float radius,
                               UcadColor color);
 static void fill_dot(UcadFrame *frame, float cx, float cy, float radius, UcadColor color);
@@ -673,6 +696,7 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         fill_dot(frame, dot_x, dot_y, dot_r, dots);
         fill_dot(frame, dot_x, dot_y + dot_space, dot_r, dots);
     }
+    draw_dropdowns(frame, layout, shell, drawing, scale);
 }
 
 static void fill_tri(UcadFrame *frame, float x0, float y0, float x1, float y1, float x2, float y2, UcadColor color)
@@ -1039,6 +1063,18 @@ static void draw_layer_card(UcadFrame *frame, const UcadCardGeom *card, const Uc
     }
 }
 
+static float dropdown_alpha(const UcadShell *shell)
+{
+    int opacity = shell ? shell->menu_opacity : 95;
+    if (opacity < 0) {
+        opacity = 0;
+    }
+    if (opacity > 100) {
+        opacity = 100;
+    }
+    return (float)opacity / 100.0f;
+}
+
 static void draw_palette(UcadFrame *frame, const UcadPanelGeom *geom, const UcadShell *shell,
                          const UcadDrawing *drawing, float scale)
 {
@@ -1051,6 +1087,8 @@ static void draw_palette(UcadFrame *frame, const UcadPanelGeom *geom, const Ucad
     }
     UcadColor paper = hex(0x1E1E1E);
     UcadColor header = hex(0x333333);
+    paper.a = dropdown_alpha(shell);
+    header.a = paper.a;
     UcadColor outline = hex(0x4A4A4A);
     UcadColor title = hex(0x9CDCFF);
     UcadColor mark = hex(0x454545);
@@ -1273,7 +1311,7 @@ static void draw_units_menu(UcadFrame *frame, const UcadPanelGeom *geom, const U
         radius = 2.0f;
     }
     UcadColor veil = hex(0x1E1E1E);
-    veil.a = 0.95f;
+    veil.a = dropdown_alpha(shell);
     UcadColor outline = hex(0x6A6A6A);
     UcadColor text_fg = hex(0xCCCCCC);
     UcadColor accent = hex(0x007ACC);
@@ -1369,6 +1407,38 @@ static void draw_switch(UcadFrame *frame, const UcadSwitchGeom *sw)
     fill_dot(frame, sw->x + radius, cy, radius, track);
     fill_dot(frame, sw->x + sw->w - radius, cy, radius, track);
     fill_dot(frame, sw->knob_x, sw->knob_y, sw->knob_r, hex(sw->knob));
+}
+
+static void draw_slider(UcadFrame *frame, const UcadSliderGeom *slider)
+{
+    if (!frame || !slider || slider->w <= 0.0f || slider->h <= 0.0f) {
+        return;
+    }
+    float radius = slider->h * 0.5f;
+    if (radius > slider->w * 0.5f) {
+        radius = slider->w * 0.5f;
+    }
+    float cy = slider->y + slider->h * 0.5f;
+    float left = slider->x + radius;
+    float right = slider->x + slider->w - radius;
+    UcadColor off = hex(0x000000);
+    UcadColor on = hex(0x3A3A3A);
+    if (slider->w > 2.0f * radius) {
+        fill(frame, left, slider->y, slider->w - 2.0f * radius, slider->h, off);
+    }
+    fill_dot(frame, left, cy, radius, off);
+    fill_dot(frame, right, cy, radius, off);
+    if (slider->knob_x > left + 0.25f) {
+        fill_dot(frame, left, cy, radius, on);
+        float bar_r = slider->knob_x < right ? slider->knob_x : right;
+        if (bar_r > left) {
+            fill(frame, left, slider->y, bar_r - left, slider->h, on);
+        }
+    }
+    if (slider->knob_x >= right - 0.25f) {
+        fill_dot(frame, right, cy, radius, on);
+    }
+    fill_dot(frame, slider->knob_x, slider->knob_y, slider->knob_r, hex(0xFFFFFF));
 }
 
 static void draw_hatch_card(UcadFrame *frame, const UcadCardGeom *card, const UcadShell *shell,
@@ -1499,7 +1569,7 @@ static void draw_hatch_menu(UcadFrame *frame, const UcadPanelGeom *geom, const U
         radius = 2.0f;
     }
     UcadColor veil = hex(0x1E1E1E);
-    veil.a = 0.95f;
+    veil.a = dropdown_alpha(shell);
     UcadColor outline = hex(0x6A6A6A);
     UcadColor text_fg = hex(0xCCCCCC);
     UcadColor accent = hex(0x007ACC);
@@ -1543,6 +1613,74 @@ static void draw_hatch_menu(UcadFrame *frame, const UcadPanelGeom *geom, const U
                  geom->menu_x + geom->menu_w - 4.0f * scale, geom->menu_y + geom->menu_h);
     }
     stroke_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, outline);
+}
+
+static const char *settings_row_label(int kind)
+{
+    if (kind == UCAD_SETTINGS_APPEAR) {
+        return "Appearance";
+    }
+    if (kind == UCAD_SETTINGS_GRID) {
+        return "Grid intensity";
+    }
+    if (kind == UCAD_SETTINGS_MENU) {
+        return "Dropdown transparency";
+    }
+    return "";
+}
+
+static void draw_settings_card(UcadFrame *frame, const UcadCardGeom *card, const UcadShell *shell, float scale,
+                               float view_top, float view_bot)
+{
+    if (!frame || !card || !shell) {
+        return;
+    }
+    UcadUnitsBoxes boxes;
+    ucad_settings_boxes(scale, card->x, &boxes);
+    UcadColor title_color = hex(0x9CDCFF);
+    UcadColor name_color = hex(0xCCCCCC);
+    UcadColor value_color = hex(0x8A8A8A);
+    UcadColor twistie = hex(0xC5C5C5);
+    int count = ucad_settings_row_count(shell->settings_open);
+    for (int r = 0; r < count; r++) {
+        float ry = card->y + boxes.pad + (float)r * boxes.row_h;
+        if (ry + boxes.text_h <= view_top || ry >= view_bot) {
+            continue;
+        }
+        float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - boxes.pad;
+        int kind = ucad_settings_row_kind(shell->settings_open, r);
+        if (r == 0) {
+            text_box_bold(frame, card->x + boxes.pad, ry, boxes.text_scale, title_color, "Global settings",
+                          card->x + 2.0f, view_top, right, view_bot);
+            continue;
+        }
+        float text_x = card->x + boxes.pad;
+        if (kind == UCAD_SETTINGS_APPEAR) {
+            if (ry >= view_top && ry + boxes.text_h <= view_bot) {
+                draw_twistie(frame, text_x, ry, boxes.text_h, twistie, (shell->settings_open & UCAD_SETTINGS_OPEN_APPEAR) != 0);
+            }
+            text_x += boxes.indent;
+            text_box(frame, text_x, ry, boxes.text_scale, name_color, settings_row_label(kind), card->x + 2.0f,
+                     view_top, right, view_bot);
+            continue;
+        }
+        text_x += boxes.indent;
+        char label[40];
+        snprintf(label, sizeof label, "%s: ", settings_row_label(kind));
+        text_box(frame, text_x, ry, boxes.text_scale, name_color, label, card->x + 2.0f, view_top, boxes.box_x,
+                 view_bot);
+        float box_y = ry + boxes.text_h - boxes.value_h - 2.0f * scale;
+        if (box_y < ry) {
+            box_y = ry;
+        }
+        int value = kind == UCAD_SETTINGS_GRID ? shell->grid_intensity : shell->menu_opacity;
+        UcadSliderGeom slider;
+        ucad_slider_geom(boxes.box_x, box_y, boxes.box_w, boxes.box_h, scale, boxes.value_scale, value,
+                         kind == UCAD_SETTINGS_MENU, &slider);
+        draw_slider(frame, &slider);
+        text_box(frame, slider.value_x, slider.value_y, boxes.value_scale, value_color, slider.text, boxes.box_x,
+                 view_top, boxes.box_x + boxes.box_w + 1.0f, view_bot);
+    }
 }
 
 static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
@@ -1599,6 +1737,10 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         }
         if (card->kind == UCAD_CARD_HATCH) {
             draw_hatch_card(frame, card, shell, drawing, scale, view_top, view_bot);
+            continue;
+        }
+        if (card->kind == UCAD_CARD_SETTINGS) {
+            draw_settings_card(frame, card, shell, scale, view_top, view_bot);
             continue;
         }
         if (card->kind != UCAD_CARD_STYLE || !shell) {
@@ -1687,6 +1829,25 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         }
         float thumb_y = view_top + t * (view_h - thumb_h);
         fill(frame, gutter_x + 2.0f * scale, thumb_y, geom.gutter - 4.0f * scale, thumb_h, thumb);
+    }
+}
+
+/* The list fill is the same paper as the card. Drawn with the other rectangles,
+   it sits under the card text and every solidity looks the same. These lists are
+   recorded after the rest of the shell and submitted after those glyphs. */
+static void draw_dropdowns(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
+                           const UcadDrawing *drawing, float scale)
+{
+    UcadPanelGeom geom;
+    ucad_panel_geometry(shell, layout, drawing, &geom);
+    if (!geom.palette && !geom.units_menu) {
+        return;
+    }
+    if (frame) {
+        frame->overlay_rect = frame->rect_count;
+        frame->overlay_line = frame->line_count;
+        frame->overlay_tri = frame->tri_count;
+        frame->overlay_glyph = frame->glyph_count;
     }
     draw_palette(frame, &geom, shell, drawing, scale);
     if (shell && shell->hatch_menu) {
@@ -1998,7 +2159,25 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
                       int cursor_inside, double fps, const char *backend,
                       const UcadDrawing *drawing)
 {
-    build_grid(frame, jobs, view, layout->viewport, tune);
+    if (frame) {
+        frame->overlay_rect = -1;
+        frame->overlay_line = -1;
+        frame->overlay_tri = -1;
+        frame->overlay_glyph = -1;
+    }
+    int intensity = 100;
+    if (shell) {
+        intensity = shell->grid_intensity;
+    }
+    if (intensity < 0) {
+        intensity = 0;
+    }
+    if (intensity > 100) {
+        intensity = 100;
+    }
+    if (intensity > 0) {
+        build_grid(frame, jobs, view, layout->viewport, tune, intensity);
+    }
     {
         UcadViewport viewport = layout->viewport;
         double origin_x = 0.0;
