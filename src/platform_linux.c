@@ -108,6 +108,15 @@ static int key_of(KeySym sym)
         return UCAD_KEY_SPACE;
     case XK_Tab:
         return UCAD_KEY_TAB;
+    case XK_Delete:
+    case XK_KP_Delete:
+        return UCAD_KEY_DELETE;
+    case XK_Up:
+    case XK_KP_Up:
+        return UCAD_KEY_UP;
+    case XK_Down:
+    case XK_KP_Down:
+        return UCAD_KEY_DOWN;
     default:
         return UCAD_KEY_NONE;
     }

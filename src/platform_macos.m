@@ -73,6 +73,12 @@ static int key_of(unsigned short code)
         return UCAD_KEY_SPACE;
     case 48:
         return UCAD_KEY_TAB;
+    case 117:
+        return UCAD_KEY_DELETE;
+    case 126:
+        return UCAD_KEY_UP;
+    case 125:
+        return UCAD_KEY_DOWN;
     default:
         return UCAD_KEY_NONE;
     }

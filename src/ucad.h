@@ -94,8 +94,14 @@ typedef enum UcadKey {
     UCAD_KEY_LEFT,
     UCAD_KEY_RIGHT,
     UCAD_KEY_SPACE,
-    UCAD_KEY_TAB
+    UCAD_KEY_TAB,
+    UCAD_KEY_DELETE,
+    UCAD_KEY_UP,
+    UCAD_KEY_DOWN
 } UcadKey;
+
+/* Command lines kept for Up and Down. A settings panel can keep fewer. */
+enum { UCAD_HISTORY_MAX = 100 };
 
 typedef enum UcadEventKind {
     UCAD_EVENT_CLOSE = 1,
@@ -191,7 +197,55 @@ int ucad_text_glyphs(UcadGlyph *out, int cap, float x, float y, float scale,
 enum {
     UCAD_DRAW_NONE = 0,
     UCAD_DRAW_LINE = 1,
-    UCAD_DRAW_RECT = 2
+    UCAD_DRAW_RECT = 2,
+    UCAD_DRAW_CIRCLE = 3
+};
+
+/* Pick-first commands. 0 is idle selection. Join asks for lines. Break asks for one line, then two points.
+   Explode asks for polylines when none are already selected. Fillet asks for two lines, or one polyline.
+   The first fillet line is highlighted until the second object is chosen. Move asks for objects, then a
+   base point and a second point. Erase asks for objects when none are selected, then removes them.
+   Trim asks for cutting edges, then the part of a line, straight polyline, or circle to remove.
+   Hatch asks for an internal point, or for closed objects to fill. Copy asks for a base point,
+   then a second point, and stays for more copies. Mirror asks for two points on the mirror line,
+   then whether to erase the source. */
+enum {
+    UCAD_PICK_NONE = 0,
+    UCAD_PICK_JOIN = 1,
+    UCAD_PICK_BREAK_OBJECT = 2,
+    UCAD_PICK_BREAK_FIRST = 3,
+    UCAD_PICK_BREAK_SECOND = 4,
+    UCAD_PICK_EXPLODE = 5,
+    UCAD_PICK_FILLET_FIRST = 6,
+    UCAD_PICK_FILLET_SECOND = 7,
+    UCAD_PICK_FILLET_RADIUS = 8,
+    UCAD_PICK_FILLET_TRIM = 9,
+    UCAD_PICK_FILLET_POLY = 10,
+    UCAD_PICK_MOVE = 11,
+    UCAD_PICK_MOVE_BASE = 12,
+    UCAD_PICK_MOVE_SECOND = 13,
+    UCAD_PICK_MOVE_DISP = 14,
+    UCAD_PICK_ERASE = 15,
+    UCAD_PICK_TRIM_EDGES = 16,
+    UCAD_PICK_TRIM_OBJECT = 17,
+    UCAD_PICK_HATCH_POINT = 18,
+    UCAD_PICK_HATCH_OBJS = 19,
+    UCAD_PICK_COPY = 20,
+    UCAD_PICK_COPY_BASE = 21,
+    UCAD_PICK_COPY_SECOND = 22,
+    UCAD_PICK_COPY_DISP = 23,
+    UCAD_PICK_MIRROR = 24,
+    UCAD_PICK_MIRROR_FIRST = 25,
+    UCAD_PICK_MIRROR_SECOND = 26,
+    UCAD_PICK_MIRROR_ERASE = 27
+};
+
+enum {
+    UCAD_CIRCLE_CENTER = 0,
+    UCAD_CIRCLE_DIAMETER = 1,
+    UCAD_CIRCLE_2P = 2,
+    UCAD_CIRCLE_3P = 3,
+    UCAD_CIRCLE_TTR = 4
 };
 
 enum {
@@ -215,12 +269,18 @@ typedef struct UcadShell {
     int command_len;
     int caret;
     char status[320];
-    /* Active LINE or RECT. Segments already accepted stay on Escape. */
+    /* Active LINE, RECT, or CIRCLE. Segments already accepted stay on Escape. */
     int draw_mode;
     int draw_points;
     int draw_anchor;
     double draw_x0, draw_y0;
     double draw_x, draw_y;
+    /* CIRCLE. circle_kind is center, diameter, 2P, 3P, or TTR.
+       circle_radius is the last radius and stays 0 until a circle is drawn.
+       circle_x, circle_y is the extra construction point. */
+    int circle_kind;
+    double circle_radius;
+    double circle_x, circle_y;
     int have_last;
     double last_x, last_y;
     int saved_have_last;
@@ -241,7 +301,7 @@ typedef struct UcadShell {
     int card_count;
     char last_command[512];
     int last_len;
-    /* Documents for close and db. NULL keeps the one drawing passed to submit. */
+    /* Documents for close and bd. NULL keeps the one drawing passed to submit. */
     UcadDocs *docs;
     /* 1 asks Yes/No/Cancel. 2 asks for a path. close_index is the tab. */
     int close_phase;
@@ -274,9 +334,53 @@ typedef struct UcadShell {
     int units_len;
     int units_caret;
     int units_phase;
+    /* Hatch/Fill. hatch_open bits expand a section. hatch_menu is the dropdown.
+       hatch_edit types scale, angle, transparency, or gap tolerance. */
+    int hatch_open;
+    int hatch_menu;
+    int hatch_scroll;
+    int hatch_edit;
+    char hatch_text[32];
+    int hatch_len;
+    int hatch_caret;
+    /* Join, break, move, and fillet. pick_line is the line being broken, or the first fillet line.
+       pick_x, pick_y is the move base or that fillet pick. The sel box is a screen drag. */
+    int pick_phase;
+    int pick_line;
+    double pick_x, pick_y;
+    int sel_down;
+    int sel_dragging;
+    float sel_x0, sel_y0, sel_x1, sel_y1;
+    /* FILLET. fillet_radius survives the command and Escape. fillet_trim is 1 to trim the lines.
+       fillet_undo is the in-command undo list. */
+    double fillet_radius;
+    int fillet_trim;
+    int fillet_multiple;
+    int fillet_back;
+    int fillet_done;
+    void *fillet_undo;
+    /* TRIM. trim_all uses every object as a cutting edge. trim_done is 1 after a trim. */
+    int trim_all;
+    int trim_done;
+    /* COPY. Each node is one batch of copies so Undo can drop the last batch. */
+    void *copy_undo;
+    /* QUIT. quitting walks each modified tab through the save prompt.
+       request_quit asks the window loop to exit. */
+    int quitting;
+    int request_quit;
+    /* Command history. history_limit is how many lines Up and Down keep.
+       history_browse is -1 on the line being typed. */
+    int history_limit;
+    int history_count;
+    int history_browse;
+    char history[UCAD_HISTORY_MAX][512];
+    char history_draft[512];
+    int history_draft_len;
+    int history_draft_caret;
+    int history_draft_open;
 } UcadShell;
 
-enum { UCAD_CARD_STYLE = 1, UCAD_CARD_LAYERS = 2, UCAD_CARD_UNITS = 3 };
+enum { UCAD_CARD_STYLE = 1, UCAD_CARD_LAYERS = 2, UCAD_CARD_UNITS = 3, UCAD_CARD_HATCH = 4 };
 
 enum {
     UCAD_PANEL_NONE = 0,
@@ -285,7 +389,8 @@ enum {
     UCAD_PANEL_CLOSE = 3,
     UCAD_PANEL_LINEWEIGHT = 4,
     UCAD_PANEL_LAYER = 5,
-    UCAD_PANEL_UNITS = 6
+    UCAD_PANEL_UNITS = 6,
+    UCAD_PANEL_HATCH = 7
 };
 
 enum {
@@ -323,6 +428,35 @@ enum {
     UCAD_UNITS_MENU_BASE = 6,
     UCAD_UNITS_MENU_LIGHT = 7
 };
+
+enum {
+    UCAD_HATCH_APPEAR = 1,
+    UCAD_HATCH_BEHAVE = 2,
+    UCAD_HATCH_PATTERN = 3,
+    UCAD_HATCH_SCALE = 4,
+    UCAD_HATCH_ANGLE = 5,
+    UCAD_HATCH_COLOR = 6,
+    UCAD_HATCH_TRANS = 8,
+    UCAD_HATCH_ASSOC = 9,
+    UCAD_HATCH_ISLAND = 10,
+    UCAD_HATCH_ORDER = 11,
+    UCAD_HATCH_GAP = 12,
+    UCAD_HATCH_CHOICE = 13,
+    UCAD_HATCH_DISMISS = 14
+};
+
+enum { UCAD_HATCH_OPEN_APPEAR = 1, UCAD_HATCH_OPEN_BEHAVE = 2 };
+
+enum { UCAD_HATCH_MENU_PATTERN = 1, UCAD_HATCH_MENU_COLOR = 2, UCAD_HATCH_MENU_ORDER = 3 };
+
+/* Short pill. Flat top and bottom, round ends, 2.5 times the knob width, right justified.
+   Off keeps the knob on the left. On keeps it on the right. */
+typedef struct UcadSwitchGeom {
+    float x, y, w, h;
+    float knob_x, knob_y, knob_r;
+    unsigned track;
+    unsigned knob;
+} UcadSwitchGeom;
 
 enum {
     UCAD_LAYER_PICK = 1,
@@ -436,6 +570,8 @@ typedef struct UcadLayout {
 typedef struct UcadDrawing UcadDrawing;
 
 void ucad_shell_init(UcadShell *shell);
+/* Frees the in-command fillet undo list. The radius and trim mode stay. */
+void ucad_shell_drop_fillet(UcadShell *shell);
 /* Logical pixels between chrome windows, snapped to device pixels. */
 float ucad_chrome_gap(float scale);
 void ucad_layout_build(UcadLayout *layout, float width_px, float height_px, float scale,
@@ -452,8 +588,10 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
 void ucad_shell_show_style(UcadShell *shell);
 void ucad_shell_show_layers(UcadShell *shell, const UcadDrawing *drawing);
 void ucad_shell_show_units(UcadShell *shell);
+void ucad_shell_show_hatch(UcadShell *shell);
 void ucad_layer_boxes(float scale, float card_x, UcadLayerBoxes *out);
 void ucad_units_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+void ucad_hatch_boxes(float scale, float card_x, UcadUnitsBoxes *out);
 int ucad_units_row_count(int open_mask);
 int ucad_units_row_kind(int open_mask, int row);
 int ucad_units_menu_for(int kind);
@@ -461,6 +599,10 @@ void ucad_units_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit
 /* 1 when the custom-angle edit or an open dropdown consumed the key or text. */
 int ucad_units_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
 void ucad_units_scroll(UcadShell *shell, double dy);
+void ucad_hatch_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
+/* 1 when a typed hatch field or an open dropdown consumed the key or text. */
+int ucad_hatch_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
+void ucad_hatch_scroll(UcadShell *shell, double dy);
 void ucad_layer_label(const char *name, char *out, size_t out_n);
 int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s);
 int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y);
@@ -476,15 +618,29 @@ void ucad_panel_drag_to(UcadShell *shell, float window_w, float window_h, float 
 void ucad_panel_reveal(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing);
 int ucad_shell_text(UcadShell *shell, unsigned codepoint);
 int ucad_shell_key(UcadShell *shell, int key, int pressed);
+/* Delete. An open command line removes the character at the caret.
+   With the line closed and no command running, this is erase. Returns 1 when the key was used. */
+int ucad_shell_delete(UcadShell *shell, UcadDrawing *drawing);
 /* Pick, drag, or release a line label. Screen coordinates. Drag stays on the line axis. */
 void ucad_shell_label_press(UcadShell *shell, UcadDrawing *drawing, const UcadView *view,
                             UcadViewport viewport, double sx, double sy);
 void ucad_shell_label_drag(UcadShell *shell, UcadDrawing *drawing, const UcadView *view,
                            UcadViewport viewport, double sx, double sy);
 void ucad_shell_label_release(UcadShell *shell);
+/* Idle, join, explode, and move drags. A short release picks one line, or a polyline when idle,
+   exploding, or moving. A longer drag boxes those objects. Break-point and move-point phases take
+   the click as a point. Fillet object phases take the click as a pick and ignore a drag.
+   Screen coordinates. */
+void ucad_shell_select_press(UcadShell *shell, UcadDrawing *drawing, double sx, double sy);
+void ucad_shell_select_move(UcadShell *shell, double sx, double sy);
+void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const UcadView *view,
+                               UcadViewport viewport, double sx, double sy, int shift);
+/* Clear the line selection, then handle Escape. */
+void ucad_shell_escape(UcadShell *shell, UcadDrawing *drawing);
 /*
  * Model space, in AutoCAD's sense. block_owned entities belong to a BLOCK.
- * LINE: (x,y)-(x2,y2). A label is text0, along u3 in [0,1], side u4 in world
+ * LINE: (x,y)-(x2,y2). selected is the pick order, or 0, and is not written.
+ * A label is text0, along u3 in [0,1], side u4 in world
  * units (positive is left of travel), and height u2. Empty text is no label.
  * POINT: (x,y).
  * CIRCLE: center (x,y), radius u0.
@@ -619,6 +775,8 @@ typedef struct UcadEntity {
     int weight;
     double ltscale;
     int style;
+    /* 0, or the order this object was picked. Not written to DXF. */
+    int selected;
 } UcadEntity;
 
 typedef struct UcadLayer {
@@ -688,6 +846,17 @@ struct UcadDrawing {
     double angbase; /* $ANGBASE, radians counterclockwise from east. */
     int angdir; /* $ANGDIR. 1 measures angles clockwise. */
     int lightingunits; /* $LIGHTINGUNITS. 0 generic, 1 foot-candles, 2 lux. */
+    /* Hatch/Fill defaults for this tab. Names are the acad.pat set. */
+    char hatch_pattern[32];
+    double hatch_scale;
+    double hatch_angle; /* Degrees. */
+    int hatch_bg; /* -1 keeps the layer color. 1..255 is the hatch entity ACI. */
+    int hatch_trans; /* 0..90. */
+    int hatch_assoc;
+    int hatch_island;
+    int hatch_order; /* 0 none, 1 back, 2 front, 3 behind boundary, 4 in front of boundary. */
+    double hatch_gap;
+    int sel_seq; /* Next line pick order. Not written. */
     int modified; /* Differs from the last successful save or load. */
     int untitled; /* "Drawing N" while name is empty. 0 is shown as Drawing 1. */
     char name[256];
@@ -728,6 +897,19 @@ void ucad_drawing_fit_view(UcadView *view, const UcadTuning *tune, const UcadDra
 int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
 int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
 int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
+int ucad_drawing_add_circle(UcadDrawing *drawing, double x, double y, double radius);
+/* Fill one closed boundary around a point, or each selected closed boundary.
+   Returns how many hatches were added, or -1 if memory ran out. out_index receives the last one. */
+int ucad_drawing_hatch_point(UcadDrawing *drawing, double x, double y, int *out_index);
+int ucad_drawing_hatch_selected(UcadDrawing *drawing, int *out_index);
+/* Circle through three points. 0 when the points are collinear or a radius is not positive. */
+int ucad_circle_through(double x0, double y0, double x1, double y1, double x2, double y2, double *cx,
+                        double *cy, double *radius);
+/* 1 and the center when a tangent circle exists. 0 when the objects were found and no
+   circle fits. -1 when a pick misses. pad is the world tolerance. 0 still hits a point
+   on the object. Lines, circles, arcs, xlines, rays, and polyline edges are targets. */
+int ucad_circle_tangent(const UcadDrawing *drawing, double x0, double y0, double x1, double y1,
+                        double radius, double pad, double *cx, double *cy);
 int ucad_drawing_pop_line(UcadDrawing *drawing, double *x, double *y);
 /* 1 when the line keeps the label. along is clamped to [0,1]. height <= 0 uses the style or 1.
    side is stored as given, including 0. */
@@ -746,6 +928,83 @@ int ucad_line_label_move(UcadDrawing *drawing, int index, double wx, double wy, 
 /* Last model-space hit, or -1. Hidden and block-owned entities are skipped. pad is world units. */
 int ucad_line_label_at(const UcadDrawing *drawing, double wx, double wy, double pad);
 int ucad_line_at(const UcadDrawing *drawing, double wx, double wy, double pad);
+/* World endpoints of a line, including its extrusion. 0 when the entity is missing. */
+int ucad_line_world(const UcadEntity *entity, double *x0, double *y0, double *x1, double *y1);
+/* World center and radius of a circle, including its extrusion. 0 when it is not a circle
+   or the radius is not positive. */
+int ucad_circle_world(const UcadEntity *entity, double *cx, double *cy, double *radius);
+/* World center, radius, and sweep of an arc, including its extrusion. a0 and a1 are world
+   radians, drawn from a0 toward a1. 0 when it is not an arc or the radius is not positive. */
+int ucad_arc_world(const UcadEntity *entity, double *cx, double *cy, double *radius, double *a0, double *a1);
+/* Selected model lines. Hidden and block-owned lines are not counted. */
+int ucad_selection_count(const UcadDrawing *drawing);
+/* Selected lines, polylines, circles, and arcs. Hidden and block-owned objects are not counted. */
+int ucad_selection_model_count(const UcadDrawing *drawing);
+/* The line index when exactly one line is selected, otherwise -1. */
+int ucad_selection_line(const UcadDrawing *drawing);
+void ucad_selection_clear(UcadDrawing *drawing);
+/* 1 added, 0 removed, -1 missed. Shift toggles. A miss clears only when clear_on_miss is set and Shift is up. */
+int ucad_line_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss);
+/* The same rules as a line click. A polyline edge, a circle stroke, and an arc stroke are targets.
+   The interior of a circle or an arc is empty paper. An arc hit stays on its sweep. */
+int ucad_entity_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss);
+/* Window keeps lines, polylines, circles, and arcs wholly inside. Crossing also keeps a stroke that
+   meets the box. Shift removes. */
+void ucad_lines_select_box(UcadDrawing *drawing, double x0, double y0, double x1, double y1, int crossing,
+                           int shift);
+/* One drawn polyline segment, in order, including the closing edge. 1 is a line, 2 is a bulge arc,
+   and 0 means which is past the end. Arc angles are radians, drawn from a0 toward a1. Width is ignored. */
+int ucad_poly_segment(const UcadDrawing *drawing, int index, int which, int *arc, double *x0, double *y0,
+                      double *x1, double *y1, double *cx, double *cy, double *radius, double *a0, double *a1);
+/* 1 when selected lines became a line or a polyline. 0 when fewer than two can join.
+   -1 on allocation failure. Collinear lines become one line and a gap closes. Lines that
+   meet end to end become one polyline. The result stays selected and keeps the first
+   line's layer and color. */
+int ucad_lines_join(UcadDrawing *drawing);
+/* 1 when the line was split or trimmed. 0 when the points do not change it. -1 on allocation failure.
+   The points are projected onto the segment. A coincident pair splits with no gap. */
+int ucad_line_break(UcadDrawing *drawing, int index, double x0, double y0, double x1, double y1);
+/* 1 when the picked portion was removed. 0 when no cutting edge crosses it.
+   2 when this object cannot be trimmed. -1 on allocation failure.
+   all_edges 0 uses the other selected objects as edges. The picked object is not its own edge.
+   A line is shortened or split. A straight polyline opens around the removed span.
+   A circle becomes an arc: the picked span between cutting edges is removed.
+   An arc shortens to the nearest cutting edges, or becomes two arcs when the pick
+   falls between them. A selected arc cuts where its sweep meets the target. */
+int ucad_entity_trim(UcadDrawing *drawing, int index, double x, double y, int all_edges);
+/* 1 when at least one selected polyline became lines and arcs. 0 when none did. -1 on allocation failure.
+   Width is discarded. The polyline is removed. Objects that cannot explode stay selected. */
+int ucad_entities_explode(UcadDrawing *drawing);
+/* 1 when at least one selected object was removed. 0 when none was.
+   Block-owned objects stay. A removed object's selection is cleared. */
+int ucad_entities_erase(UcadDrawing *drawing);
+/* 1 when at least one selected object can move. 0 when none can. dx and dy are world units.
+   A zero vector leaves the geometry and the modified flag alone. The selection stays.
+   A line label stays on the line. Block-owned objects stay. */
+int ucad_entities_move(UcadDrawing *drawing, double dx, double dy);
+/* How many copies were added, or -1 if memory ran out. 0 when nothing selected can be copied.
+   Each copy is the same object shifted by dx, dy. A zero vector still adds a coincident copy.
+   Originals stay selected. Copies are not selected. out_first is the first new entity. */
+int ucad_entities_copy(UcadDrawing *drawing, double dx, double dy, int *out_first, int *out_count);
+/* How many objects were mirrored, or -1 if memory ran out. 0 when the two points coincide or
+   nothing selected can be mirrored. keep_source leaves the originals and mirrors the copies.
+   Otherwise the selected objects themselves are reflected. */
+int ucad_entities_mirror(UcadDrawing *drawing, double ax, double ay, double bx, double by, int keep_source);
+/* Last model line, polyline edge, circle stroke, or arc stroke within pad, or -1. The interior
+   of a circle or an arc is a miss. An arc misses off its sweep. Does not change the selection. */
+int ucad_entity_at(const UcadDrawing *drawing, double x, double y, double pad);
+/* Closest trim stroke within pad, or -1. An equal distance keeps an unselected object, so a
+   selected cutting edge does not take a click that is also on the outer circle. */
+int ucad_trim_target_at(const UcadDrawing *drawing, double x, double y, double pad);
+/* 1 when the corner was filleted. 2 when that radius leaves the lines unchanged.
+   0 when these objects cannot be filleted. -1 on allocation failure. -2 when the lines are parallel.
+   The picks choose the kept side. radius 0 meets at the intersection. trim 0 leaves the endpoints. */
+int ucad_lines_fillet(UcadDrawing *drawing, int first, int second, double x0, double y0, double x1, double y1,
+                      double radius, int trim);
+/* 1 when a straight polyline gained arcs. 2 when there is nothing to change.
+   0 when it cannot be filleted. -1 on allocation failure. -3 when the radius does not fit.
+   Width is discarded. The polyline stays one object. */
+int ucad_poly_fillet(UcadDrawing *drawing, int index, double radius);
 /* add returns the new index, or -1. remove returns 1, 0 if it is the only layer, -1 if it has objects. */
 int ucad_layer_add(UcadDrawing *drawing);
 int ucad_layer_remove(UcadDrawing *drawing, int index);
@@ -792,12 +1051,33 @@ void ucad_units_choice_text(int menu, int type, int choice, char *out, size_t ou
 int ucad_units_choice_selected(const UcadDrawing *drawing, int menu);
 int ucad_units_apply_choice(UcadDrawing *drawing, int menu, int choice);
 void ucad_units_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+/* Hatch/Fill defaults. The same value does not mark the drawing changed. */
+void ucad_hatch_reset(UcadDrawing *drawing);
+int ucad_hatch_set_pattern(UcadDrawing *drawing, const char *name);
+int ucad_hatch_set_scale(UcadDrawing *drawing, double scale);
+int ucad_hatch_set_angle(UcadDrawing *drawing, double degrees);
+int ucad_hatch_set_bg(UcadDrawing *drawing, int aci);
+int ucad_hatch_set_trans(UcadDrawing *drawing, int value);
+int ucad_hatch_set_assoc(UcadDrawing *drawing, int on);
+int ucad_hatch_set_island(UcadDrawing *drawing, int on);
+int ucad_hatch_set_order(UcadDrawing *drawing, int order);
+int ucad_hatch_set_gap(UcadDrawing *drawing, double gap);
+int ucad_hatch_row_count(int open_mask);
+int ucad_hatch_row_kind(int open_mask, int row);
+int ucad_hatch_menu_for(int kind);
+int ucad_hatch_choice_count(int menu);
+void ucad_hatch_choice_text(int menu, int choice, char *out, size_t out_n);
+int ucad_hatch_choice_selected(const UcadDrawing *drawing, int menu);
+int ucad_hatch_apply_choice(UcadDrawing *drawing, int menu, int choice);
+void ucad_hatch_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+void ucad_switch_geom(float box_x, float box_y, float box_w, float box_h, float scale, int on,
+                      UcadSwitchGeom *out);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
                        double from_x, double from_y, int have_from, double x, double y, UcadSnap *out);
 
 void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float scale,
                        UcadDrawing *drawing, float view_w, float view_h);
-void ucad_shell_pick(UcadShell *shell, UcadDrawing *drawing, double x, double y);
+void ucad_shell_pick(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad);
 void ucad_shell_snap_miss(UcadShell *shell);
 void ucad_shell_completion(const UcadShell *shell, const UcadView *view, const UcadTuning *tune,
                            float scale, const UcadDrawing *drawing, char *out, size_t out_n);

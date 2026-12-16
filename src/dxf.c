@@ -308,6 +308,7 @@ void ucad_drawing_init(UcadDrawing *drawing)
     drawing->dimscale = 1.0;
     drawing->lunits = 2;
     drawing->luprec = 4;
+    ucad_hatch_reset(drawing);
 }
 
 static int units_set_int(UcadDrawing *drawing, int *field, int value, int lo, int hi)
@@ -895,6 +896,683 @@ int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1,
     entity->vert0 = base;
     entity->nvert = 4;
     drawing->modified = 1;
+    return 1;
+}
+
+int ucad_drawing_add_circle(UcadDrawing *drawing, double x, double y, double radius)
+{
+    if (!drawing || !(radius > 0.0) || !isfinite(x) || !isfinite(y) || !isfinite(radius)) {
+        return 0;
+    }
+    UcadEntity *entity = new_model_entity(drawing);
+    if (!entity) {
+        return 0;
+    }
+    entity->kind = UCAD_ENT_CIRCLE;
+    entity->x = x;
+    entity->y = y;
+    entity->u0 = radius;
+    drawing->modified = 1;
+    return 1;
+}
+
+int ucad_circle_through(double x0, double y0, double x1, double y1, double x2, double y2, double *cx,
+                        double *cy, double *radius)
+{
+    double d = 2.0 * (x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1));
+    if (!isfinite(d) || fabs(d) < 1.0e-12) {
+        return 0;
+    }
+    double a2 = x0 * x0 + y0 * y0;
+    double b2 = x1 * x1 + y1 * y1;
+    double c2 = x2 * x2 + y2 * y2;
+    double ux = (a2 * (y1 - y2) + b2 * (y2 - y0) + c2 * (y0 - y1)) / d;
+    double uy = (a2 * (x2 - x1) + b2 * (x0 - x2) + c2 * (x1 - x0)) / d;
+    double rr = hypot(ux - x0, uy - y0);
+    if (!isfinite(ux) || !isfinite(uy) || !(rr > 1.0e-12)) {
+        return 0;
+    }
+    if (cx) {
+        *cx = ux;
+    }
+    if (cy) {
+        *cy = uy;
+    }
+    if (radius) {
+        *radius = rr;
+    }
+    return 1;
+}
+
+static void map_ocs(const UcadEntity *entity, double x, double y, double z, double *ox, double *oy);
+static int poly_kept(const UcadEntity *entity, const UcadVertex *vert);
+static int bulge_info(double x0, double y0, double x1, double y1, double bulge, double *cx, double *cy,
+                      double *radius, double *a0, double *a1);
+static int layer_hidden(const UcadDrawing *drawing, int layer);
+static int poly_span_ok(const UcadDrawing *drawing, const UcadEntity *entity);
+
+enum { TAN_SEG = 1, TAN_XLINE = 2, TAN_RAY = 3, TAN_CIRCLE = 4, TAN_ARC = 5 };
+
+typedef struct TanTarget {
+    int kind;
+    int id;
+    int seg;
+    double x0, y0, x1, y1;
+    double cx, cy, r;
+    double a0, a1;
+    double px, py;
+} TanTarget;
+
+static int sweep_contains(double ang, double a0, double a1)
+{
+    double sweep = a1 - a0;
+    double rel = ang - a0;
+    const double turn = k_pi * 2.0;
+    if (sweep >= 0.0) {
+        while (rel < -1.0e-9) {
+            rel += turn;
+        }
+        while (rel >= turn) {
+            rel -= turn;
+        }
+        return rel <= sweep + 1.0e-6;
+    }
+    while (rel > 1.0e-9) {
+        rel -= turn;
+    }
+    while (rel <= -turn) {
+        rel += turn;
+    }
+    return rel >= sweep - 1.0e-6;
+}
+
+static void world_xy(const UcadEntity *entity, double x, double y, double z, double *ox, double *oy)
+{
+    map_ocs(entity, x, y, z, ox, oy);
+}
+
+static void world_arc_sweep(const UcadEntity *entity, double cx, double cy, double a0, double a1, double *wa0,
+                            double *wa1)
+{
+    double sweep = a1 - a0;
+    double step = a0 + sweep * 0.01;
+    if (fabs(sweep) < 1.0e-8) {
+        step = a0;
+    }
+    double sx = 0.0;
+    double sy = 0.0;
+    double mx = 0.0;
+    double my = 0.0;
+    world_xy(entity, cx + cos(a0), cy + sin(a0), entity->z, &sx, &sy);
+    world_xy(entity, cx + cos(step), cy + sin(step), entity->z, &mx, &my);
+    double wcx = 0.0;
+    double wcy = 0.0;
+    world_xy(entity, cx, cy, entity->z, &wcx, &wcy);
+    *wa0 = atan2(sy - wcy, sx - wcx);
+    double rel = atan2(my - wcy, mx - wcx) - *wa0;
+    while (rel > k_pi) {
+        rel -= k_pi * 2.0;
+    }
+    while (rel < -k_pi) {
+        rel += k_pi * 2.0;
+    }
+    double sign = rel >= 0.0 ? 1.0 : -1.0;
+    *wa1 = *wa0 + sign * fabs(sweep);
+}
+
+static double seg_dist2(double px, double py, double x0, double y0, double x1, double y1, int domain, double *qx,
+                        double *qy)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len2 = dx * dx + dy * dy;
+    double t = 0.0;
+    if (len2 > 0.0) {
+        t = ((px - x0) * dx + (py - y0) * dy) / len2;
+        if (domain == TAN_SEG) {
+            if (t < 0.0) {
+                t = 0.0;
+            }
+            if (t > 1.0) {
+                t = 1.0;
+            }
+        } else if (domain == TAN_RAY && t < 0.0) {
+            t = 0.0;
+        }
+    }
+    *qx = x0 + t * dx;
+    *qy = y0 + t * dy;
+    double ex = px - *qx;
+    double ey = py - *qy;
+    return ex * ex + ey * ey;
+}
+
+static void consider_target(TanTarget *best, double *best_d, const TanTarget *cand, double dist2, double limit2)
+{
+    if (!isfinite(dist2) || dist2 > limit2) {
+        return;
+    }
+    if (*best_d >= 0.0 && dist2 > *best_d) {
+        return;
+    }
+    *best = *cand;
+    *best_d = dist2;
+}
+
+static int nearer_target(const UcadDrawing *drawing, double x, double y, double pad, TanTarget *out)
+{
+    if (!drawing || !isfinite(x) || !isfinite(y)) {
+        return 0;
+    }
+    if (!isfinite(pad) || pad < 1.0e-8) {
+        pad = 1.0e-8;
+    }
+    double limit2 = pad * pad;
+    TanTarget best;
+    memset(&best, 0, sizeof best);
+    double best_d = -1.0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (!entity || entity->kind == UCAD_ENT_NONE || entity->block_owned || layer_hidden(drawing, entity->layer)) {
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_LINE || entity->kind == UCAD_ENT_XLINE || entity->kind == UCAD_ENT_RAY) {
+            double x0 = 0.0;
+            double y0 = 0.0;
+            double x1 = 0.0;
+            double y1 = 0.0;
+            world_xy(entity, entity->x, entity->y, entity->z, &x0, &y0);
+            world_xy(entity, entity->x2, entity->y2, entity->z2, &x1, &y1);
+            TanTarget cand;
+            memset(&cand, 0, sizeof cand);
+            cand.id = i;
+            cand.seg = -1;
+            cand.px = x;
+            cand.py = y;
+            cand.x0 = x0;
+            cand.y0 = y0;
+            if (entity->kind == UCAD_ENT_LINE) {
+                cand.kind = TAN_SEG;
+                cand.x1 = x1;
+                cand.y1 = y1;
+            } else {
+                double dx = x1 - x0;
+                double dy = y1 - y0;
+                double len = hypot(dx, dy);
+                if (!(len > 1.0e-12)) {
+                    continue;
+                }
+                cand.kind = entity->kind == UCAD_ENT_RAY ? TAN_RAY : TAN_XLINE;
+                cand.x1 = dx / len;
+                cand.y1 = dy / len;
+            }
+            double qx = 0.0;
+            double qy = 0.0;
+            double dist2 = seg_dist2(x, y, cand.x0, cand.y0, cand.kind == TAN_SEG ? cand.x1 : cand.x0 + cand.x1,
+                                     cand.kind == TAN_SEG ? cand.y1 : cand.y0 + cand.y1, cand.kind, &qx, &qy);
+            consider_target(&best, &best_d, &cand, dist2, limit2);
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_CIRCLE || entity->kind == UCAD_ENT_ARC) {
+            if (!(entity->u0 > 0.0)) {
+                continue;
+            }
+            double cx = 0.0;
+            double cy = 0.0;
+            world_xy(entity, entity->x, entity->y, entity->z, &cx, &cy);
+            double sx = 0.0;
+            double sy = 0.0;
+            world_xy(entity, entity->x + entity->u0, entity->y, entity->z, &sx, &sy);
+            double radius = hypot(sx - cx, sy - cy);
+            if (!(radius > 1.0e-12)) {
+                continue;
+            }
+            TanTarget cand;
+            memset(&cand, 0, sizeof cand);
+            cand.kind = entity->kind == UCAD_ENT_ARC ? TAN_ARC : TAN_CIRCLE;
+            cand.id = i;
+            cand.seg = -1;
+            cand.cx = cx;
+            cand.cy = cy;
+            cand.r = radius;
+            cand.px = x;
+            cand.py = y;
+            if (cand.kind == TAN_ARC) {
+                double a0 = entity->u1 * (k_pi / 180.0);
+                double a1 = entity->u2 * (k_pi / 180.0);
+                if (a1 <= a0) {
+                    a1 += k_pi * 2.0;
+                }
+                world_arc_sweep(entity, entity->x, entity->y, a0, a1, &cand.a0, &cand.a1);
+            }
+            double dx = x - cx;
+            double dy = y - cy;
+            double len = hypot(dx, dy);
+            double qx = cx + radius;
+            double qy = cy;
+            if (len > 1.0e-15) {
+                qx = cx + dx / len * radius;
+                qy = cy + dy / len * radius;
+            }
+            double dist2 = 0.0;
+            if (cand.kind == TAN_ARC && !sweep_contains(atan2(qy - cy, qx - cx), cand.a0, cand.a1)) {
+                double ex = cx + radius * cos(cand.a0);
+                double ey = cy + radius * sin(cand.a0);
+                double fx = cx + radius * cos(cand.a1);
+                double fy = cy + radius * sin(cand.a1);
+                double d0 = (x - ex) * (x - ex) + (y - ey) * (y - ey);
+                double d1 = (x - fx) * (x - fx) + (y - fy) * (y - fy);
+                dist2 = d0 < d1 ? d0 : d1;
+            } else {
+                double gap = len - radius;
+                dist2 = gap * gap;
+            }
+            consider_target(&best, &best_d, &cand, dist2, limit2);
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_POLY && poly_span_ok(drawing, entity) && entity->nvert >= 2) {
+            int prev = -1;
+            int first = -1;
+            for (int v = 0; v < entity->nvert; v++) {
+                const UcadVertex *vert = &drawing->verts[entity->vert0 + v];
+                if (!poly_kept(entity, vert)) {
+                    continue;
+                }
+                if (prev >= 0) {
+                    const UcadVertex *a = &drawing->verts[entity->vert0 + prev];
+                    double x0 = 0.0;
+                    double y0 = 0.0;
+                    double x1 = 0.0;
+                    double y1 = 0.0;
+                    world_xy(entity, a->x, a->y, a->z, &x0, &y0);
+                    world_xy(entity, vert->x, vert->y, vert->z, &x1, &y1);
+                    TanTarget cand;
+                    memset(&cand, 0, sizeof cand);
+                    cand.id = i;
+                    cand.seg = prev;
+                    cand.px = x;
+                    cand.py = y;
+                    double bcx = 0.0;
+                    double bcy = 0.0;
+                    double br = 0.0;
+                    double ba0 = 0.0;
+                    double ba1 = 0.0;
+                    if (bulge_info(x0, y0, x1, y1, a->bulge, &bcx, &bcy, &br, &ba0, &ba1)) {
+                        cand.kind = TAN_ARC;
+                        cand.cx = bcx;
+                        cand.cy = bcy;
+                        cand.r = br;
+                        cand.a0 = ba0;
+                        cand.a1 = ba1;
+                        double dx = x - bcx;
+                        double dy = y - bcy;
+                        double len = hypot(dx, dy);
+                        double qx = bcx + br;
+                        double qy = bcy;
+                        if (len > 1.0e-15) {
+                            qx = bcx + dx / len * br;
+                            qy = bcy + dy / len * br;
+                        }
+                        double dist2 = 0.0;
+                        if (!sweep_contains(atan2(qy - bcy, qx - bcx), cand.a0, cand.a1)) {
+                            double ex = bcx + br * cos(cand.a0);
+                            double ey = bcy + br * sin(cand.a0);
+                            double fx = bcx + br * cos(cand.a1);
+                            double fy = bcy + br * sin(cand.a1);
+                            double d0 = (x - ex) * (x - ex) + (y - ey) * (y - ey);
+                            double d1 = (x - fx) * (x - fx) + (y - fy) * (y - fy);
+                            dist2 = d0 < d1 ? d0 : d1;
+                        } else {
+                            double gap = len - br;
+                            dist2 = gap * gap;
+                        }
+                        consider_target(&best, &best_d, &cand, dist2, limit2);
+                    } else if (hypot(x1 - x0, y1 - y0) > 1.0e-12) {
+                        cand.kind = TAN_SEG;
+                        cand.x0 = x0;
+                        cand.y0 = y0;
+                        cand.x1 = x1;
+                        cand.y1 = y1;
+                        double qx = 0.0;
+                        double qy = 0.0;
+                        double dist2 = seg_dist2(x, y, x0, y0, x1, y1, TAN_SEG, &qx, &qy);
+                        consider_target(&best, &best_d, &cand, dist2, limit2);
+                    }
+                } else {
+                    first = v;
+                }
+                prev = v;
+            }
+            if ((entity->flags & UCAD_POLY_CLOSED) && first >= 0 && prev >= 0 && prev != first) {
+                const UcadVertex *a = &drawing->verts[entity->vert0 + prev];
+                const UcadVertex *b = &drawing->verts[entity->vert0 + first];
+                double x0 = 0.0;
+                double y0 = 0.0;
+                double x1 = 0.0;
+                double y1 = 0.0;
+                world_xy(entity, a->x, a->y, a->z, &x0, &y0);
+                world_xy(entity, b->x, b->y, b->z, &x1, &y1);
+                TanTarget cand;
+                memset(&cand, 0, sizeof cand);
+                cand.id = i;
+                cand.seg = prev;
+                cand.px = x;
+                cand.py = y;
+                double bcx = 0.0;
+                double bcy = 0.0;
+                double br = 0.0;
+                double ba0 = 0.0;
+                double ba1 = 0.0;
+                if (bulge_info(x0, y0, x1, y1, a->bulge, &bcx, &bcy, &br, &ba0, &ba1)) {
+                    cand.kind = TAN_ARC;
+                    cand.cx = bcx;
+                    cand.cy = bcy;
+                    cand.r = br;
+                    cand.a0 = ba0;
+                    cand.a1 = ba1;
+                    double dx = x - bcx;
+                    double dy = y - bcy;
+                    double len = hypot(dx, dy);
+                    double qx = bcx + (len > 1.0e-15 ? dx / len * br : br);
+                    double qy = bcy + (len > 1.0e-15 ? dy / len * br : 0.0);
+                    double dist2 = (len - br) * (len - br);
+                    if (!sweep_contains(atan2(qy - bcy, qx - bcx), cand.a0, cand.a1)) {
+                        double ex = bcx + br * cos(cand.a0);
+                        double ey = bcy + br * sin(cand.a0);
+                        double fx = bcx + br * cos(cand.a1);
+                        double fy = bcy + br * sin(cand.a1);
+                        double d0 = (x - ex) * (x - ex) + (y - ey) * (y - ey);
+                        double d1 = (x - fx) * (x - fx) + (y - fy) * (y - fy);
+                        dist2 = d0 < d1 ? d0 : d1;
+                    }
+                    consider_target(&best, &best_d, &cand, dist2, limit2);
+                } else if (hypot(x1 - x0, y1 - y0) > 1.0e-12) {
+                    cand.kind = TAN_SEG;
+                    cand.x0 = x0;
+                    cand.y0 = y0;
+                    cand.x1 = x1;
+                    cand.y1 = y1;
+                    double qx = 0.0;
+                    double qy = 0.0;
+                    consider_target(&best, &best_d, &cand, seg_dist2(x, y, x0, y0, x1, y1, TAN_SEG, &qx, &qy),
+                                    limit2);
+                }
+            }
+        }
+    }
+    if (best_d < 0.0) {
+        return 0;
+    }
+    *out = best;
+    return 1;
+}
+
+static int same_target(const TanTarget *a, const TanTarget *b)
+{
+    return a->id == b->id && a->seg == b->seg && a->kind == b->kind;
+}
+
+static int intersect_lines(double px, double py, double dx, double dy, double qx, double qy, double ex, double ey,
+                           double *ox, double *oy)
+{
+    double den = dx * ey - dy * ex;
+    if (fabs(den) < 1.0e-12) {
+        double sep = fabs((qx - px) * (-dy) + (qy - py) * dx);
+        if (sep > 1.0e-7) {
+            return 0;
+        }
+        *ox = px;
+        *oy = py;
+        return 2;
+    }
+    double t = ((qx - px) * ey - (qy - py) * ex) / den;
+    *ox = px + t * dx;
+    *oy = py + t * dy;
+    return 1;
+}
+
+static int intersect_line_circle(double px, double py, double dx, double dy, double cx, double cy, double r,
+                                 double *ax, double *ay, double *bx, double *by)
+{
+    double fx = px - cx;
+    double fy = py - cy;
+    double b = fx * dx + fy * dy;
+    double c = fx * fx + fy * fy - r * r;
+    double disc = b * b - c;
+    if (disc < -1.0e-8) {
+        return 0;
+    }
+    if (disc < 0.0) {
+        disc = 0.0;
+    }
+    double s = sqrt(disc);
+    *ax = px + (-b - s) * dx;
+    *ay = py + (-b - s) * dy;
+    *bx = px + (-b + s) * dx;
+    *by = py + (-b + s) * dy;
+    return s < 1.0e-10 ? 1 : 2;
+}
+
+static int intersect_circles(double x0, double y0, double r0, double x1, double y1, double r1, double *ax, double *ay,
+                             double *bx, double *by)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double d = hypot(dx, dy);
+    if (!(d > 1.0e-12) || d > r0 + r1 + 1.0e-6 || d < fabs(r0 - r1) - 1.0e-6) {
+        return 0;
+    }
+    double a = (r0 * r0 - r1 * r1 + d * d) / (2.0 * d);
+    double h2 = r0 * r0 - a * a;
+    if (h2 < -1.0e-8) {
+        return 0;
+    }
+    if (h2 < 0.0) {
+        h2 = 0.0;
+    }
+    double h = sqrt(h2);
+    double xm = x0 + a * dx / d;
+    double ym = y0 + a * dy / d;
+    double rx = -dy * (h / d);
+    double ry = dx * (h / d);
+    *ax = xm + rx;
+    *ay = ym + ry;
+    *bx = xm - rx;
+    *by = ym - ry;
+    return h < 1.0e-10 ? 1 : 2;
+}
+
+static int tangent_point(const TanTarget *o, double cx, double cy, double radius, double *tx, double *ty)
+{
+    double tol = 1.0e-5 * (1.0 + radius + o->r);
+    if (o->kind == TAN_CIRCLE || o->kind == TAN_ARC) {
+        double dx = cx - o->cx;
+        double dy = cy - o->cy;
+        double dist = hypot(dx, dy);
+        if (!(dist > 1.0e-12)) {
+            return 0;
+        }
+        int external = fabs(dist - (radius + o->r)) <= tol;
+        int internal = fabs(dist - fabs(radius - o->r)) <= tol;
+        if (!external && !internal) {
+            return 0;
+        }
+        double ux = dx / dist;
+        double uy = dy / dist;
+        if (internal && radius >= o->r) {
+            *tx = o->cx - ux * o->r;
+            *ty = o->cy - uy * o->r;
+        } else {
+            *tx = o->cx + ux * o->r;
+            *ty = o->cy + uy * o->r;
+        }
+        if (o->kind == TAN_ARC && !sweep_contains(atan2(*ty - o->cy, *tx - o->cx), o->a0, o->a1)) {
+            return 0;
+        }
+        return 1;
+    }
+    double dx = 0.0;
+    double dy = 0.0;
+    double len = 1.0;
+    if (o->kind == TAN_SEG) {
+        dx = o->x1 - o->x0;
+        dy = o->y1 - o->y0;
+        len = hypot(dx, dy);
+        if (!(len > 1.0e-12)) {
+            return 0;
+        }
+        dx /= len;
+        dy /= len;
+    } else {
+        dx = o->x1;
+        dy = o->y1;
+    }
+    double t = (cx - o->x0) * dx + (cy - o->y0) * dy;
+    double fx = o->x0 + t * dx;
+    double fy = o->y0 + t * dy;
+    if (fabs(hypot(cx - fx, cy - fy) - radius) > tol) {
+        return 0;
+    }
+    if (o->kind == TAN_SEG) {
+        double along = t / len;
+        if (along < -1.0e-6 || along > 1.0 + 1.0e-6) {
+            return 0;
+        }
+    } else if (o->kind == TAN_RAY && t < -1.0e-6) {
+        return 0;
+    }
+    *tx = fx;
+    *ty = fy;
+    return 1;
+}
+
+static void line_locus(const TanTarget *o, double radius, int sign, double *px, double *py, double *dx, double *dy)
+{
+    double vx = o->kind == TAN_SEG ? o->x1 - o->x0 : o->x1;
+    double vy = o->kind == TAN_SEG ? o->y1 - o->y0 : o->y1;
+    double len = o->kind == TAN_SEG ? hypot(vx, vy) : 1.0;
+    if (len < 1.0e-12) {
+        len = 1.0;
+    }
+    vx /= len;
+    vy /= len;
+    *dx = vx;
+    *dy = vy;
+    *px = o->x0 - vy * radius * (double)sign;
+    *py = o->y0 + vx * radius * (double)sign;
+}
+
+static void keep_center(const TanTarget *a, const TanTarget *b, double radius, double cx, double cy, double *best_x,
+                        double *best_y, double *best_score, double *best_tie, int *found)
+{
+    double ax = 0.0;
+    double ay = 0.0;
+    double bx = 0.0;
+    double by = 0.0;
+    if (!tangent_point(a, cx, cy, radius, &ax, &ay) || !tangent_point(b, cx, cy, radius, &bx, &by)) {
+        return;
+    }
+    double score = (ax - a->px) * (ax - a->px) + (ay - a->py) * (ay - a->py) + (bx - b->px) * (bx - b->px) +
+                   (by - b->py) * (by - b->py);
+    double tie = (cx - a->px) * (cx - a->px) + (cy - a->py) * (cy - a->py) + (cx - b->px) * (cx - b->px) +
+                 (cy - b->py) * (cy - b->py);
+    if (*found && (score > *best_score + 1.0e-8 || (fabs(score - *best_score) <= 1.0e-8 && tie >= *best_tie))) {
+        return;
+    }
+    *best_x = cx;
+    *best_y = cy;
+    *best_score = score;
+    *best_tie = tie;
+    *found = 1;
+}
+
+int ucad_circle_tangent(const UcadDrawing *drawing, double x0, double y0, double x1, double y1, double radius,
+                        double pad, double *cx, double *cy)
+{
+    if (!(radius > 0.0) || !isfinite(radius)) {
+        return 0;
+    }
+    TanTarget a;
+    TanTarget b;
+    if (!nearer_target(drawing, x0, y0, pad, &a) || !nearer_target(drawing, x1, y1, pad, &b)) {
+        return -1;
+    }
+    if (same_target(&a, &b)) {
+        return 0;
+    }
+    int a_line = a.kind == TAN_SEG || a.kind == TAN_XLINE || a.kind == TAN_RAY;
+    int b_line = b.kind == TAN_SEG || b.kind == TAN_XLINE || b.kind == TAN_RAY;
+    double best_x = 0.0;
+    double best_y = 0.0;
+    double best_score = 0.0;
+    double best_tie = 0.0;
+    int found = 0;
+    for (int sa = 0; sa < 2; sa++) {
+        for (int sb = 0; sb < 2; sb++) {
+            double apx = 0.0;
+            double apy = 0.0;
+            double adx = 1.0;
+            double ady = 0.0;
+            double bpx = 0.0;
+            double bpy = 0.0;
+            double bdx = 1.0;
+            double bdy = 0.0;
+            double ar = radius + a.r;
+            double br = radius + b.r;
+            if (!a_line && sa == 1) {
+                ar = fabs(radius - a.r);
+            }
+            if (!b_line && sb == 1) {
+                br = fabs(radius - b.r);
+            }
+            if ((!a_line && !(ar > 1.0e-12)) || (!b_line && !(br > 1.0e-12))) {
+                continue;
+            }
+            if (a_line) {
+                line_locus(&a, radius, sa == 0 ? 1 : -1, &apx, &apy, &adx, &ady);
+            }
+            if (b_line) {
+                line_locus(&b, radius, sb == 0 ? 1 : -1, &bpx, &bpy, &bdx, &bdy);
+            }
+            double ix = 0.0;
+            double iy = 0.0;
+            double jx = 0.0;
+            double jy = 0.0;
+            int hits = 0;
+            if (a_line && b_line) {
+                hits = intersect_lines(apx, apy, adx, ady, bpx, bpy, bdx, bdy, &ix, &iy);
+                if (hits == 2) {
+                    double mx = (a.px + b.px) * 0.5;
+                    double my = (a.py + b.py) * 0.5;
+                    double t = (mx - apx) * adx + (my - apy) * ady;
+                    ix = apx + t * adx;
+                    iy = apy + t * ady;
+                    hits = 1;
+                }
+            } else if (a_line) {
+                hits = intersect_line_circle(apx, apy, adx, ady, b.cx, b.cy, br, &ix, &iy, &jx, &jy);
+            } else if (b_line) {
+                hits = intersect_line_circle(bpx, bpy, bdx, bdy, a.cx, a.cy, ar, &ix, &iy, &jx, &jy);
+            } else {
+                hits = intersect_circles(a.cx, a.cy, ar, b.cx, b.cy, br, &ix, &iy, &jx, &jy);
+            }
+            if (hits >= 1) {
+                keep_center(&a, &b, radius, ix, iy, &best_x, &best_y, &best_score, &best_tie, &found);
+            }
+            if (hits == 2) {
+                keep_center(&a, &b, radius, jx, jy, &best_x, &best_y, &best_score, &best_tie, &found);
+            }
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+    if (cx) {
+        *cx = best_x;
+    }
+    if (cy) {
+        *cy = best_y;
+    }
     return 1;
 }
 
@@ -3290,6 +3968,593 @@ static int add_pattern_line(DxfIn *in, UcadDrawing *drawing, UcadPattern pattern
     return 1;
 }
 
+typedef struct HatchRing {
+    double *x;
+    double *y;
+    int n;
+    int cap;
+    double area;
+    int entity;
+    int circle;
+    double cx, cy, radius;
+} HatchRing;
+
+static void ring_clear(HatchRing *ring)
+{
+    free(ring->x);
+    free(ring->y);
+    memset(ring, 0, sizeof *ring);
+}
+
+static int ring_push(HatchRing *ring, double x, double y)
+{
+    if (!isfinite(x) || !isfinite(y)) {
+        return 0;
+    }
+    if (ring->n >= ring->cap) {
+        int next = ring->cap > 0 ? ring->cap * 2 : 16;
+        double *nx = realloc(ring->x, (size_t)next * sizeof(double));
+        double *ny = realloc(ring->y, (size_t)next * sizeof(double));
+        if (!nx || !ny) {
+            if (nx) {
+                ring->x = nx;
+            }
+            if (ny) {
+                ring->y = ny;
+            }
+            return 0;
+        }
+        ring->x = nx;
+        ring->y = ny;
+        ring->cap = next;
+    }
+    ring->x[ring->n] = x;
+    ring->y[ring->n] = y;
+    ring->n++;
+    return 1;
+}
+
+static double ring_area(const HatchRing *ring)
+{
+    if (!ring || ring->n < 3) {
+        return 0.0;
+    }
+    double area = 0.0;
+    for (int i = 0; i < ring->n; i++) {
+        int j = (i + 1) % ring->n;
+        area += ring->x[i] * ring->y[j] - ring->x[j] * ring->y[i];
+    }
+    return fabs(area) * 0.5;
+}
+
+static int ring_point(const HatchRing *ring, double x, double y)
+{
+    if (!ring) {
+        return 0;
+    }
+    if (ring->circle) {
+        return hypot(x - ring->cx, y - ring->cy) < ring->radius;
+    }
+    if (ring->n < 3) {
+        return 0;
+    }
+    int inside = 0;
+    for (int i = 0; i < ring->n; i++) {
+        double x0 = ring->x[i];
+        double y0 = ring->y[i];
+        double x1 = ring->x[(i + 1) % ring->n];
+        double y1 = ring->y[(i + 1) % ring->n];
+        if ((y0 > y) == (y1 > y)) {
+            continue;
+        }
+        double den = y1 - y0;
+        if (fabs(den) < 1.0e-18) {
+            continue;
+        }
+        double xint = x0 + (y - y0) / den * (x1 - x0);
+        if (x < xint) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+static int ring_inside(const HatchRing *inner, const HatchRing *outer)
+{
+    if (!inner || !outer || !(inner->area + 1.0e-8 < outer->area)) {
+        return 0;
+    }
+    if (inner->circle && outer->circle) {
+        return hypot(inner->cx - outer->cx, inner->cy - outer->cy) + inner->radius < outer->radius - 1.0e-8;
+    }
+    if (inner->circle) {
+        if (!ring_point(outer, inner->cx, inner->cy)) {
+            return 0;
+        }
+        for (int i = 0; i < 8; i++) {
+            double ang = (double)i * (k_pi * 0.25);
+            if (!ring_point(outer, inner->cx + inner->radius * cos(ang), inner->cy + inner->radius * sin(ang))) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if (inner->n < 3) {
+        return 0;
+    }
+    for (int i = 0; i < inner->n; i++) {
+        if (!ring_point(outer, inner->x[i], inner->y[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ring_from_entity(const UcadDrawing *drawing, int index, HatchRing *ring)
+{
+    memset(ring, 0, sizeof *ring);
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return 0;
+    }
+    const UcadEntity *entity = &drawing->entities[index];
+    if (entity->kind == UCAD_ENT_NONE || entity->block_owned || layer_hidden(drawing, entity->layer)) {
+        return 0;
+    }
+    ring->entity = index;
+    if (entity->kind == UCAD_ENT_CIRCLE && entity->u0 > 1.0e-12) {
+        double cx = 0.0;
+        double cy = 0.0;
+        double ex = 0.0;
+        double ey = 0.0;
+        world_xy(entity, entity->x, entity->y, entity->z, &cx, &cy);
+        world_xy(entity, entity->x + entity->u0, entity->y, entity->z, &ex, &ey);
+        double radius = hypot(ex - cx, ey - cy);
+        if (!(radius > 1.0e-12) || !isfinite(cx) || !isfinite(cy)) {
+            return 0;
+        }
+        ring->circle = 1;
+        ring->cx = cx;
+        ring->cy = cy;
+        ring->radius = radius;
+        ring->area = k_pi * radius * radius;
+        return 1;
+    }
+    if (entity->kind != UCAD_ENT_POLY || entity->nvert < 3 || entity->vert0 < 0 ||
+        entity->vert0 + entity->nvert > drawing->vert_count) {
+        return 0;
+    }
+    const UcadVertex *verts = drawing->verts + entity->vert0;
+    int usable = 0;
+    for (int i = 0; i < entity->nvert; i++) {
+        if ((verts[i].flags & UCAD_VERT_SPLINE_FRAME) == 0) {
+            usable++;
+        }
+    }
+    if (usable < 3) {
+        return 0;
+    }
+    for (int i = 0; i < entity->nvert; i++) {
+        if (verts[i].flags & UCAD_VERT_SPLINE_FRAME) {
+            continue;
+        }
+        int j = i + 1;
+        while (j < entity->nvert && (verts[j].flags & UCAD_VERT_SPLINE_FRAME)) {
+            j++;
+        }
+        int closed_edge = j >= entity->nvert;
+        const UcadVertex *b = closed_edge ? verts : &verts[j];
+        if (closed_edge) {
+            for (int k = 0; k < entity->nvert; k++) {
+                if ((verts[k].flags & UCAD_VERT_SPLINE_FRAME) == 0) {
+                    b = &verts[k];
+                    break;
+                }
+            }
+        }
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        world_xy(entity, verts[i].x, verts[i].y, verts[i].z, &x0, &y0);
+        world_xy(entity, b->x, b->y, b->z, &x1, &y1);
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        if (fabs(verts[i].bulge) > 1.0e-8 &&
+            bulge_info(verts[i].x, verts[i].y, b->x, b->y, verts[i].bulge, &cx, &cy, &radius, &a0, &a1)) {
+            int steps = 8;
+            for (int s = 0; s < steps; s++) {
+                double t = a0 + (a1 - a0) * ((double)s / (double)steps);
+                double lx = cx + radius * cos(t);
+                double ly = cy + radius * sin(t);
+                double wx = 0.0;
+                double wy = 0.0;
+                world_xy(entity, lx, ly, verts[i].z, &wx, &wy);
+                if (!ring_push(ring, wx, wy)) {
+                    ring_clear(ring);
+                    return 0;
+                }
+            }
+        } else if (!ring_push(ring, x0, y0)) {
+            ring_clear(ring);
+            return 0;
+        }
+        if (!closed_edge) {
+            i = j - 1;
+        }
+    }
+    if (ring->n >= 2) {
+        double dx = ring->x[0] - ring->x[ring->n - 1];
+        double dy = ring->y[0] - ring->y[ring->n - 1];
+        if (hypot(dx, dy) < 1.0e-8) {
+            ring->n--;
+        }
+    }
+    int closed = (entity->flags & UCAD_POLY_CLOSED) != 0;
+    if (!closed && ring->n >= 3) {
+        double dx = ring->x[0] - ring->x[ring->n - 1];
+        double dy = ring->y[0] - ring->y[ring->n - 1];
+        double gap = hypot(dx, dy);
+        if (gap <= drawing->hatch_gap || gap < 1.0e-8) {
+            closed = 1;
+        }
+    }
+    if (!closed || ring->n < 3) {
+        ring_clear(ring);
+        return 0;
+    }
+    ring->area = ring_area(ring);
+    if (!(ring->area > 1.0e-10)) {
+        ring_clear(ring);
+        return 0;
+    }
+    return 1;
+}
+
+static int collect_rings(const UcadDrawing *drawing, int selected_only, HatchRing **out, int *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    if (!drawing) {
+        return 0;
+    }
+    int cap = 8;
+    HatchRing *rings = calloc((size_t)cap, sizeof(HatchRing));
+    if (!rings) {
+        return -1;
+    }
+    int n = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (selected_only && !drawing->entities[i].selected) {
+            continue;
+        }
+        HatchRing ring;
+        if (!ring_from_entity(drawing, i, &ring)) {
+            continue;
+        }
+        if (n >= cap) {
+            int next = cap * 2;
+            HatchRing *grown = realloc(rings, (size_t)next * sizeof(HatchRing));
+            if (!grown) {
+                ring_clear(&ring);
+                for (int k = 0; k < n; k++) {
+                    ring_clear(&rings[k]);
+                }
+                free(rings);
+                return -1;
+            }
+            rings = grown;
+            cap = next;
+        }
+        rings[n++] = ring;
+    }
+    *out = rings;
+    *nout = n;
+    return 0;
+}
+
+static void rings_free(HatchRing *rings, int n)
+{
+    if (!rings) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        ring_clear(&rings[i]);
+    }
+    free(rings);
+}
+
+static int push_hatch_scalar(UcadDrawing *drawing, double value)
+{
+    if (!isfinite(value)) {
+        value = 0.0;
+    }
+    if (!grow_to((void **)&drawing->scalars, &drawing->scalar_cap, drawing->scalar_count + 1, DXF_MAX_SCALARS,
+                 sizeof(double))) {
+        return 0;
+    }
+    drawing->scalars[drawing->scalar_count++] = value;
+    return 1;
+}
+
+static int push_hatch_pattern(UcadDrawing *drawing, UcadPattern pattern)
+{
+    if (!grow_to((void **)&drawing->patterns, &drawing->pattern_cap, drawing->pattern_count + 1, DXF_MAX_PATTERNS,
+                 sizeof(UcadPattern))) {
+        return 0;
+    }
+    drawing->patterns[drawing->pattern_count++] = pattern;
+    return 1;
+}
+
+static int push_hatch_family(UcadDrawing *drawing, const CatLine *line, double scale, double hatch_deg)
+{
+    double lr = line->angle * (k_pi / 180.0);
+    double dirx = cos(lr);
+    double diry = sin(lr);
+    double vx = dirx * line->dx + (-diry) * line->dy;
+    double vy = diry * line->dx + dirx * line->dy;
+    double hr = hatch_deg * (k_pi / 180.0);
+    double hc = cos(hr);
+    double hs = sin(hr);
+    double sc = scale > 1.0e-12 ? scale : 1.0;
+    UcadPattern pat;
+    memset(&pat, 0, sizeof pat);
+    pat.angle = (line->angle + hatch_deg) * (k_pi / 180.0);
+    pat.bx = sc * (line->x * hc - line->y * hs);
+    pat.by = sc * (line->x * hs + line->y * hc);
+    pat.ox = sc * (vx * hc - vy * hs);
+    pat.oy = sc * (vx * hs + vy * hc);
+    pat.dash0 = drawing->scalar_count;
+    pat.ndash = 0;
+    for (int i = 0; i < line->ndash && i < 4; i++) {
+        int at = drawing->scalar_count;
+        if (!push_hatch_scalar(drawing, line->dash[i] * sc)) {
+            return 0;
+        }
+        if (pat.ndash == 0) {
+            pat.dash0 = at;
+        }
+        pat.ndash++;
+    }
+    return push_hatch_pattern(drawing, pat);
+}
+
+static int push_hatch_loop(UcadDrawing *drawing, const HatchRing *ring)
+{
+    if (ring->circle) {
+        if (!push_vert(drawing, ring->cx + ring->radius, ring->cy) || !push_vert(drawing, ring->cx - ring->radius, ring->cy)) {
+            return 0;
+        }
+        UcadVertex *vert = drawing->verts + drawing->vert_count - 2;
+        vert[0].bulge = 1.0;
+        vert[0].flags = UCAD_VERT_LOOP | UCAD_VERT_CLOSED;
+        vert[1].bulge = 1.0;
+        return 1;
+    }
+    for (int i = 0; i < ring->n; i++) {
+        if (!push_vert(drawing, ring->x[i], ring->y[i])) {
+            return 0;
+        }
+        if (i == 0) {
+            drawing->verts[drawing->vert_count - 1].flags = UCAD_VERT_LOOP | UCAD_VERT_CLOSED;
+        }
+    }
+    return 1;
+}
+
+static int place_new_hatch(UcadDrawing *drawing, int boundary_min, int boundary_max)
+{
+    int from = drawing->ent_count - 1;
+    int dest = from;
+    int order = drawing->hatch_order;
+    if (order == 1) {
+        dest = 0;
+    } else if (order == 3 && boundary_min >= 0 && boundary_min < from) {
+        dest = boundary_min;
+    } else if (order == 4 && boundary_max >= 0) {
+        dest = boundary_max + 1;
+        if (dest > from) {
+            dest = from;
+        }
+    }
+    if (dest == from) {
+        return from;
+    }
+    UcadEntity entity = drawing->entities[from];
+    memmove(&drawing->entities[dest + 1], &drawing->entities[dest], (size_t)(from - dest) * sizeof(UcadEntity));
+    drawing->entities[dest] = entity;
+    return dest;
+}
+
+static int emit_hatch_rings(UcadDrawing *drawing, const HatchRing *outer, const int *islands, int nisland,
+                            const HatchRing *rings, int *out_index)
+{
+    int vert0 = drawing->vert_count;
+    int pat0 = drawing->pattern_count;
+    int scalar0 = drawing->scalar_count;
+    int ent0 = drawing->ent_count;
+    if (!push_hatch_loop(drawing, outer)) {
+        drawing->vert_count = vert0;
+        return -1;
+    }
+    int boundary_min = outer->entity;
+    int boundary_max = outer->entity;
+    if (drawing->hatch_island) {
+        for (int i = 0; i < nisland; i++) {
+            const HatchRing *island = &rings[islands[i]];
+            if (!push_hatch_loop(drawing, island)) {
+                drawing->vert_count = vert0;
+                drawing->pattern_count = pat0;
+                drawing->scalar_count = scalar0;
+                return -1;
+            }
+            if (island->entity < boundary_min) {
+                boundary_min = island->entity;
+            }
+            if (island->entity > boundary_max) {
+                boundary_max = island->entity;
+            }
+        }
+    }
+    int solid = same_text(drawing->hatch_pattern, "SOLID");
+    if (!solid) {
+        const char *name = drawing->hatch_pattern[0] ? drawing->hatch_pattern : "ANSI31";
+        const CatPat *pat = NULL;
+        for (int i = 0; i < (int)(sizeof k_catalog / sizeof k_catalog[0]); i++) {
+            if (same_text(k_catalog[i].name, name)) {
+                pat = &k_catalog[i];
+                break;
+            }
+        }
+        double scale = drawing->hatch_scale > 0.0 ? drawing->hatch_scale : 1.0;
+        double angle = drawing->hatch_angle;
+        int ok = 1;
+        if (pat) {
+            for (int i = 0; ok && i < pat->n; i++) {
+                ok = push_hatch_family(drawing, &pat->lines[i], scale, angle);
+            }
+        } else {
+            static const CatLine generic = {0.0, 0.0, 0.0, 0.0, 0.125, {0.0, 0.0, 0.0, 0.0}, 0};
+            ok = push_hatch_family(drawing, &generic, scale, angle);
+        }
+        if (!ok) {
+            drawing->vert_count = vert0;
+            drawing->pattern_count = pat0;
+            drawing->scalar_count = scalar0;
+            return -1;
+        }
+    }
+    UcadEntity *entity = new_model_entity(drawing);
+    if (!entity) {
+        drawing->vert_count = vert0;
+        drawing->pattern_count = pat0;
+        drawing->scalar_count = scalar0;
+        drawing->ent_count = ent0;
+        return -1;
+    }
+    entity->kind = UCAD_ENT_HATCH;
+    if (drawing->hatch_bg >= 1 && drawing->hatch_bg <= 255) {
+        entity->color = drawing->hatch_bg;
+    }
+    entity->flags = solid ? UCAD_HATCH_SOLID : 0;
+    entity->vert0 = vert0;
+    entity->nvert = drawing->vert_count - vert0;
+    entity->extra0 = pat0;
+    entity->extra1 = solid ? 0 : drawing->pattern_count - pat0;
+    int at = place_new_hatch(drawing, boundary_min, boundary_max);
+    drawing->modified = 1;
+    if (out_index) {
+        *out_index = at;
+    }
+    return 1;
+}
+
+int ucad_drawing_hatch_point(UcadDrawing *drawing, double x, double y, int *out_index)
+{
+    if (out_index) {
+        *out_index = -1;
+    }
+    if (!drawing || !isfinite(x) || !isfinite(y)) {
+        return 0;
+    }
+    HatchRing *rings = NULL;
+    int n = 0;
+    if (collect_rings(drawing, 0, &rings, &n) < 0) {
+        return -1;
+    }
+    int best = -1;
+    for (int i = 0; i < n; i++) {
+        if (!ring_point(&rings[i], x, y)) {
+            continue;
+        }
+        if (best < 0 || rings[i].area < rings[best].area - 1.0e-8 ||
+            (fabs(rings[i].area - rings[best].area) <= 1.0e-8 && rings[i].entity > rings[best].entity)) {
+            best = i;
+        }
+    }
+    if (best < 0) {
+        rings_free(rings, n);
+        return 0;
+    }
+    int islands[256];
+    int nisland = 0;
+    if (drawing->hatch_island) {
+        for (int i = 0; i < n && nisland < 256; i++) {
+            if (i != best && ring_inside(&rings[i], &rings[best])) {
+                islands[nisland++] = i;
+            }
+        }
+    }
+    int added = emit_hatch_rings(drawing, &rings[best], islands, nisland, rings, out_index);
+    rings_free(rings, n);
+    return added < 0 ? -1 : added;
+}
+
+int ucad_drawing_hatch_selected(UcadDrawing *drawing, int *out_index)
+{
+    if (out_index) {
+        *out_index = -1;
+    }
+    if (!drawing) {
+        return 0;
+    }
+    HatchRing *rings = NULL;
+    int n = 0;
+    if (collect_rings(drawing, 1, &rings, &n) < 0) {
+        return -1;
+    }
+    int *used = calloc((size_t)n, sizeof(int));
+    if (n > 0 && !used) {
+        rings_free(rings, n);
+        return -1;
+    }
+    int added = 0;
+    for (int guard = 0; guard < n; guard++) {
+        int outer = -1;
+        for (int i = 0; i < n; i++) {
+            if (used[i]) {
+                continue;
+            }
+            if (outer < 0 || rings[i].area > rings[outer].area) {
+                outer = i;
+            }
+        }
+        if (outer < 0) {
+            break;
+        }
+        int islands[256];
+        int nisland = 0;
+        if (drawing->hatch_island) {
+            for (int i = 0; i < n && nisland < 256; i++) {
+                if (i != outer && !used[i] && ring_inside(&rings[i], &rings[outer])) {
+                    islands[nisland++] = i;
+                }
+            }
+        }
+        int index = -1;
+        int one = emit_hatch_rings(drawing, &rings[outer], islands, nisland, rings, &index);
+        if (one < 0) {
+            free(used);
+            rings_free(rings, n);
+            return -1;
+        }
+        added += one;
+        if (out_index) {
+            *out_index = index;
+        }
+        used[outer] = 1;
+        for (int i = 0; i < nisland; i++) {
+            used[islands[i]] = 1;
+        }
+    }
+    free(used);
+    rings_free(rings, n);
+    return added;
+}
+
 static int parse_face(DxfIn *in, UcadDrawing *drawing, int source, int block_owned, int trace)
 {
     Scratch scratch;
@@ -4609,6 +5874,24 @@ static int parse_header(DxfIn *in, UcadDrawing *drawing)
             }
         } else if (same_text(name, "$CLAYER") && in->code == 8) {
             copy_str(in->clayer, sizeof in->clayer, in->value);
+        } else if (same_text(name, "$UCADHPNAME") && in->code == 1) {
+            ucad_hatch_set_pattern(drawing, in->value);
+        } else if (same_text(name, "$UCADHPSCALE") && in->code == 40) {
+            ucad_hatch_set_scale(drawing, num(in->value));
+        } else if (same_text(name, "$UCADHPANG") && in->code == 40) {
+            ucad_hatch_set_angle(drawing, num(in->value));
+        } else if (same_text(name, "$UCADHPBG") && in->code == 70) {
+            ucad_hatch_set_bg(drawing, atoi(in->value));
+        } else if (same_text(name, "$UCADHPTRANS") && in->code == 70) {
+            ucad_hatch_set_trans(drawing, atoi(in->value));
+        } else if (same_text(name, "$UCADHPASSOC") && in->code == 70) {
+            ucad_hatch_set_assoc(drawing, atoi(in->value) != 0);
+        } else if (same_text(name, "$UCADHPISLAND") && in->code == 70) {
+            ucad_hatch_set_island(drawing, atoi(in->value) != 0);
+        } else if (same_text(name, "$UCADHPORDER") && in->code == 70) {
+            ucad_hatch_set_order(drawing, atoi(in->value));
+        } else if (same_text(name, "$UCADHPGAP") && in->code == 40) {
+            ucad_hatch_set_gap(drawing, num(in->value));
         }
     }
     return 1;
@@ -5809,6 +7092,4039 @@ int ucad_line_at(const UcadDrawing *drawing, double wx, double wy, double pad)
         }
     }
     return found;
+}
+
+static int line_pickable(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (!entity || entity->kind != UCAD_ENT_LINE || entity->block_owned) {
+        return 0;
+    }
+    return !label_skipped(drawing, entity);
+}
+
+static int entity_pickable(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (!entity || entity->block_owned) {
+        return 0;
+    }
+    if (entity->kind != UCAD_ENT_LINE && entity->kind != UCAD_ENT_POLY && entity->kind != UCAD_ENT_CIRCLE &&
+        entity->kind != UCAD_ENT_ARC) {
+        return 0;
+    }
+    return !label_skipped(drawing, entity);
+}
+
+static int line_world(const UcadEntity *entity, double *x0, double *y0, double *x1, double *y1)
+{
+    if (!entity) {
+        return 0;
+    }
+    world_xy(entity, entity->x, entity->y, entity->z, x0, y0);
+    world_xy(entity, entity->x2, entity->y2, entity->z2, x1, y1);
+    return isfinite(*x0) && isfinite(*y0) && isfinite(*x1) && isfinite(*y1);
+}
+
+int ucad_line_world(const UcadEntity *entity, double *x0, double *y0, double *x1, double *y1)
+{
+    double ax = 0.0;
+    double ay = 0.0;
+    double bx = 0.0;
+    double by = 0.0;
+    if (!line_world(entity, &ax, &ay, &bx, &by)) {
+        return 0;
+    }
+    if (x0) {
+        *x0 = ax;
+    }
+    if (y0) {
+        *y0 = ay;
+    }
+    if (x1) {
+        *x1 = bx;
+    }
+    if (y1) {
+        *y1 = by;
+    }
+    return 1;
+}
+
+int ucad_circle_world(const UcadEntity *entity, double *cx, double *cy, double *radius)
+{
+    if (!entity || entity->kind != UCAD_ENT_CIRCLE || !(entity->u0 > 0.0)) {
+        return 0;
+    }
+    double wx = 0.0;
+    double wy = 0.0;
+    double sx = 0.0;
+    double sy = 0.0;
+    world_xy(entity, entity->x, entity->y, entity->z, &wx, &wy);
+    world_xy(entity, entity->x + entity->u0, entity->y, entity->z, &sx, &sy);
+    double r = hypot(sx - wx, sy - wy);
+    if (!(r > 0.0) || !isfinite(wx) || !isfinite(wy) || !isfinite(r)) {
+        return 0;
+    }
+    if (cx) {
+        *cx = wx;
+    }
+    if (cy) {
+        *cy = wy;
+    }
+    if (radius) {
+        *radius = r;
+    }
+    return 1;
+}
+
+int ucad_arc_world(const UcadEntity *entity, double *cx, double *cy, double *radius, double *a0, double *a1)
+{
+    if (!entity || entity->kind != UCAD_ENT_ARC || !(entity->u0 > 0.0)) {
+        return 0;
+    }
+    double wx = 0.0;
+    double wy = 0.0;
+    double sx = 0.0;
+    double sy = 0.0;
+    world_xy(entity, entity->x, entity->y, entity->z, &wx, &wy);
+    world_xy(entity, entity->x + entity->u0, entity->y, entity->z, &sx, &sy);
+    double r = hypot(sx - wx, sy - wy);
+    if (!(r > 0.0) || !isfinite(wx) || !isfinite(wy) || !isfinite(r)) {
+        return 0;
+    }
+    double ra0 = entity->u1 * (k_pi / 180.0);
+    double ra1 = entity->u2 * (k_pi / 180.0);
+    if (ra1 <= ra0) {
+        ra1 += k_pi * 2.0;
+    }
+    double wa0 = 0.0;
+    double wa1 = 0.0;
+    world_arc_sweep(entity, entity->x, entity->y, ra0, ra1, &wa0, &wa1);
+    if (!isfinite(wa0) || !isfinite(wa1)) {
+        return 0;
+    }
+    if (cx) {
+        *cx = wx;
+    }
+    if (cy) {
+        *cy = wy;
+    }
+    if (radius) {
+        *radius = r;
+    }
+    if (a0) {
+        *a0 = wa0;
+    }
+    if (a1) {
+        *a1 = wa1;
+    }
+    return 1;
+}
+
+static double coord_scale(double x, double y, double scale)
+{
+    double ax = fabs(x);
+    double ay = fabs(y);
+    if (ax > scale) {
+        scale = ax;
+    }
+    if (ay > scale) {
+        scale = ay;
+    }
+    return scale;
+}
+
+static double line_tol(double scale)
+{
+    double tol = 1.0e-8 * (scale > 1.0 ? scale : 1.0);
+    if (tol < 1.0e-9) {
+        tol = 1.0e-9;
+    }
+    return tol;
+}
+
+static void select_add(UcadDrawing *drawing, UcadEntity *entity)
+{
+    if (!drawing || !entity || entity->selected) {
+        return;
+    }
+    if (drawing->sel_seq >= 0x7ffffffe) {
+        drawing->sel_seq = 0;
+    }
+    entity->selected = ++drawing->sel_seq;
+}
+
+static void clear_label_fields(UcadEntity *entity)
+{
+    entity->text0 = -1;
+    entity->u2 = 0.0;
+    entity->u3 = 0.0;
+    entity->u4 = 0.0;
+}
+
+static void copy_line_look(UcadEntity *dst, const UcadEntity *src)
+{
+    dst->layer = src->layer;
+    dst->color = src->color;
+    dst->truecolor = src->truecolor;
+    dst->flags = src->flags;
+    dst->ltype = src->ltype;
+    dst->weight = src->weight;
+    dst->ltscale = src->ltscale;
+    dst->style = src->style;
+    dst->source = src->source;
+}
+
+static void set_world_line(UcadEntity *entity, double x0, double y0, double x1, double y1)
+{
+    entity->kind = UCAD_ENT_LINE;
+    entity->x = x0;
+    entity->y = y0;
+    entity->x2 = x1;
+    entity->y2 = y1;
+    entity->z = 0.0;
+    entity->z2 = 0.0;
+    entity->nx = 0.0;
+    entity->ny = 0.0;
+    entity->nz = 1.0;
+}
+
+static int poly_mirrored(const UcadEntity *entity)
+{
+    double ox = 0.0;
+    double oy = 0.0;
+    double ux = 0.0;
+    double uy = 0.0;
+    double vx = 0.0;
+    double vy = 0.0;
+    map_ocs(entity, 0.0, 0.0, 0.0, &ox, &oy);
+    map_ocs(entity, 1.0, 0.0, 0.0, &ux, &uy);
+    map_ocs(entity, 0.0, 1.0, 0.0, &vx, &vy);
+    return (ux - ox) * (vy - oy) - (uy - oy) * (vx - ox) < 0.0;
+}
+
+static int poly_segment_at(const UcadDrawing *drawing, const UcadEntity *entity, int which, int *arc, double *x0,
+                           double *y0, double *x1, double *y1, double *cx, double *cy, double *radius, double *a0,
+                           double *a1)
+{
+    if (!drawing || !entity || entity->kind != UCAD_ENT_POLY || which < 0 || !poly_span_ok(drawing, entity) ||
+        entity->nvert < 2) {
+        return 0;
+    }
+    int mirror = poly_mirrored(entity);
+    int first = -1;
+    int prev = -1;
+    int kept = 0;
+    int seen = 0;
+    for (int i = 0; i < entity->nvert; i++) {
+        const UcadVertex *vert = &drawing->verts[entity->vert0 + i];
+        if (!poly_kept(entity, vert)) {
+            continue;
+        }
+        if (first < 0) {
+            first = i;
+        }
+        if (prev >= 0) {
+            if (seen == which) {
+                const UcadVertex *a = &drawing->verts[entity->vert0 + prev];
+                double ax = 0.0;
+                double ay = 0.0;
+                double bx = 0.0;
+                double by = 0.0;
+                double bulge = mirror ? -a->bulge : a->bulge;
+                double ccx = 0.0;
+                double ccy = 0.0;
+                double rad = 0.0;
+                double sa = 0.0;
+                double ea = 0.0;
+                map_ocs(entity, a->x, a->y, a->z, &ax, &ay);
+                map_ocs(entity, vert->x, vert->y, vert->z, &bx, &by);
+                if (x0) {
+                    *x0 = ax;
+                }
+                if (y0) {
+                    *y0 = ay;
+                }
+                if (x1) {
+                    *x1 = bx;
+                }
+                if (y1) {
+                    *y1 = by;
+                }
+                if (bulge_info(ax, ay, bx, by, bulge, &ccx, &ccy, &rad, &sa, &ea)) {
+                    if (arc) {
+                        *arc = 1;
+                    }
+                    if (cx) {
+                        *cx = ccx;
+                    }
+                    if (cy) {
+                        *cy = ccy;
+                    }
+                    if (radius) {
+                        *radius = rad;
+                    }
+                    if (a0) {
+                        *a0 = sa;
+                    }
+                    if (a1) {
+                        *a1 = ea;
+                    }
+                } else if (arc) {
+                    *arc = 0;
+                }
+                return 1;
+            }
+            seen++;
+        }
+        prev = i;
+        kept++;
+    }
+    if ((entity->flags & UCAD_POLY_CLOSED) && kept >= 2 && first >= 0 && prev >= 0 && prev != first && seen == which) {
+        const UcadVertex *a = &drawing->verts[entity->vert0 + prev];
+        const UcadVertex *b = &drawing->verts[entity->vert0 + first];
+        double ax = 0.0;
+        double ay = 0.0;
+        double bx = 0.0;
+        double by = 0.0;
+        double bulge = mirror ? -a->bulge : a->bulge;
+        double ccx = 0.0;
+        double ccy = 0.0;
+        double rad = 0.0;
+        double sa = 0.0;
+        double ea = 0.0;
+        map_ocs(entity, a->x, a->y, a->z, &ax, &ay);
+        map_ocs(entity, b->x, b->y, b->z, &bx, &by);
+        if (x0) {
+            *x0 = ax;
+        }
+        if (y0) {
+            *y0 = ay;
+        }
+        if (x1) {
+            *x1 = bx;
+        }
+        if (y1) {
+            *y1 = by;
+        }
+        if (bulge_info(ax, ay, bx, by, bulge, &ccx, &ccy, &rad, &sa, &ea)) {
+            if (arc) {
+                *arc = 1;
+            }
+            if (cx) {
+                *cx = ccx;
+            }
+            if (cy) {
+                *cy = ccy;
+            }
+            if (radius) {
+                *radius = rad;
+            }
+            if (a0) {
+                *a0 = sa;
+            }
+            if (a1) {
+                *a1 = ea;
+            }
+        } else if (arc) {
+            *arc = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int ucad_poly_segment(const UcadDrawing *drawing, int index, int which, int *arc, double *x0, double *y0, double *x1,
+                      double *y1, double *cx, double *cy, double *radius, double *a0, double *a1)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return 0;
+    }
+    int kind = poly_segment_at(drawing, &drawing->entities[index], which, arc, x0, y0, x1, y1, cx, cy, radius, a0, a1);
+    if (!kind) {
+        return 0;
+    }
+    return arc && *arc ? 2 : 1;
+}
+
+static int point_in_box(double x, double y, double min_x, double min_y, double max_x, double max_y)
+{
+    return x >= min_x && x <= max_x && y >= min_y && y <= max_y;
+}
+
+static int out_code(double x, double y, double min_x, double min_y, double max_x, double max_y)
+{
+    int code = 0;
+    if (x < min_x) {
+        code |= 1;
+    } else if (x > max_x) {
+        code |= 2;
+    }
+    if (y < min_y) {
+        code |= 4;
+    } else if (y > max_y) {
+        code |= 8;
+    }
+    return code;
+}
+
+static int segment_hits_box(double x0, double y0, double x1, double y1, double min_x, double min_y, double max_x,
+                            double max_y)
+{
+    int c0 = out_code(x0, y0, min_x, min_y, max_x, max_y);
+    int c1 = out_code(x1, y1, min_x, min_y, max_x, max_y);
+    for (int guard = 0; guard < 8; guard++) {
+        if ((c0 | c1) == 0) {
+            return 1;
+        }
+        if (c0 & c1) {
+            return 0;
+        }
+        int code = c0 ? c0 : c1;
+        double x = x0;
+        double y = y0;
+        if (code & 8) {
+            if (!(fabs(y1 - y0) > 0.0)) {
+                return 0;
+            }
+            x = x0 + (x1 - x0) * (max_y - y0) / (y1 - y0);
+            y = max_y;
+        } else if (code & 4) {
+            if (!(fabs(y1 - y0) > 0.0)) {
+                return 0;
+            }
+            x = x0 + (x1 - x0) * (min_y - y0) / (y1 - y0);
+            y = min_y;
+        } else if (code & 2) {
+            if (!(fabs(x1 - x0) > 0.0)) {
+                return 0;
+            }
+            y = y0 + (y1 - y0) * (max_x - x0) / (x1 - x0);
+            x = max_x;
+        } else {
+            if (!(fabs(x1 - x0) > 0.0)) {
+                return 0;
+            }
+            y = y0 + (y1 - y0) * (min_x - x0) / (x1 - x0);
+            x = min_x;
+        }
+        if (code == c0) {
+            x0 = x;
+            y0 = y;
+            c0 = out_code(x0, y0, min_x, min_y, max_x, max_y);
+        } else {
+            x1 = x;
+            y1 = y;
+            c1 = out_code(x1, y1, min_x, min_y, max_x, max_y);
+        }
+    }
+    return 0;
+}
+
+int ucad_selection_count(const UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return 0;
+    }
+    int count = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (entity->selected && line_pickable(drawing, entity)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int ucad_selection_model_count(const UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return 0;
+    }
+    int count = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (entity->selected && entity_pickable(drawing, entity)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int ucad_selection_line(const UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return -1;
+    }
+    int found = -1;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || !line_pickable(drawing, entity)) {
+            continue;
+        }
+        if (found >= 0) {
+            return -1;
+        }
+        found = i;
+    }
+    return found;
+}
+
+void ucad_selection_clear(UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return;
+    }
+    for (int i = 0; i < drawing->ent_count; i++) {
+        drawing->entities[i].selected = 0;
+    }
+}
+
+int ucad_line_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss)
+{
+    if (!drawing || !isfinite(x) || !isfinite(y)) {
+        return -1;
+    }
+    int hit = ucad_line_at(drawing, x, y, pad);
+    if (hit < 0) {
+        if (shift == 0 && clear_on_miss) {
+            ucad_selection_clear(drawing);
+        }
+        return -1;
+    }
+    UcadEntity *entity = &drawing->entities[hit];
+    if (shift) {
+        if (entity->selected) {
+            entity->selected = 0;
+            return 0;
+        }
+        select_add(drawing, entity);
+        return 1;
+    }
+    select_add(drawing, entity);
+    return 1;
+}
+
+static double dist2_segment(double x, double y, double x0, double y0, double x1, double y1)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len2 = dx * dx + dy * dy;
+    double along = 0.0;
+    if (len2 > 0.0) {
+        along = ((x - x0) * dx + (y - y0) * dy) / len2;
+        if (along < 0.0) {
+            along = 0.0;
+        }
+        if (along > 1.0) {
+            along = 1.0;
+        }
+    }
+    double px = x0 + along * dx;
+    double py = y0 + along * dy;
+    double ex = x - px;
+    double ey = y - py;
+    return ex * ex + ey * ey;
+}
+
+static int angle_on_travel(double ang, double a0, double a1)
+{
+    double sweep = a1 - a0;
+    double rel = ang - a0;
+    const double turn = k_pi * 2.0;
+    if (!(fabs(sweep) > 1.0e-12)) {
+        return 0;
+    }
+    if (sweep > 0.0) {
+        while (rel < -1.0e-9) {
+            rel += turn;
+        }
+        while (rel >= turn) {
+            rel -= turn;
+        }
+        return rel <= sweep + 1.0e-6;
+    }
+    while (rel > 1.0e-9) {
+        rel -= turn;
+    }
+    while (rel <= -turn) {
+        rel += turn;
+    }
+    return rel >= sweep - 1.0e-6;
+}
+
+static double dist2_bulge(double x, double y, double x0, double y0, double x1, double y1, double cx, double cy,
+                          double radius, double a0, double a1)
+{
+    double ang = atan2(y - cy, x - cx);
+    if (angle_on_travel(ang, a0, a1)) {
+        double gap = hypot(x - cx, y - cy) - radius;
+        return gap * gap;
+    }
+    double d0 = (x - x0) * (x - x0) + (y - y0) * (y - y0);
+    double d1 = (x - x1) * (x - x1) + (y - y1) * (y - y1);
+    return d0 < d1 ? d0 : d1;
+}
+
+static int entity_at(const UcadDrawing *drawing, double wx, double wy, double pad)
+{
+    if (!drawing || !isfinite(wx) || !isfinite(wy)) {
+        return -1;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    int found = -1;
+    double pad2 = pad * pad;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (!entity_pickable(drawing, entity)) {
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_LINE) {
+            double x0 = 0.0;
+            double y0 = 0.0;
+            double x1 = 0.0;
+            double y1 = 0.0;
+            if (!line_world(entity, &x0, &y0, &x1, &y1)) {
+                continue;
+            }
+            if (dist2_segment(wx, wy, x0, y0, x1, y1) <= pad2) {
+                found = i;
+            }
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_CIRCLE) {
+            double cx = 0.0;
+            double cy = 0.0;
+            double radius = 0.0;
+            if (!ucad_circle_world(entity, &cx, &cy, &radius)) {
+                continue;
+            }
+            double gap = hypot(wx - cx, wy - cy) - radius;
+            if (fabs(gap) <= pad) {
+                found = i;
+            }
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_ARC) {
+            double cx = 0.0;
+            double cy = 0.0;
+            double radius = 0.0;
+            double a0 = 0.0;
+            double a1 = 0.0;
+            if (!ucad_arc_world(entity, &cx, &cy, &radius, &a0, &a1)) {
+                continue;
+            }
+            double gap = hypot(wx - cx, wy - cy) - radius;
+            if (fabs(gap) <= pad && angle_on_travel(atan2(wy - cy, wx - cx), a0, a1)) {
+                found = i;
+                continue;
+            }
+            double ex = cx + radius * cos(a0);
+            double ey = cy + radius * sin(a0);
+            if (hypot(wx - ex, wy - ey) <= pad) {
+                found = i;
+                continue;
+            }
+            ex = cx + radius * cos(a1);
+            ey = cy + radius * sin(a1);
+            if (hypot(wx - ex, wy - ey) <= pad) {
+                found = i;
+            }
+            continue;
+        }
+        int which = 0;
+        int arc = 0;
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        while (poly_segment_at(drawing, entity, which, &arc, &x0, &y0, &x1, &y1, &cx, &cy, &radius, &a0, &a1)) {
+            double dist2 = arc ? dist2_bulge(wx, wy, x0, y0, x1, y1, cx, cy, radius, a0, a1)
+                               : dist2_segment(wx, wy, x0, y0, x1, y1);
+            if (dist2 <= pad2) {
+                found = i;
+            }
+            which++;
+        }
+    }
+    return found;
+}
+
+int ucad_entity_at(const UcadDrawing *drawing, double x, double y, double pad)
+{
+    return entity_at(drawing, x, y, pad);
+}
+
+int ucad_entity_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss)
+{
+    if (!drawing || !isfinite(x) || !isfinite(y)) {
+        return -1;
+    }
+    int hit = entity_at(drawing, x, y, pad);
+    if (hit < 0) {
+        if (shift == 0 && clear_on_miss) {
+            ucad_selection_clear(drawing);
+        }
+        return -1;
+    }
+    UcadEntity *entity = &drawing->entities[hit];
+    if (shift) {
+        if (entity->selected) {
+            entity->selected = 0;
+            return 0;
+        }
+        select_add(drawing, entity);
+        return 1;
+    }
+    select_add(drawing, entity);
+    return 1;
+}
+
+static int poly_in_box(const UcadDrawing *drawing, const UcadEntity *entity, double min_x, double min_y, double max_x,
+                       double max_y, int crossing)
+{
+    int saw = 0;
+    int all_inside = 1;
+    int touched = 0;
+    int which = 0;
+    int arc = 0;
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    double a0 = 0.0;
+    double a1 = 0.0;
+    while (poly_segment_at(drawing, entity, which, &arc, &x0, &y0, &x1, &y1, &cx, &cy, &radius, &a0, &a1)) {
+        saw = 1;
+        if (!point_in_box(x0, y0, min_x, min_y, max_x, max_y) || !point_in_box(x1, y1, min_x, min_y, max_x, max_y)) {
+            all_inside = 0;
+        }
+        if (point_in_box(x0, y0, min_x, min_y, max_x, max_y) || point_in_box(x1, y1, min_x, min_y, max_x, max_y)) {
+            touched = 1;
+        }
+        if (!arc) {
+            if (segment_hits_box(x0, y0, x1, y1, min_x, min_y, max_x, max_y)) {
+                touched = 1;
+            }
+        } else {
+            const int steps = 24;
+            double px = x0;
+            double py = y0;
+            for (int step = 1; step <= steps; step++) {
+                double t = a0 + (a1 - a0) * ((double)step / (double)steps);
+                double qx = step == steps ? x1 : cx + radius * cos(t);
+                double qy = step == steps ? y1 : cy + radius * sin(t);
+                if (!point_in_box(qx, qy, min_x, min_y, max_x, max_y)) {
+                    all_inside = 0;
+                } else {
+                    touched = 1;
+                }
+                if (segment_hits_box(px, py, qx, qy, min_x, min_y, max_x, max_y)) {
+                    touched = 1;
+                }
+                px = qx;
+                py = qy;
+            }
+        }
+        which++;
+    }
+    if (!saw) {
+        return 0;
+    }
+    return crossing ? touched : all_inside;
+}
+
+/* A window contains the whole circle. A crossing box meets the circumference. */
+static int circle_in_box(const UcadEntity *entity, double min_x, double min_y, double max_x, double max_y, int crossing)
+{
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    if (!ucad_circle_world(entity, &cx, &cy, &radius)) {
+        return 0;
+    }
+    int inside = point_in_box(cx - radius, cy, min_x, min_y, max_x, max_y) &&
+                 point_in_box(cx + radius, cy, min_x, min_y, max_x, max_y) &&
+                 point_in_box(cx, cy - radius, min_x, min_y, max_x, max_y) &&
+                 point_in_box(cx, cy + radius, min_x, min_y, max_x, max_y);
+    if (!crossing) {
+        return inside;
+    }
+    double qx = cx < min_x ? min_x : (cx > max_x ? max_x : cx);
+    double qy = cy < min_y ? min_y : (cy > max_y ? max_y : cy);
+    double near_d = hypot(cx - qx, cy - qy);
+    double far_d = hypot(cx - min_x, cy - min_y);
+    double d10 = hypot(cx - max_x, cy - min_y);
+    double d01 = hypot(cx - min_x, cy - max_y);
+    double d11 = hypot(cx - max_x, cy - max_y);
+    if (d10 > far_d) {
+        far_d = d10;
+    }
+    if (d01 > far_d) {
+        far_d = d01;
+    }
+    if (d11 > far_d) {
+        far_d = d11;
+    }
+    return near_d <= radius && far_d >= radius;
+}
+
+/* A window contains the whole sweep. A crossing box meets that stroke. */
+static int arc_in_box(const UcadEntity *entity, double min_x, double min_y, double max_x, double max_y, int crossing)
+{
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    double a0 = 0.0;
+    double a1 = 0.0;
+    if (!ucad_arc_world(entity, &cx, &cy, &radius, &a0, &a1)) {
+        return 0;
+    }
+    const int steps = 24;
+    int all_inside = 1;
+    int touched = 0;
+    double px = cx + radius * cos(a0);
+    double py = cy + radius * sin(a0);
+    for (int step = 0; step <= steps; step++) {
+        double t = a0 + (a1 - a0) * ((double)step / (double)steps);
+        double qx = cx + radius * cos(t);
+        double qy = cy + radius * sin(t);
+        if (step == steps) {
+            qx = cx + radius * cos(a1);
+            qy = cy + radius * sin(a1);
+        }
+        if (!point_in_box(qx, qy, min_x, min_y, max_x, max_y)) {
+            all_inside = 0;
+        } else {
+            touched = 1;
+        }
+        if (step > 0 && segment_hits_box(px, py, qx, qy, min_x, min_y, max_x, max_y)) {
+            touched = 1;
+        }
+        px = qx;
+        py = qy;
+    }
+    return crossing ? touched : all_inside;
+}
+
+void ucad_lines_select_box(UcadDrawing *drawing, double x0, double y0, double x1, double y1, int crossing, int shift)
+{
+    if (!drawing || !isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
+        return;
+    }
+    double min_x = x0 < x1 ? x0 : x1;
+    double max_x = x0 < x1 ? x1 : x0;
+    double min_y = y0 < y1 ? y0 : y1;
+    double max_y = y0 < y1 ? y1 : y0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity_pickable(drawing, entity)) {
+            continue;
+        }
+        int hit = 0;
+        if (entity->kind == UCAD_ENT_POLY) {
+            hit = poly_in_box(drawing, entity, min_x, min_y, max_x, max_y, crossing);
+        } else if (entity->kind == UCAD_ENT_CIRCLE) {
+            hit = circle_in_box(entity, min_x, min_y, max_x, max_y, crossing);
+        } else if (entity->kind == UCAD_ENT_ARC) {
+            hit = arc_in_box(entity, min_x, min_y, max_x, max_y, crossing);
+        } else {
+            double ax = 0.0;
+            double ay = 0.0;
+            double bx = 0.0;
+            double by = 0.0;
+            if (!line_world(entity, &ax, &ay, &bx, &by)) {
+                continue;
+            }
+            int inside = point_in_box(ax, ay, min_x, min_y, max_x, max_y) &&
+                         point_in_box(bx, by, min_x, min_y, max_x, max_y);
+            hit = inside;
+            if (!hit && crossing) {
+                hit = segment_hits_box(ax, ay, bx, by, min_x, min_y, max_x, max_y);
+            }
+        }
+        if (!hit) {
+            continue;
+        }
+        if (shift) {
+            entity->selected = 0;
+        } else {
+            select_add(drawing, entity);
+        }
+    }
+}
+
+static int on_infinite_line(double x, double y, double x0, double y0, double dx, double dy, double len, double tol)
+{
+    double cross = (x - x0) * dy - (y - y0) * dx;
+    return fabs(cross) / len <= tol;
+}
+
+typedef struct JoinLine {
+    int index;
+    int order;
+    double x0, y0, x1, y1;
+} JoinLine;
+
+typedef struct JoinSeg {
+    int head;
+    int nline;
+    int order;
+    int look;
+    double x0, y0, x1, y1;
+    int link[2];
+    int link_at[2];
+    int used;
+    int emit;
+} JoinSeg;
+
+static int join_find(int *parent, int i)
+{
+    int root = i;
+    while (parent[root] != root) {
+        root = parent[root];
+    }
+    while (parent[i] != root) {
+        int next = parent[i];
+        parent[i] = root;
+        i = next;
+    }
+    return root;
+}
+
+static void join_point(const JoinSeg *seg, int end, double *x, double *y)
+{
+    if (end == 0) {
+        *x = seg->x0;
+        *y = seg->y0;
+    } else {
+        *x = seg->x1;
+        *y = seg->y1;
+    }
+}
+
+static int join_degree(const JoinSeg *seg)
+{
+    return (seg->link[0] >= 0) + (seg->link[1] >= 0);
+}
+
+static int join_other_end(const JoinSeg *segs, int start)
+{
+    int prev = -1;
+    int cur = start;
+    for (int guard = 0; guard < 100000; guard++) {
+        int next = -1;
+        if (segs[cur].link[0] >= 0 && segs[cur].link[0] != prev) {
+            next = segs[cur].link[0];
+        }
+        if (segs[cur].link[1] >= 0 && segs[cur].link[1] != prev) {
+            next = segs[cur].link[1];
+        }
+        if (next < 0 || next == start) {
+            return cur;
+        }
+        prev = cur;
+        cur = next;
+    }
+    return cur;
+}
+
+static void join_label(UcadDrawing *drawing, UcadEntity *created, const UcadEntity *saved, double nx0, double ny0,
+                       double nx1, double ny1)
+{
+    const char *label = entity_string(drawing, saved->text0);
+    if (!label[0]) {
+        clear_label_fields(created);
+        return;
+    }
+    double along = saved->u3;
+    if (!isfinite(along)) {
+        along = 0.5;
+    }
+    if (along < 0.0) {
+        along = 0.0;
+    }
+    if (along > 1.0) {
+        along = 1.0;
+    }
+    double sdx = saved->x2 - saved->x;
+    double sdy = saved->y2 - saved->y;
+    double slen = hypot(sdx, sdy);
+    double ux = slen > 0.0 ? sdx / slen : 1.0;
+    double uy = slen > 0.0 ? sdy / slen : 0.0;
+    double ax = saved->x + along * sdx;
+    double ay = saved->y + along * sdy;
+    double ndx = nx1 - nx0;
+    double ndy = ny1 - ny0;
+    double nlen2 = ndx * ndx + ndy * ndy;
+    double new_along = 0.5;
+    if (nlen2 > 0.0) {
+        new_along = ((ax - nx0) * ndx + (ay - ny0) * ndy) / nlen2;
+    }
+    if (new_along < 0.0) {
+        new_along = 0.0;
+    }
+    if (new_along > 1.0) {
+        new_along = 1.0;
+    }
+    double side = saved->u4;
+    if (ux * ndx + uy * ndy < 0.0) {
+        side = -side;
+    }
+    created->text0 = saved->text0;
+    created->u2 = saved->u2;
+    created->u3 = new_along;
+    created->u4 = side;
+}
+
+static int emit_join_line(UcadDrawing *drawing, const UcadEntity *look, double x0, double y0, double x1, double y1)
+{
+    UcadEntity saved = *look;
+    UcadEntity *created = new_model_entity(drawing);
+    if (!created) {
+        return 0;
+    }
+    set_world_line(created, x0, y0, x1, y1);
+    copy_line_look(created, &saved);
+    join_label(drawing, created, &saved, x0, y0, x1, y1);
+    select_add(drawing, created);
+    return 1;
+}
+
+static int emit_join_poly(UcadDrawing *drawing, const UcadEntity *look, const double *xs, const double *ys, int n,
+                          int closed)
+{
+    UcadEntity saved = *look;
+    int base = drawing->vert_count;
+    for (int i = 0; i < n; i++) {
+        if (!push_vert(drawing, xs[i], ys[i])) {
+            drawing->vert_count = base;
+            return 0;
+        }
+    }
+    UcadEntity *created = new_model_entity(drawing);
+    if (!created) {
+        drawing->vert_count = base;
+        return 0;
+    }
+    copy_line_look(created, &saved);
+    created->kind = UCAD_ENT_POLY;
+    created->flags = closed ? UCAD_POLY_CLOSED : 0;
+    created->vert0 = base;
+    created->nvert = n;
+    created->nz = 1.0;
+    clear_label_fields(created);
+    select_add(drawing, created);
+    return 1;
+}
+
+static void undo_join_emits(UcadDrawing *drawing, int ent0, int vert0)
+{
+    for (int i = ent0; i < drawing->ent_count; i++) {
+        drawing->entities[i].kind = UCAD_ENT_NONE;
+        drawing->entities[i].selected = 0;
+    }
+    drawing->vert_count = vert0;
+}
+
+static int join_emit_open(UcadDrawing *drawing, JoinSeg *segs, int start, double *px, double *py)
+{
+    int free_end = segs[start].link[0] < 0 ? 0 : 1;
+    int prev = -1;
+    int cur = start;
+    int at = free_end;
+    int look = segs[start].look;
+    int look_order = segs[start].order;
+    join_point(&segs[cur], at, &px[0], &py[0]);
+    int count = 1;
+    for (int guard = 0; guard < 100000; guard++) {
+        segs[cur].used = 1;
+        segs[cur].emit = 1;
+        if (segs[cur].order < look_order) {
+            look_order = segs[cur].order;
+            look = segs[cur].look;
+        }
+        int other = 1 - at;
+        join_point(&segs[cur], other, &px[count], &py[count]);
+        count++;
+        int next = segs[cur].link[other];
+        if (next < 0 || next == prev) {
+            break;
+        }
+        int arrive = segs[cur].link_at[other];
+        prev = cur;
+        cur = next;
+        at = arrive;
+    }
+    UcadEntity saved = drawing->entities[look];
+    return emit_join_poly(drawing, &saved, px, py, count, 0);
+}
+
+static int join_emit_closed(UcadDrawing *drawing, JoinSeg *segs, int start, double *px, double *py)
+{
+    int look = segs[start].look;
+    int look_order = segs[start].order;
+    int cur = start;
+    int at = 0;
+    join_point(&segs[cur], at, &px[0], &py[0]);
+    int count = 1;
+    for (int guard = 0; guard < 100000; guard++) {
+        segs[cur].used = 1;
+        if (segs[cur].order < look_order) {
+            look_order = segs[cur].order;
+            look = segs[cur].look;
+        }
+        int other = 1 - at;
+        int next = segs[cur].link[other];
+        int arrive = segs[cur].link_at[other];
+        if (next < 0 || next == start) {
+            break;
+        }
+        join_point(&segs[cur], other, &px[count], &py[count]);
+        count++;
+        cur = next;
+        at = arrive;
+    }
+    if (count < 3) {
+        return 1;
+    }
+    UcadEntity saved = drawing->entities[look];
+    if (!emit_join_poly(drawing, &saved, px, py, count, 1)) {
+        return 0;
+    }
+    cur = start;
+    at = 0;
+    for (int guard = 0; guard < 100000; guard++) {
+        segs[cur].emit = 1;
+        int other = 1 - at;
+        int next = segs[cur].link[other];
+        int arrive = segs[cur].link_at[other];
+        if (next < 0 || next == start) {
+            break;
+        }
+        cur = next;
+        at = arrive;
+    }
+    return 1;
+}
+
+int ucad_lines_join(UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return 0;
+    }
+    int slots = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].selected && line_pickable(drawing, &drawing->entities[i])) {
+            slots++;
+        }
+    }
+    if (slots < 2) {
+        return 0;
+    }
+    JoinLine *lines = calloc((size_t)slots, sizeof(JoinLine));
+    JoinSeg *segs = calloc((size_t)slots, sizeof(JoinSeg));
+    int *parent = calloc((size_t)slots, sizeof(int));
+    int *gnext = calloc((size_t)slots, sizeof(int));
+    int *ghead = calloc((size_t)slots, sizeof(int));
+    double *px = calloc((size_t)slots + 1, sizeof(double));
+    double *py = calloc((size_t)slots + 1, sizeof(double));
+    if (!lines || !segs || !parent || !gnext || !ghead || !px || !py) {
+        free(lines);
+        free(segs);
+        free(parent);
+        free(gnext);
+        free(ghead);
+        free(px);
+        free(py);
+        return -1;
+    }
+    int n = 0;
+    double scale = 1.0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || !line_pickable(drawing, entity)) {
+            continue;
+        }
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        if (!line_world(entity, &x0, &y0, &x1, &y1)) {
+            continue;
+        }
+        scale = coord_scale(x0, y0, scale);
+        scale = coord_scale(x1, y1, scale);
+        if (!(hypot(x1 - x0, y1 - y0) > line_tol(scale))) {
+            continue;
+        }
+        lines[n].index = i;
+        lines[n].order = entity->selected;
+        lines[n].x0 = x0;
+        lines[n].y0 = y0;
+        lines[n].x1 = x1;
+        lines[n].y1 = y1;
+        parent[n] = n;
+        ghead[n] = -1;
+        n++;
+    }
+    if (n < 2) {
+        free(lines);
+        free(segs);
+        free(parent);
+        free(gnext);
+        free(ghead);
+        free(px);
+        free(py);
+        return 0;
+    }
+    double tol = line_tol(scale);
+    for (int i = 0; i < n; i++) {
+        double dx = lines[i].x1 - lines[i].x0;
+        double dy = lines[i].y1 - lines[i].y0;
+        double len = hypot(dx, dy);
+        if (!(len > tol)) {
+            continue;
+        }
+        for (int j = i + 1; j < n; j++) {
+            if (on_infinite_line(lines[j].x0, lines[j].y0, lines[i].x0, lines[i].y0, dx, dy, len, tol) &&
+                on_infinite_line(lines[j].x1, lines[j].y1, lines[i].x0, lines[i].y0, dx, dy, len, tol)) {
+                parent[join_find(parent, j)] = join_find(parent, i);
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int root = join_find(parent, i);
+        gnext[i] = ghead[root];
+        ghead[root] = i;
+    }
+    int nseg = 0;
+    for (int root = 0; root < n; root++) {
+        if (ghead[root] < 0 || join_find(parent, root) != root) {
+            continue;
+        }
+        JoinSeg *seg = &segs[nseg];
+        seg->head = ghead[root];
+        seg->link[0] = -1;
+        seg->link[1] = -1;
+        seg->nline = 0;
+        seg->order = lines[seg->head].order;
+        seg->look = lines[seg->head].index;
+        int look_slot = seg->head;
+        for (int k = seg->head; k >= 0; k = gnext[k]) {
+            seg->nline++;
+            if (lines[k].order < seg->order) {
+                seg->order = lines[k].order;
+                seg->look = lines[k].index;
+                look_slot = k;
+            }
+        }
+        double dx = lines[look_slot].x1 - lines[look_slot].x0;
+        double dy = lines[look_slot].y1 - lines[look_slot].y0;
+        double len = hypot(dx, dy);
+        double ux = dx / len;
+        double uy = dy / len;
+        double min_t = 0.0;
+        double max_t = len;
+        seg->x0 = lines[look_slot].x0;
+        seg->y0 = lines[look_slot].y0;
+        seg->x1 = lines[look_slot].x1;
+        seg->y1 = lines[look_slot].y1;
+        for (int k = seg->head; k >= 0; k = gnext[k]) {
+            double ends[2][2] = {{lines[k].x0, lines[k].y0}, {lines[k].x1, lines[k].y1}};
+            for (int e = 0; e < 2; e++) {
+                double t = (ends[e][0] - lines[look_slot].x0) * ux + (ends[e][1] - lines[look_slot].y0) * uy;
+                if (t < min_t) {
+                    min_t = t;
+                    seg->x0 = ends[e][0];
+                    seg->y0 = ends[e][1];
+                }
+                if (t > max_t) {
+                    max_t = t;
+                    seg->x1 = ends[e][0];
+                    seg->y1 = ends[e][1];
+                }
+            }
+        }
+        nseg++;
+    }
+    /* An endpoint that meets more than one other endpoint is a branch and stays open. */
+    for (int a = 0; a < nseg; a++) {
+        for (int ea = 0; ea < 2; ea++) {
+            int hits = 0;
+            int best_b = -1;
+            int best_eb = 0;
+            double ax = 0.0;
+            double ay = 0.0;
+            join_point(&segs[a], ea, &ax, &ay);
+            for (int b = 0; b < nseg; b++) {
+                if (a == b) {
+                    continue;
+                }
+                for (int eb = 0; eb < 2; eb++) {
+                    double bx = 0.0;
+                    double by = 0.0;
+                    join_point(&segs[b], eb, &bx, &by);
+                    if (hypot(ax - bx, ay - by) <= tol) {
+                        hits++;
+                        best_b = b;
+                        best_eb = eb;
+                    }
+                }
+            }
+            if (hits == 1) {
+                segs[a].link[ea] = best_b;
+                segs[a].link_at[ea] = best_eb;
+            }
+        }
+    }
+    for (int a = 0; a < nseg; a++) {
+        for (int ea = 0; ea < 2; ea++) {
+            int b = segs[a].link[ea];
+            if (b < 0) {
+                continue;
+            }
+            int eb = segs[a].link_at[ea];
+            if (segs[b].link[eb] != a || segs[b].link_at[eb] != ea) {
+                segs[a].link[ea] = -1;
+            }
+        }
+    }
+    int ent0 = drawing->ent_count;
+    int vert0 = drawing->vert_count;
+    int failed = 0;
+    int made = 0;
+    for (int i = 0; i < nseg; i++) {
+        if (segs[i].used || join_degree(&segs[i]) != 1) {
+            continue;
+        }
+        int other = join_other_end(segs, i);
+        int start = segs[other].order < segs[i].order ? other : i;
+        if (!join_emit_open(drawing, segs, start, px, py)) {
+            failed = 1;
+            break;
+        }
+        made++;
+    }
+    if (!failed) {
+        for (int i = 0; i < nseg; i++) {
+            if (segs[i].used || join_degree(&segs[i]) != 2) {
+                continue;
+            }
+            int start = i;
+            int prev = -1;
+            int cur = i;
+            for (int guard = 0; guard < nseg + 1; guard++) {
+                if (segs[cur].order < segs[start].order) {
+                    start = cur;
+                }
+                int next = -1;
+                for (int e = 0; e < 2; e++) {
+                    if (segs[cur].link[e] >= 0 && segs[cur].link[e] != prev) {
+                        next = segs[cur].link[e];
+                    }
+                }
+                if (next < 0 || next == i) {
+                    break;
+                }
+                prev = cur;
+                cur = next;
+            }
+            if (!join_emit_closed(drawing, segs, start, px, py)) {
+                failed = 1;
+                break;
+            }
+            if (segs[start].emit) {
+                made++;
+            }
+        }
+    }
+    if (!failed) {
+        for (int i = 0; i < nseg; i++) {
+            if (segs[i].used || segs[i].nline < 2) {
+                continue;
+            }
+            UcadEntity saved = drawing->entities[segs[i].look];
+            if (!emit_join_line(drawing, &saved, segs[i].x0, segs[i].y0, segs[i].x1, segs[i].y1)) {
+                failed = 1;
+                break;
+            }
+            segs[i].emit = 1;
+            segs[i].used = 1;
+            made++;
+        }
+    }
+    if (failed) {
+        undo_join_emits(drawing, ent0, vert0);
+        free(lines);
+        free(segs);
+        free(parent);
+        free(gnext);
+        free(ghead);
+        free(px);
+        free(py);
+        return -1;
+    }
+    if (made == 0) {
+        free(lines);
+        free(segs);
+        free(parent);
+        free(gnext);
+        free(ghead);
+        free(px);
+        free(py);
+        return 0;
+    }
+    for (int s = 0; s < nseg; s++) {
+        if (!segs[s].emit) {
+            continue;
+        }
+        for (int k = segs[s].head; k >= 0; k = gnext[k]) {
+            UcadEntity *entity = &drawing->entities[lines[k].index];
+            entity->kind = UCAD_ENT_NONE;
+            entity->selected = 0;
+            clear_label_fields(entity);
+        }
+    }
+    drawing->modified = 1;
+    free(lines);
+    free(segs);
+    free(parent);
+    free(gnext);
+    free(ghead);
+    free(px);
+    free(py);
+    return 1;
+}
+
+int ucad_line_break(UcadDrawing *drawing, int index, double px, double py, double qx, double qy)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count) {
+        return 0;
+    }
+    if (!isfinite(px) || !isfinite(py) || !isfinite(qx) || !isfinite(qy)) {
+        return 0;
+    }
+    UcadEntity saved = drawing->entities[index];
+    if (!line_pickable(drawing, &saved)) {
+        return 0;
+    }
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+    if (!line_world(&saved, &x0, &y0, &x1, &y1)) {
+        return 0;
+    }
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len2 = dx * dx + dy * dy;
+    double scale = coord_scale(x0, y0, 1.0);
+    scale = coord_scale(x1, y1, scale);
+    if (!(len2 > line_tol(scale) * line_tol(scale))) {
+        return 0;
+    }
+    double t0 = ((px - x0) * dx + (py - y0) * dy) / len2;
+    double t1 = ((qx - x0) * dx + (qy - y0) * dy) / len2;
+    if (t0 > t1) {
+        double swap = t0;
+        t0 = t1;
+        t1 = swap;
+    }
+    if (t0 < 0.0) {
+        t0 = 0.0;
+    }
+    if (t1 > 1.0) {
+        t1 = 1.0;
+    }
+    double tol = line_tol(scale) / sqrt(len2);
+    int point_break = t1 - t0 <= tol;
+    if (point_break && (t0 <= tol || t0 >= 1.0 - tol)) {
+        return 0;
+    }
+    if (point_break) {
+        t1 = t0;
+    }
+    int keep_left = t0 > tol;
+    int keep_right = t1 < 1.0 - tol;
+    double along = saved.u3;
+    if (!isfinite(along)) {
+        along = 0.5;
+    }
+    if (along < 0.0) {
+        along = 0.0;
+    }
+    if (along > 1.0) {
+        along = 1.0;
+    }
+    int has_label = entity_string(drawing, saved.text0)[0] != 0;
+    int label_left = 0;
+    int label_right = 0;
+    double left_along = 0.0;
+    double right_along = 0.0;
+    if (has_label && keep_left && along <= t0 + 1.0e-9) {
+        label_left = 1;
+        left_along = t0 > 1.0e-12 ? along / t0 : 0.0;
+    } else if (has_label && keep_right && along >= t1 - 1.0e-9) {
+        label_right = 1;
+        right_along = (1.0 - t1) > 1.0e-12 ? (along - t1) / (1.0 - t1) : 0.0;
+    }
+    double lx1 = x0 + t0 * dx;
+    double ly1 = y0 + t0 * dy;
+    double rx0 = x0 + t1 * dx;
+    double ry0 = y0 + t1 * dy;
+    if (!keep_left && !keep_right) {
+        UcadEntity *entity = &drawing->entities[index];
+        entity->kind = UCAD_ENT_NONE;
+        entity->selected = 0;
+        clear_label_fields(entity);
+        drawing->modified = 1;
+        return 1;
+    }
+    if (keep_left && keep_right) {
+        UcadEntity *created = new_model_entity(drawing);
+        if (!created) {
+            return -1;
+        }
+        UcadEntity *entity = &drawing->entities[index];
+        set_world_line(entity, x0, y0, lx1, ly1);
+        copy_line_look(entity, &saved);
+        if (label_left) {
+            entity->text0 = saved.text0;
+            entity->u2 = saved.u2;
+            entity->u3 = left_along;
+            entity->u4 = saved.u4;
+        } else {
+            clear_label_fields(entity);
+        }
+        entity->selected = 0;
+        created = &drawing->entities[drawing->ent_count - 1];
+        set_world_line(created, rx0, ry0, x1, y1);
+        copy_line_look(created, &saved);
+        if (label_right) {
+            created->text0 = saved.text0;
+            created->u2 = saved.u2;
+            created->u3 = right_along;
+            created->u4 = saved.u4;
+        } else {
+            clear_label_fields(created);
+        }
+        created->selected = 0;
+        drawing->modified = 1;
+        return 1;
+    }
+    UcadEntity *entity = &drawing->entities[index];
+    if (keep_left) {
+        set_world_line(entity, x0, y0, lx1, ly1);
+        copy_line_look(entity, &saved);
+        if (label_left) {
+            entity->text0 = saved.text0;
+            entity->u2 = saved.u2;
+            entity->u3 = left_along;
+            entity->u4 = saved.u4;
+        } else {
+            clear_label_fields(entity);
+        }
+    } else {
+        set_world_line(entity, rx0, ry0, x1, y1);
+        copy_line_look(entity, &saved);
+        if (label_right) {
+            entity->text0 = saved.text0;
+            entity->u2 = saved.u2;
+            entity->u3 = right_along;
+            entity->u4 = saved.u4;
+        } else {
+            clear_label_fields(entity);
+        }
+    }
+    entity->selected = 0;
+    drawing->modified = 1;
+    return 1;
+}
+
+static int trim_push(double **ts, int *n, int *cap, double t, double tol)
+{
+    if (!(t > tol && t < 1.0 - tol) || !isfinite(t)) {
+        return 1;
+    }
+    for (int i = 0; i < *n; i++) {
+        if (fabs((*ts)[i] - t) <= tol) {
+            return 1;
+        }
+    }
+    if (*n + 1 > *cap) {
+        int next = *cap > 0 ? *cap * 2 : 8;
+        double *grown = realloc(*ts, (size_t)next * sizeof(double));
+        if (!grown) {
+            return 0;
+        }
+        *ts = grown;
+        *cap = next;
+    }
+    (*ts)[(*n)++] = t;
+    return 1;
+}
+
+static int trim_cross_t(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy,
+                        double umin, double umax, double *t)
+{
+    double rx = bx - ax;
+    double ry = by - ay;
+    double sx = dx - cx;
+    double sy = dy - cy;
+    double n1 = hypot(rx, ry);
+    double n2 = hypot(sx, sy);
+    double den = rx * sy - ry * sx;
+    if (!(n1 > 1.0e-12) || !(n2 > 1.0e-12) || fabs(den) / (n1 * n2) < 1.0e-12) {
+        return 0;
+    }
+    double uu = ((cx - ax) * ry - (cy - ay) * rx) / den;
+    if (uu < umin - 1.0e-9 || uu > umax + 1.0e-9) {
+        return 0;
+    }
+    *t = ((cx - ax) * sy - (cy - ay) * sx) / den;
+    return isfinite(*t);
+}
+
+static int trim_on_sweep(double x0, double y0, double x1, double y1, double t, double cx, double cy, double a0,
+                         double a1)
+{
+    double px = x0 + t * (x1 - x0);
+    double py = y0 + t * (y1 - y0);
+    return sweep_contains(atan2(py - cy, px - cx), a0, a1);
+}
+
+static int trim_circle_hits(double x0, double y0, double x1, double y1, double cx, double cy, double radius, int arc,
+                            double a0, double a1, double **ts, int *n, int *cap, double tol)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double fx = x0 - cx;
+    double fy = y0 - cy;
+    double aa = dx * dx + dy * dy;
+    if (!(aa > 0.0) || !(radius > 0.0)) {
+        return 1;
+    }
+    double bb = 2.0 * (fx * dx + fy * dy);
+    double cc = fx * fx + fy * fy - radius * radius;
+    double disc = bb * bb - 4.0 * aa * cc;
+    if (disc < -1.0e-8 * aa) {
+        return 1;
+    }
+    if (disc < 0.0) {
+        disc = 0.0;
+    }
+    double root = sqrt(disc);
+    double hit[2];
+    int count = 1;
+    hit[0] = (-bb - root) / (2.0 * aa);
+    hit[1] = (-bb + root) / (2.0 * aa);
+    if (root > 1.0e-12) {
+        count = 2;
+    }
+    for (int i = 0; i < count; i++) {
+        if (arc && !trim_on_sweep(x0, y0, x1, y1, hit[i], cx, cy, a0, a1)) {
+            continue;
+        }
+        if (!trim_push(ts, n, cap, hit[i], tol)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int trim_from_cutter(const UcadDrawing *drawing, const UcadEntity *cutter, double x0, double y0, double x1,
+                            double y1, double **ts, int *n, int *cap, double tol)
+{
+    if (cutter->kind == UCAD_ENT_LINE) {
+        double cx = 0.0;
+        double cy = 0.0;
+        double dx = 0.0;
+        double dy = 0.0;
+        double t = 0.0;
+        if (!line_world(cutter, &cx, &cy, &dx, &dy)) {
+            return 1;
+        }
+        if (trim_cross_t(x0, y0, x1, y1, cx, cy, dx, dy, 0.0, 1.0, &t) && !trim_push(ts, n, cap, t, tol)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (cutter->kind == UCAD_ENT_XLINE || cutter->kind == UCAD_ENT_RAY) {
+        double px = 0.0;
+        double py = 0.0;
+        double qx = 0.0;
+        double qy = 0.0;
+        double t = 0.0;
+        map_ocs(cutter, cutter->x, cutter->y, cutter->z, &px, &py);
+        map_ocs(cutter, cutter->x + cutter->x2, cutter->y + cutter->y2, cutter->z, &qx, &qy);
+        double umin = cutter->kind == UCAD_ENT_RAY ? 0.0 : -1.0e300;
+        if (trim_cross_t(x0, y0, x1, y1, px, py, qx, qy, umin, 1.0e300, &t) && !trim_push(ts, n, cap, t, tol)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (cutter->kind == UCAD_ENT_CIRCLE || cutter->kind == UCAD_ENT_ARC) {
+        if (!(cutter->u0 > 0.0)) {
+            return 1;
+        }
+        double cx = 0.0;
+        double cy = 0.0;
+        double sx = 0.0;
+        double sy = 0.0;
+        world_xy(cutter, cutter->x, cutter->y, cutter->z, &cx, &cy);
+        world_xy(cutter, cutter->x + cutter->u0, cutter->y, cutter->z, &sx, &sy);
+        double radius = hypot(sx - cx, sy - cy);
+        double a0 = 0.0;
+        double a1 = 0.0;
+        int arc = cutter->kind == UCAD_ENT_ARC;
+        if (arc) {
+            double ra0 = cutter->u1 * (k_pi / 180.0);
+            double ra1 = cutter->u2 * (k_pi / 180.0);
+            if (ra1 <= ra0) {
+                ra1 += k_pi * 2.0;
+            }
+            world_arc_sweep(cutter, cutter->x, cutter->y, ra0, ra1, &a0, &a1);
+        }
+        return trim_circle_hits(x0, y0, x1, y1, cx, cy, radius, arc, a0, a1, ts, n, cap, tol);
+    }
+    if (cutter->kind == UCAD_ENT_POLY && poly_span_ok(drawing, cutter) && cutter->nvert >= 2) {
+        int which = 0;
+        int arc = 0;
+        double ax = 0.0;
+        double ay = 0.0;
+        double bx = 0.0;
+        double by = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        while (poly_segment_at(drawing, cutter, which, &arc, &ax, &ay, &bx, &by, &cx, &cy, &radius, &a0, &a1)) {
+            if (arc) {
+                if (!trim_circle_hits(x0, y0, x1, y1, cx, cy, radius, 1, a0, a1, ts, n, cap, tol)) {
+                    return 0;
+                }
+            } else {
+                double t = 0.0;
+                if (trim_cross_t(x0, y0, x1, y1, ax, ay, bx, by, 0.0, 1.0, &t) && !trim_push(ts, n, cap, t, tol)) {
+                    return 0;
+                }
+            }
+            which++;
+        }
+    }
+    return 1;
+}
+
+static int trim_collect(const UcadDrawing *drawing, int target, double x0, double y0, double x1, double y1,
+                        int all_edges, double **ts, int *n, double tol)
+{
+    int cap = 0;
+    *ts = NULL;
+    *n = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *cutter = &drawing->entities[i];
+        if (i == target || cutter->kind == UCAD_ENT_NONE || cutter->block_owned || layer_hidden(drawing, cutter->layer)) {
+            continue;
+        }
+        if (!all_edges && !cutter->selected) {
+            continue;
+        }
+        if (!trim_from_cutter(drawing, cutter, x0, y0, x1, y1, ts, n, &cap, tol)) {
+            free(*ts);
+            *ts = NULL;
+            *n = 0;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int trim_span(const double *ts, int n, double pick, double tol, double *left, double *right)
+{
+    double lo = 0.0;
+    double hi = 1.0;
+    int bounded = 0;
+    for (int i = 0; i < n; i++) {
+        if (ts[i] < pick - tol && ts[i] > lo) {
+            lo = ts[i];
+            bounded = 1;
+        }
+        if (ts[i] > pick + tol && ts[i] < hi) {
+            hi = ts[i];
+            bounded = 1;
+        }
+    }
+    if (!bounded || !(hi - lo > tol)) {
+        return 0;
+    }
+    *left = lo;
+    *right = hi;
+    return 1;
+}
+
+static int trim_pick_t(double x0, double y0, double x1, double y1, double x, double y, double *pick, double *tol)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len = hypot(dx, dy);
+    double scale = coord_scale(x0, y0, 1.0);
+    scale = coord_scale(x1, y1, scale);
+    if (!(len > line_tol(scale))) {
+        return 0;
+    }
+    double t = ((x - x0) * dx + (y - y0) * dy) / (len * len);
+    if (t < -0.05 || t > 1.05) {
+        return 0;
+    }
+    if (t < 0.0) {
+        t = 0.0;
+    }
+    if (t > 1.0) {
+        t = 1.0;
+    }
+    *pick = t;
+    *tol = line_tol(scale) / len;
+    return 1;
+}
+
+static int trim_line(UcadDrawing *drawing, int index, double x, double y, int all_edges)
+{
+    UcadEntity saved = drawing->entities[index];
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double pick = 0.0;
+    double tol = 0.0;
+    if (!line_pickable(drawing, &saved) || !line_world(&saved, &x0, &y0, &x1, &y1) ||
+        !trim_pick_t(x0, y0, x1, y1, x, y, &pick, &tol)) {
+        return 0;
+    }
+    double *ts = NULL;
+    int n = 0;
+    if (!trim_collect(drawing, index, x0, y0, x1, y1, all_edges, &ts, &n, tol)) {
+        return -1;
+    }
+    double left = 0.0;
+    double right = 1.0;
+    int spanned = trim_span(ts, n, pick, tol, &left, &right);
+    free(ts);
+    if (!spanned) {
+        return 0;
+    }
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    return ucad_line_break(drawing, index, x0 + left * dx, y0 + left * dy, x0 + right * dx, y0 + right * dy);
+}
+
+static int trim_poly_straight(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (!poly_span_ok(drawing, entity) || entity->nvert < 2 || (entity->flags & UCAD_POLY_SPLINE)) {
+        return 0;
+    }
+    for (int i = 0; i < entity->nvert; i++) {
+        const UcadVertex *vert = &drawing->verts[entity->vert0 + i];
+        if (!poly_kept(entity, vert)) {
+            continue;
+        }
+        if (fabs(vert->bulge) > 1.0e-12) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int trim_chain_add(double *xs, double *ys, int *n, int cap, double x, double y, double tol)
+{
+    if (*n > 0 && hypot(xs[*n - 1] - x, ys[*n - 1] - y) <= tol) {
+        return 1;
+    }
+    if (*n >= cap) {
+        return 0;
+    }
+    xs[*n] = x;
+    ys[*n] = y;
+    (*n)++;
+    return 1;
+}
+
+static int trim_emit_poly(UcadDrawing *drawing, const UcadEntity *look, const double *xs, const double *ys, int n)
+{
+    if (n < 2) {
+        return 1;
+    }
+    UcadEntity saved = *look;
+    int base = drawing->vert_count;
+    for (int i = 0; i < n; i++) {
+        if (!push_vert(drawing, xs[i], ys[i])) {
+            drawing->vert_count = base;
+            return 0;
+        }
+    }
+    UcadEntity *created = new_model_entity(drawing);
+    if (!created) {
+        drawing->vert_count = base;
+        return 0;
+    }
+    copy_line_look(created, &saved);
+    created->kind = UCAD_ENT_POLY;
+    created->flags = 0;
+    created->vert0 = base;
+    created->nvert = n;
+    created->nz = 1.0;
+    created->selected = 0;
+    clear_label_fields(created);
+    return 1;
+}
+
+static void trim_rollback(UcadDrawing *drawing, int ent0, int vert0)
+{
+    for (int i = ent0; i < drawing->ent_count; i++) {
+        drawing->entities[i].kind = UCAD_ENT_NONE;
+        drawing->entities[i].selected = 0;
+    }
+    drawing->vert_count = vert0;
+}
+
+static int trim_poly(UcadDrawing *drawing, int index, double x, double y, int all_edges)
+{
+    UcadEntity saved = drawing->entities[index];
+    if (!entity_pickable(drawing, &saved) || saved.kind != UCAD_ENT_POLY || !trim_poly_straight(drawing, &saved)) {
+        return 2;
+    }
+    int closed = (saved.flags & UCAD_POLY_CLOSED) != 0;
+    int n = 0;
+    for (int i = 0; i < saved.nvert; i++) {
+        if (poly_kept(&saved, &drawing->verts[saved.vert0 + i])) {
+            n++;
+        }
+    }
+    int nseg = closed ? n : n - 1;
+    if (n < 2 || nseg < 1) {
+        return 2;
+    }
+    double *xs = calloc((size_t)n, sizeof(double));
+    double *ys = calloc((size_t)n, sizeof(double));
+    if (!xs || !ys) {
+        free(xs);
+        free(ys);
+        return -1;
+    }
+    int kept = 0;
+    for (int i = 0; i < saved.nvert; i++) {
+        const UcadVertex *vert = &drawing->verts[saved.vert0 + i];
+        if (!poly_kept(&saved, vert)) {
+            continue;
+        }
+        map_ocs(&saved, vert->x, vert->y, vert->z, &xs[kept], &ys[kept]);
+        kept++;
+    }
+    int which = -1;
+    double best = -1.0;
+    double pick = 0.0;
+    double tol = 0.0;
+    double sx0 = 0.0;
+    double sy0 = 0.0;
+    double sx1 = 0.0;
+    double sy1 = 0.0;
+    for (int seg = 0; seg < nseg; seg++) {
+        int b = closed && seg + 1 == n ? 0 : seg + 1;
+        double dist = hypot(x - xs[seg], y - ys[seg]);
+        double dx = xs[b] - xs[seg];
+        double dy = ys[b] - ys[seg];
+        double len2 = dx * dx + dy * dy;
+        double t = 0.0;
+        double qx = xs[seg];
+        double qy = ys[seg];
+        if (len2 > 0.0) {
+            t = ((x - xs[seg]) * dx + (y - ys[seg]) * dy) / len2;
+            if (t < 0.0) {
+                t = 0.0;
+            }
+            if (t > 1.0) {
+                t = 1.0;
+            }
+            qx = xs[seg] + t * dx;
+            qy = ys[seg] + t * dy;
+            dist = hypot(x - qx, y - qy);
+        }
+        if (which < 0 || dist < best) {
+            which = seg;
+            best = dist;
+            sx0 = xs[seg];
+            sy0 = ys[seg];
+            sx1 = xs[b];
+            sy1 = ys[b];
+        }
+    }
+    if (which < 0 || !trim_pick_t(sx0, sy0, sx1, sy1, x, y, &pick, &tol)) {
+        free(xs);
+        free(ys);
+        return 0;
+    }
+    double *ts = NULL;
+    int hits = 0;
+    if (!trim_collect(drawing, index, sx0, sy0, sx1, sy1, all_edges, &ts, &hits, tol)) {
+        free(xs);
+        free(ys);
+        return -1;
+    }
+    double left = 0.0;
+    double right = 1.0;
+    int spanned = trim_span(ts, hits, pick, tol, &left, &right);
+    free(ts);
+    if (!spanned) {
+        free(xs);
+        free(ys);
+        return 0;
+    }
+    double px0 = sx0 + left * (sx1 - sx0);
+    double py0 = sy0 + left * (sy1 - sy0);
+    double px1 = sx0 + right * (sx1 - sx0);
+    double py1 = sy0 + right * (sy1 - sy0);
+    double scale = coord_scale(sx0, sy0, 1.0);
+    scale = coord_scale(sx1, sy1, scale);
+    double gap = line_tol(scale);
+    int cap = n + 2;
+    double *cx = calloc((size_t)cap, sizeof(double));
+    double *cy = calloc((size_t)cap, sizeof(double));
+    double *dxs = NULL;
+    double *dys = NULL;
+    if (!closed) {
+        dxs = calloc((size_t)cap, sizeof(double));
+        dys = calloc((size_t)cap, sizeof(double));
+    }
+    if (!cx || !cy || (!closed && (!dxs || !dys))) {
+        free(xs);
+        free(ys);
+        free(cx);
+        free(cy);
+        free(dxs);
+        free(dys);
+        return -1;
+    }
+    int ent0 = drawing->ent_count;
+    int vert0 = drawing->vert_count;
+    int failed = 0;
+    if (closed) {
+        int count = 0;
+        if (right < 1.0 - tol) {
+            trim_chain_add(cx, cy, &count, cap, px1, py1, gap);
+        }
+        int start = (which + 1) % n;
+        for (int i = 0; i < n; i++) {
+            int at = (start + i) % n;
+            trim_chain_add(cx, cy, &count, cap, xs[at], ys[at], gap);
+        }
+        if (left > tol) {
+            trim_chain_add(cx, cy, &count, cap, px0, py0, gap);
+        }
+        if (count >= 2 && !trim_emit_poly(drawing, &saved, cx, cy, count)) {
+            failed = 1;
+        }
+    } else {
+        int head = 0;
+        int tail = 0;
+        for (int i = 0; i <= which; i++) {
+            trim_chain_add(cx, cy, &head, cap, xs[i], ys[i], gap);
+        }
+        if (left > tol) {
+            trim_chain_add(cx, cy, &head, cap, px0, py0, gap);
+        }
+        if (right < 1.0 - tol) {
+            trim_chain_add(dxs, dys, &tail, cap, px1, py1, gap);
+        }
+        for (int i = which + 1; i < n; i++) {
+            trim_chain_add(dxs, dys, &tail, cap, xs[i], ys[i], gap);
+        }
+        if ((head >= 2 && !trim_emit_poly(drawing, &saved, cx, cy, head)) ||
+            (tail >= 2 && !trim_emit_poly(drawing, &saved, dxs, dys, tail))) {
+            failed = 1;
+        }
+    }
+    free(xs);
+    free(ys);
+    free(cx);
+    free(cy);
+    free(dxs);
+    free(dys);
+    if (failed) {
+        trim_rollback(drawing, ent0, vert0);
+        return -1;
+    }
+    drawing->entities[index].kind = UCAD_ENT_NONE;
+    drawing->entities[index].selected = 0;
+    drawing->modified = 1;
+    return 1;
+}
+
+static double wrap_turn(double angle)
+{
+    const double turn = k_pi * 2.0;
+    angle = fmod(angle, turn);
+    if (angle < 0.0) {
+        angle += turn;
+    }
+    if (!(angle < turn)) {
+        angle = 0.0;
+    }
+    return angle;
+}
+
+static int trim_push_angle(double **ang, int *n, int *cap, double angle, double tol)
+{
+    const double turn = k_pi * 2.0;
+    if (!isfinite(angle)) {
+        return 1;
+    }
+    angle = wrap_turn(angle);
+    for (int i = 0; i < *n; i++) {
+        double gap = fabs((*ang)[i] - angle);
+        if (gap > k_pi) {
+            gap = turn - gap;
+        }
+        if (gap <= tol) {
+            return 1;
+        }
+    }
+    if (*n + 1 > *cap) {
+        int next = *cap > 0 ? *cap * 2 : 8;
+        double *grown = realloc(*ang, (size_t)next * sizeof(double));
+        if (!grown) {
+            return 0;
+        }
+        *ang = grown;
+        *cap = next;
+    }
+    (*ang)[(*n)++] = angle;
+    return 1;
+}
+
+static int trim_segment_angles(double x0, double y0, double x1, double y1, double umin, double umax, double cx,
+                               double cy, double radius, double **ang, int *n, int *cap, double tol)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double fx = x0 - cx;
+    double fy = y0 - cy;
+    double aa = dx * dx + dy * dy;
+    if (!(aa > 0.0) || !(radius > 0.0)) {
+        return 1;
+    }
+    double bb = 2.0 * (fx * dx + fy * dy);
+    double cc = fx * fx + fy * fy - radius * radius;
+    double disc = bb * bb - 4.0 * aa * cc;
+    if (disc < -1.0e-8 * aa) {
+        return 1;
+    }
+    if (disc < 0.0) {
+        disc = 0.0;
+    }
+    double root = sqrt(disc);
+    double hit[2];
+    int count = 1;
+    hit[0] = (-bb - root) / (2.0 * aa);
+    hit[1] = (-bb + root) / (2.0 * aa);
+    if (root > 1.0e-12) {
+        count = 2;
+    }
+    for (int i = 0; i < count; i++) {
+        if (hit[i] < umin - 1.0e-9 || hit[i] > umax + 1.0e-9) {
+            continue;
+        }
+        double px = x0 + hit[i] * dx;
+        double py = y0 + hit[i] * dy;
+        if (!trim_push_angle(ang, n, cap, atan2(py - cy, px - cx), tol)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int trim_two_circle_angles(double cx, double cy, double radius, double ox, double oy, double orad, int limit,
+                                  double a0, double a1, double **ang, int *n, int *cap, double tol)
+{
+    double dx = ox - cx;
+    double dy = oy - cy;
+    double dist = hypot(dx, dy);
+    if (!(dist > 1.0e-12) || dist > radius + orad || dist < fabs(radius - orad)) {
+        return 1;
+    }
+    double along = (radius * radius - orad * orad + dist * dist) / (2.0 * dist);
+    double rise2 = radius * radius - along * along;
+    if (rise2 < -1.0e-8) {
+        return 1;
+    }
+    if (rise2 < 0.0) {
+        rise2 = 0.0;
+    }
+    double rise = sqrt(rise2);
+    double ux = dx / dist;
+    double uy = dy / dist;
+    double px = cx + along * ux;
+    double py = cy + along * uy;
+    double vx = -uy * rise;
+    double vy = ux * rise;
+    double hit_x[2];
+    double hit_y[2];
+    int count = 1;
+    hit_x[0] = px + vx;
+    hit_y[0] = py + vy;
+    hit_x[1] = px - vx;
+    hit_y[1] = py - vy;
+    if (rise > 1.0e-12) {
+        count = 2;
+    }
+    for (int i = 0; i < count; i++) {
+        if (limit && !sweep_contains(atan2(hit_y[i] - oy, hit_x[i] - ox), a0, a1)) {
+            continue;
+        }
+        if (!trim_push_angle(ang, n, cap, atan2(hit_y[i] - cy, hit_x[i] - cx), tol)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int world_to_ocs(const UcadEntity *entity, double wx, double wy, double *ox, double *oy)
+{
+    Xform ocs = entity_ocs(entity, entity->z);
+    double det = ocs.m00 * ocs.m11 - ocs.m01 * ocs.m10;
+    if (!(fabs(det) > 1.0e-18)) {
+        return 0;
+    }
+    double dx = wx - ocs.tx;
+    double dy = wy - ocs.ty;
+    *ox = (ocs.m11 * dx - ocs.m01 * dy) / det;
+    *oy = (-ocs.m10 * dx + ocs.m00 * dy) / det;
+    return isfinite(*ox) && isfinite(*oy);
+}
+
+static int trim_cutter_angles(const UcadDrawing *drawing, const UcadEntity *cutter, double cx, double cy, double radius,
+                              double **ang, int *n, int *cap, double tol)
+{
+    if (cutter->kind == UCAD_ENT_LINE) {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        if (!line_world(cutter, &x0, &y0, &x1, &y1)) {
+            return 1;
+        }
+        return trim_segment_angles(x0, y0, x1, y1, 0.0, 1.0, cx, cy, radius, ang, n, cap, tol);
+    }
+    if (cutter->kind == UCAD_ENT_XLINE || cutter->kind == UCAD_ENT_RAY) {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        map_ocs(cutter, cutter->x, cutter->y, cutter->z, &x0, &y0);
+        map_ocs(cutter, cutter->x + cutter->x2, cutter->y + cutter->y2, cutter->z, &x1, &y1);
+        double umin = cutter->kind == UCAD_ENT_RAY ? 0.0 : -1.0e300;
+        return trim_segment_angles(x0, y0, x1, y1, umin, 1.0e300, cx, cy, radius, ang, n, cap, tol);
+    }
+    if (cutter->kind == UCAD_ENT_CIRCLE || cutter->kind == UCAD_ENT_ARC) {
+        if (!(cutter->u0 > 0.0)) {
+            return 1;
+        }
+        double ox = 0.0;
+        double oy = 0.0;
+        double sx = 0.0;
+        double sy = 0.0;
+        world_xy(cutter, cutter->x, cutter->y, cutter->z, &ox, &oy);
+        world_xy(cutter, cutter->x + cutter->u0, cutter->y, cutter->z, &sx, &sy);
+        double orad = hypot(sx - ox, sy - oy);
+        double a0 = 0.0;
+        double a1 = 0.0;
+        int arc = cutter->kind == UCAD_ENT_ARC;
+        if (arc) {
+            double ra0 = cutter->u1 * (k_pi / 180.0);
+            double ra1 = cutter->u2 * (k_pi / 180.0);
+            if (ra1 <= ra0) {
+                ra1 += k_pi * 2.0;
+            }
+            world_arc_sweep(cutter, cutter->x, cutter->y, ra0, ra1, &a0, &a1);
+        }
+        return trim_two_circle_angles(cx, cy, radius, ox, oy, orad, arc, a0, a1, ang, n, cap, tol);
+    }
+    if (cutter->kind == UCAD_ENT_POLY && poly_span_ok(drawing, cutter) && cutter->nvert >= 2) {
+        int which = 0;
+        int arc = 0;
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        double ox = 0.0;
+        double oy = 0.0;
+        double orad = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        while (poly_segment_at(drawing, cutter, which, &arc, &x0, &y0, &x1, &y1, &ox, &oy, &orad, &a0, &a1)) {
+            int ok = arc ? trim_two_circle_angles(cx, cy, radius, ox, oy, orad, 1, a0, a1, ang, n, cap, tol)
+                         : trim_segment_angles(x0, y0, x1, y1, 0.0, 1.0, cx, cy, radius, ang, n, cap, tol);
+            if (!ok) {
+                return 0;
+            }
+            which++;
+        }
+    }
+    return 1;
+}
+
+static double norm_deg(double radians);
+
+/* Kept arc is the complement of the gap that holds the pick, stored CCW in OCS degrees. */
+static int trim_arc_degrees(const UcadEntity *entity, double cx, double cy, double radius, double w0, double w1,
+                            double *u1, double *u2)
+{
+    double sweep = w1 - w0;
+    double mid = w0 + sweep * 0.5;
+    double wx0 = cx + radius * cos(w0);
+    double wy0 = cy + radius * sin(w0);
+    double wx1 = cx + radius * cos(w1);
+    double wy1 = cy + radius * sin(w1);
+    double wxm = cx + radius * cos(mid);
+    double wym = cy + radius * sin(mid);
+    double ox0 = 0.0;
+    double oy0 = 0.0;
+    double ox1 = 0.0;
+    double oy1 = 0.0;
+    double oxm = 0.0;
+    double oym = 0.0;
+    if (!world_to_ocs(entity, wx0, wy0, &ox0, &oy0) || !world_to_ocs(entity, wx1, wy1, &ox1, &oy1) ||
+        !world_to_ocs(entity, wxm, wym, &oxm, &oym)) {
+        return 0;
+    }
+    double d0 = norm_deg(atan2(oy0 - entity->y, ox0 - entity->x));
+    double d1 = norm_deg(atan2(oy1 - entity->y, ox1 - entity->x));
+    double dm = norm_deg(atan2(oym - entity->y, oxm - entity->x));
+    double ccw = d1 - d0;
+    if (ccw < 0.0) {
+        ccw += 360.0;
+    }
+    double rel = dm - d0;
+    if (rel < 0.0) {
+        rel += 360.0;
+    }
+    if (rel <= ccw + 1.0e-4) {
+        *u1 = d0;
+        *u2 = d1;
+    } else {
+        *u1 = d1;
+        *u2 = d0;
+    }
+    return 1;
+}
+
+static int trim_circle(UcadDrawing *drawing, int index, double x, double y, int all_edges)
+{
+    UcadEntity saved = drawing->entities[index];
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    if (!entity_pickable(drawing, &saved) || saved.kind != UCAD_ENT_CIRCLE ||
+        !ucad_circle_world(&saved, &cx, &cy, &radius)) {
+        return 2;
+    }
+    if (!(hypot(x - cx, y - cy) > 0.0)) {
+        return 0;
+    }
+    double scale = coord_scale(cx, cy, radius);
+    double tol = line_tol(scale) / radius;
+    double *ang = NULL;
+    int n = 0;
+    int cap = 0;
+    int failed = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *cutter = &drawing->entities[i];
+        if (i == index || cutter->kind == UCAD_ENT_NONE || cutter->block_owned ||
+            layer_hidden(drawing, cutter->layer)) {
+            continue;
+        }
+        if (!all_edges && !cutter->selected) {
+            continue;
+        }
+        if (!trim_cutter_angles(drawing, cutter, cx, cy, radius, &ang, &n, &cap, tol)) {
+            failed = 1;
+            break;
+        }
+    }
+    if (failed) {
+        free(ang);
+        return -1;
+    }
+    if (n < 2) {
+        free(ang);
+        return 0;
+    }
+    for (int i = 1; i < n; i++) {
+        double value = ang[i];
+        int j = i;
+        while (j > 0 && ang[j - 1] > value) {
+            ang[j] = ang[j - 1];
+            j--;
+        }
+        ang[j] = value;
+    }
+    double pick = wrap_turn(atan2(y - cy, x - cx));
+    int found = 0;
+    double lo = 0.0;
+    double hi = 0.0;
+    for (int i = 0; i < n; i++) {
+        double a = ang[i];
+        double b = i + 1 < n ? ang[i + 1] : ang[0] + k_pi * 2.0;
+        double p = pick < a ? pick + k_pi * 2.0 : pick;
+        if (p > a + tol && p < b - tol) {
+            lo = a;
+            hi = b;
+            found = 1;
+            break;
+        }
+    }
+    free(ang);
+    if (!found) {
+        return 0;
+    }
+    double w0 = hi;
+    double w1 = lo + k_pi * 2.0;
+    if (!(w1 - w0 > tol)) {
+        return 0;
+    }
+    double u1 = 0.0;
+    double u2 = 0.0;
+    if (!trim_arc_degrees(&saved, cx, cy, radius, w0, w1, &u1, &u2)) {
+        return 0;
+    }
+    UcadEntity *entity = &drawing->entities[index];
+    clear_label_fields(entity);
+    entity->kind = UCAD_ENT_ARC;
+    entity->selected = 0;
+    entity->u1 = u1;
+    entity->u2 = u2;
+    drawing->modified = 1;
+    return 1;
+}
+
+static int sweep_t(double ang, double a0, double a1, double *t)
+{
+    double sweep = a1 - a0;
+    double rel = ang - a0;
+    const double turn = k_pi * 2.0;
+    if (!(fabs(sweep) > 1.0e-12)) {
+        return 0;
+    }
+    if (sweep > 0.0) {
+        while (rel < -1.0e-9) {
+            rel += turn;
+        }
+        while (rel >= turn) {
+            rel -= turn;
+        }
+        if (rel > sweep + 1.0e-6) {
+            return 0;
+        }
+        if (rel < 0.0) {
+            rel = 0.0;
+        }
+        if (rel > sweep) {
+            rel = sweep;
+        }
+        *t = rel / sweep;
+        return 1;
+    }
+    while (rel > 1.0e-9) {
+        rel -= turn;
+    }
+    while (rel <= -turn) {
+        rel += turn;
+    }
+    if (rel < sweep - 1.0e-6) {
+        return 0;
+    }
+    if (rel > 0.0) {
+        rel = 0.0;
+    }
+    if (rel < sweep) {
+        rel = sweep;
+    }
+    *t = rel / sweep;
+    return 1;
+}
+
+/* An arc has ends, so one cutting edge shortens it and two edges around the pick split it. */
+static int trim_arc(UcadDrawing *drawing, int index, double x, double y, int all_edges)
+{
+    UcadEntity saved = drawing->entities[index];
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    double a0 = 0.0;
+    double a1 = 0.0;
+    if (!entity_pickable(drawing, &saved) || saved.kind != UCAD_ENT_ARC ||
+        !ucad_arc_world(&saved, &cx, &cy, &radius, &a0, &a1)) {
+        return 2;
+    }
+    if (!(hypot(x - cx, y - cy) > 0.0)) {
+        return 0;
+    }
+    double pick = 0.0;
+    if (!sweep_t(atan2(y - cy, x - cx), a0, a1, &pick)) {
+        double sx = cx + radius * cos(a0);
+        double sy = cy + radius * sin(a0);
+        double ex = cx + radius * cos(a1);
+        double ey = cy + radius * sin(a1);
+        pick = hypot(x - sx, y - sy) <= hypot(x - ex, y - ey) ? 0.0 : 1.0;
+    }
+    double scale = coord_scale(cx, cy, radius);
+    double length = radius * fabs(a1 - a0);
+    if (!(length > line_tol(scale))) {
+        return 0;
+    }
+    double tol = line_tol(scale) / length;
+    double ang_tol = line_tol(scale) / radius;
+    double *angs = NULL;
+    int n = 0;
+    int cap = 0;
+    int failed = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *cutter = &drawing->entities[i];
+        if (i == index || cutter->kind == UCAD_ENT_NONE || cutter->block_owned ||
+            layer_hidden(drawing, cutter->layer)) {
+            continue;
+        }
+        if (!all_edges && !cutter->selected) {
+            continue;
+        }
+        if (!trim_cutter_angles(drawing, cutter, cx, cy, radius, &angs, &n, &cap, ang_tol)) {
+            failed = 1;
+            break;
+        }
+    }
+    if (failed) {
+        free(angs);
+        return -1;
+    }
+    double *ts = NULL;
+    int nt = 0;
+    int tcap = 0;
+    for (int i = 0; i < n; i++) {
+        double t = 0.0;
+        if (!sweep_t(angs[i], a0, a1, &t)) {
+            continue;
+        }
+        if (!trim_push(&ts, &nt, &tcap, t, tol)) {
+            free(angs);
+            free(ts);
+            return -1;
+        }
+    }
+    free(angs);
+    double left = 0.0;
+    double right = 1.0;
+    int spanned = trim_span(ts, nt, pick, tol, &left, &right);
+    free(ts);
+    if (!spanned) {
+        return 0;
+    }
+    int have_a = left > tol;
+    int have_b = right < 1.0 - tol;
+    double u1a = 0.0;
+    double u2a = 0.0;
+    double u1b = 0.0;
+    double u2b = 0.0;
+    if (have_a) {
+        double w0 = a0;
+        double w1 = a0 + left * (a1 - a0);
+        if (!(fabs(w1 - w0) > ang_tol) || !trim_arc_degrees(&saved, cx, cy, radius, w0, w1, &u1a, &u2a)) {
+            have_a = 0;
+        }
+    }
+    if (have_b) {
+        double w0 = a0 + right * (a1 - a0);
+        double w1 = a1;
+        if (!(fabs(w1 - w0) > ang_tol) || !trim_arc_degrees(&saved, cx, cy, radius, w0, w1, &u1b, &u2b)) {
+            have_b = 0;
+        }
+    }
+    if (!have_a && !have_b) {
+        return 0;
+    }
+    if (have_a && have_b) {
+        UcadEntity *created = new_model_entity(drawing);
+        if (!created) {
+            return -1;
+        }
+        *created = saved;
+        created->selected = 0;
+        clear_label_fields(created);
+        created->u1 = u1b;
+        created->u2 = u2b;
+    }
+    UcadEntity *entity = &drawing->entities[index];
+    clear_label_fields(entity);
+    entity->kind = UCAD_ENT_ARC;
+    entity->selected = 0;
+    if (have_a) {
+        entity->u1 = u1a;
+        entity->u2 = u2a;
+    } else {
+        entity->u1 = u1b;
+        entity->u2 = u2b;
+    }
+    drawing->modified = 1;
+    return 1;
+}
+
+static double trim_stroke_gap(const UcadDrawing *drawing, const UcadEntity *entity, double x, double y)
+{
+    if (entity->kind == UCAD_ENT_LINE) {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        if (!line_world(entity, &x0, &y0, &x1, &y1)) {
+            return -1.0;
+        }
+        return sqrt(dist2_segment(x, y, x0, y0, x1, y1));
+    }
+    if (entity->kind == UCAD_ENT_CIRCLE) {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        if (!ucad_circle_world(entity, &cx, &cy, &radius)) {
+            return -1.0;
+        }
+        return fabs(hypot(x - cx, y - cy) - radius);
+    }
+    if (entity->kind == UCAD_ENT_ARC) {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        if (!ucad_arc_world(entity, &cx, &cy, &radius, &a0, &a1)) {
+            return -1.0;
+        }
+        double best = -1.0;
+        if (angle_on_travel(atan2(y - cy, x - cx), a0, a1)) {
+            best = fabs(hypot(x - cx, y - cy) - radius);
+        }
+        double ex = cx + radius * cos(a0);
+        double ey = cy + radius * sin(a0);
+        double gap = hypot(x - ex, y - ey);
+        if (best < 0.0 || gap < best) {
+            best = gap;
+        }
+        ex = cx + radius * cos(a1);
+        ey = cy + radius * sin(a1);
+        gap = hypot(x - ex, y - ey);
+        if (gap < best) {
+            best = gap;
+        }
+        return best;
+    }
+    if (entity->kind == UCAD_ENT_POLY) {
+        int which = 0;
+        int arc = 0;
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        double best = -1.0;
+        while (poly_segment_at(drawing, entity, which, &arc, &x0, &y0, &x1, &y1, &cx, &cy, &radius, &a0, &a1)) {
+            double dist2 = arc ? dist2_bulge(x, y, x0, y0, x1, y1, cx, cy, radius, a0, a1)
+                               : dist2_segment(x, y, x0, y0, x1, y1);
+            double gap = sqrt(dist2);
+            if (best < 0.0 || gap < best) {
+                best = gap;
+            }
+            which++;
+        }
+        return best;
+    }
+    return -1.0;
+}
+
+int ucad_trim_target_at(const UcadDrawing *drawing, double x, double y, double pad)
+{
+    if (!drawing || !isfinite(x) || !isfinite(y)) {
+        return -1;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    int found = -1;
+    double best = 0.0;
+    int best_selected = 0;
+    double tie = line_tol(coord_scale(x, y, 1.0));
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (!entity_pickable(drawing, entity)) {
+            continue;
+        }
+        double gap = trim_stroke_gap(drawing, entity, x, y);
+        if (gap < 0.0 || gap > pad) {
+            continue;
+        }
+        int selected = entity->selected != 0;
+        int take = found < 0 || gap < best - tie;
+        if (!take && gap <= best + tie && !selected && best_selected) {
+            take = 1;
+        }
+        if (!take) {
+            continue;
+        }
+        found = i;
+        best = gap;
+        best_selected = selected;
+    }
+    return found;
+}
+
+int ucad_entity_trim(UcadDrawing *drawing, int index, double x, double y, int all_edges)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count || !isfinite(x) || !isfinite(y)) {
+        return 0;
+    }
+    const UcadEntity *entity = &drawing->entities[index];
+    if (entity->kind == UCAD_ENT_NONE || entity->block_owned || layer_hidden(drawing, entity->layer)) {
+        return 0;
+    }
+    if (entity->kind == UCAD_ENT_LINE) {
+        return trim_line(drawing, index, x, y, all_edges);
+    }
+    if (entity->kind == UCAD_ENT_POLY) {
+        return trim_poly(drawing, index, x, y, all_edges);
+    }
+    if (entity->kind == UCAD_ENT_CIRCLE) {
+        return trim_circle(drawing, index, x, y, all_edges);
+    }
+    if (entity->kind == UCAD_ENT_ARC) {
+        return trim_arc(drawing, index, x, y, all_edges);
+    }
+    return 2;
+}
+
+static double norm_deg(double radians)
+{
+    double deg = radians * (180.0 / k_pi);
+    if (!isfinite(deg)) {
+        return 0.0;
+    }
+    deg = fmod(deg, 360.0);
+    if (deg < 0.0) {
+        deg += 360.0;
+    }
+    if (!(deg < 360.0)) {
+        deg = 0.0;
+    }
+    return deg;
+}
+
+static void drop_new_entities(UcadDrawing *drawing, int begin)
+{
+    for (int i = begin; i < drawing->ent_count; i++) {
+        drawing->entities[i].kind = UCAD_ENT_NONE;
+        drawing->entities[i].selected = 0;
+    }
+}
+
+static int explode_poly(UcadDrawing *drawing, int index)
+{
+    UcadEntity source = drawing->entities[index];
+    if (source.kind != UCAD_ENT_POLY || !poly_span_ok(drawing, &source) || source.nvert < 2) {
+        return 0;
+    }
+    int begin = drawing->ent_count;
+    int made = 0;
+    int which = 0;
+    int arc = 0;
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    double a0 = 0.0;
+    double a1 = 0.0;
+    while (poly_segment_at(drawing, &source, which, &arc, &x0, &y0, &x1, &y1, &cx, &cy, &radius, &a0, &a1)) {
+        which++;
+        if (!arc) {
+            double scale = coord_scale(x0, y0, 1.0);
+            scale = coord_scale(x1, y1, scale);
+            if (!(hypot(x1 - x0, y1 - y0) > line_tol(scale))) {
+                continue;
+            }
+        }
+        UcadEntity *created = new_model_entity(drawing);
+        if (!created) {
+            drop_new_entities(drawing, begin);
+            return -1;
+        }
+        if (arc) {
+            double start_rad = a0;
+            double end_rad = a1;
+            if (a1 < a0) {
+                start_rad = a1;
+                end_rad = a0;
+            }
+            created->kind = UCAD_ENT_ARC;
+            created->x = cx;
+            created->y = cy;
+            created->u0 = radius;
+            created->u1 = norm_deg(start_rad);
+            created->u2 = norm_deg(end_rad);
+            created->nz = 1.0;
+        } else {
+            set_world_line(created, x0, y0, x1, y1);
+        }
+        copy_line_look(created, &source);
+        created->flags = 0;
+        created->selected = 0;
+        made++;
+    }
+    if (made <= 0) {
+        return 0;
+    }
+    drawing->entities[index].kind = UCAD_ENT_NONE;
+    drawing->entities[index].selected = 0;
+    return made;
+}
+
+/* World displacement, expressed in this entity's plane. N=(0,0,1) stays (dx,dy).
+   N=(0,0,-1) becomes (-dx,dy), which is a move to the right in world space. */
+static int move_delta(const UcadEntity *entity, double dx, double dy, double *ox, double *oy)
+{
+    Xform ocs = entity_ocs(entity, 0.0);
+    double det = ocs.m00 * ocs.m11 - ocs.m01 * ocs.m10;
+    if (!(fabs(det) > 1.0e-18)) {
+        return 0;
+    }
+    *ox = (ocs.m11 * dx - ocs.m01 * dy) / det;
+    *oy = (-ocs.m10 * dx + ocs.m00 * dy) / det;
+    return 1;
+}
+
+static void move_point(double *x, double *y, double ox, double oy)
+{
+    *x += ox;
+    *y += oy;
+}
+
+static int move_verts(UcadDrawing *drawing, const UcadEntity *entity, double ox, double oy)
+{
+    if (entity->nvert <= 0 || !drawing->verts || entity->vert0 < 0 ||
+        entity->vert0 + entity->nvert > drawing->vert_count) {
+        return 0;
+    }
+    for (int i = 0; i < entity->nvert; i++) {
+        drawing->verts[entity->vert0 + i].x += ox;
+        drawing->verts[entity->vert0 + i].y += oy;
+    }
+    return 1;
+}
+
+static int move_capable(const UcadEntity *entity)
+{
+    switch (entity->kind) {
+    case UCAD_ENT_LINE:
+    case UCAD_ENT_POINT:
+    case UCAD_ENT_CIRCLE:
+    case UCAD_ENT_ARC:
+    case UCAD_ENT_ELLIPSE:
+    case UCAD_ENT_TEXT:
+    case UCAD_ENT_INSERT:
+    case UCAD_ENT_XLINE:
+    case UCAD_ENT_RAY:
+    case UCAD_ENT_TOLERANCE:
+    case UCAD_ENT_MLEADER:
+        return 1;
+    case UCAD_ENT_POLY:
+    case UCAD_ENT_SPLINE:
+    case UCAD_ENT_HATCH:
+    case UCAD_ENT_SOLID:
+    case UCAD_ENT_TRACE:
+    case UCAD_ENT_MLINE:
+    case UCAD_ENT_WIPEOUT:
+        return entity->nvert > 0;
+    default:
+        return 0;
+    }
+}
+
+static int move_entity(UcadDrawing *drawing, UcadEntity *entity, double dx, double dy)
+{
+    double ox = 0.0;
+    double oy = 0.0;
+    if (!move_delta(entity, dx, dy, &ox, &oy)) {
+        return 0;
+    }
+    switch (entity->kind) {
+    case UCAD_ENT_LINE:
+        move_point(&entity->x, &entity->y, ox, oy);
+        move_point(&entity->x2, &entity->y2, ox, oy);
+        return 1;
+    case UCAD_ENT_POINT:
+    case UCAD_ENT_CIRCLE:
+    case UCAD_ENT_ARC:
+    case UCAD_ENT_ELLIPSE:
+    case UCAD_ENT_INSERT:
+    case UCAD_ENT_XLINE:
+    case UCAD_ENT_RAY:
+    case UCAD_ENT_TOLERANCE:
+        move_point(&entity->x, &entity->y, ox, oy);
+        return 1;
+    case UCAD_ENT_TEXT:
+        move_point(&entity->x, &entity->y, ox, oy);
+        move_point(&entity->x2, &entity->y2, ox, oy);
+        return 1;
+    case UCAD_ENT_MLEADER:
+        if (entity->nvert > 0 && !move_verts(drawing, entity, ox, oy)) {
+            return 0;
+        }
+        move_point(&entity->x, &entity->y, ox, oy);
+        return 1;
+    case UCAD_ENT_POLY:
+    case UCAD_ENT_SPLINE:
+    case UCAD_ENT_HATCH:
+    case UCAD_ENT_SOLID:
+    case UCAD_ENT_TRACE:
+    case UCAD_ENT_MLINE:
+    case UCAD_ENT_WIPEOUT:
+        return move_verts(drawing, entity, ox, oy);
+    default:
+        return 0;
+    }
+}
+
+int ucad_entities_move(UcadDrawing *drawing, double dx, double dy)
+{
+    if (!drawing || !isfinite(dx) || !isfinite(dy)) {
+        return 0;
+    }
+    int zero = dx == 0.0 && dy == 0.0;
+    int count = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || entity->block_owned || !move_capable(entity)) {
+            continue;
+        }
+        if (zero) {
+            count++;
+            continue;
+        }
+        if (move_entity(drawing, entity, dx, dy)) {
+            count++;
+        }
+    }
+    if (count > 0 && !zero) {
+        drawing->modified = 1;
+    }
+    return count > 0;
+}
+
+static int reflect_world(double x, double y, double ax, double ay, double bx, double by, double *ox, double *oy)
+{
+    double dx = bx - ax;
+    double dy = by - ay;
+    double len2 = dx * dx + dy * dy;
+    if (!(len2 > 1.0e-18)) {
+        return 0;
+    }
+    double t = ((x - ax) * dx + (y - ay) * dy) / len2;
+    *ox = 2.0 * (ax + t * dx) - x;
+    *oy = 2.0 * (ay + t * dy) - y;
+    return isfinite(*ox) && isfinite(*oy);
+}
+
+static int world_on_plane(const UcadEntity *entity, double wx, double wy, double z, double *ox, double *oy)
+{
+    Xform ocs = entity_ocs(entity, z);
+    double det = ocs.m00 * ocs.m11 - ocs.m01 * ocs.m10;
+    if (!(fabs(det) > 1.0e-18)) {
+        return 0;
+    }
+    double dx = wx - ocs.tx;
+    double dy = wy - ocs.ty;
+    *ox = (ocs.m11 * dx - ocs.m01 * dy) / det;
+    *oy = (-ocs.m10 * dx + ocs.m00 * dy) / det;
+    return isfinite(*ox) && isfinite(*oy);
+}
+
+/* Stored plane point, reflected across the world line. */
+static int reflect_stored(const UcadEntity *entity, double x, double y, double z, double ax, double ay, double bx,
+                          double by, double *ox, double *oy)
+{
+    double wx = 0.0;
+    double wy = 0.0;
+    world_xy(entity, x, y, z, &wx, &wy);
+    double rx = 0.0;
+    double ry = 0.0;
+    if (!reflect_world(wx, wy, ax, ay, bx, by, &rx, &ry)) {
+        return 0;
+    }
+    return world_on_plane(entity, rx, ry, z, ox, oy);
+}
+
+static double wrap_deg(double deg)
+{
+    if (!isfinite(deg)) {
+        return 0.0;
+    }
+    deg = deg - floor(deg / 360.0) * 360.0;
+    if (deg < 0.0) {
+        deg += 360.0;
+    }
+    if (deg >= 360.0) {
+        deg -= 360.0;
+    }
+    return deg;
+}
+
+/* MIRRTEXT 0: a reflected baseline that would read backwards is turned upright. */
+static double readable_deg(double deg)
+{
+    deg = wrap_deg(deg);
+    if (deg > 90.0 && deg < 270.0) {
+        deg = wrap_deg(deg + 180.0);
+    }
+    return deg;
+}
+
+static int reflect_dir(const UcadEntity *entity, double x, double y, double ax, double ay, double bx, double by,
+                       double *ox, double *oy)
+{
+    double px = 0.0;
+    double py = 0.0;
+    double zx = 0.0;
+    double zy = 0.0;
+    if (!reflect_stored(entity, x, y, entity->z, ax, ay, bx, by, &px, &py) ||
+        !reflect_stored(entity, 0.0, 0.0, entity->z, ax, ay, bx, by, &zx, &zy)) {
+        return 0;
+    }
+    *ox = px - zx;
+    *oy = py - zy;
+    return isfinite(*ox) && isfinite(*oy);
+}
+
+static int reflect_degrees(const UcadEntity *entity, double deg, double ax, double ay, double bx, double by,
+                           double *out)
+{
+    double rad = deg * (k_pi / 180.0);
+    double dx = 0.0;
+    double dy = 0.0;
+    if (!reflect_dir(entity, cos(rad), sin(rad), ax, ay, bx, by, &dx, &dy)) {
+        return 0;
+    }
+    *out = atan2(dy, dx) * (180.0 / k_pi);
+    return 1;
+}
+
+static int push_vert_copy(UcadDrawing *drawing, const UcadVertex *src)
+{
+    if (!grow_to((void **)&drawing->verts, &drawing->vert_cap, drawing->vert_count + 1, DXF_MAX_VERTS,
+                 sizeof(UcadVertex))) {
+        return 0;
+    }
+    drawing->verts[drawing->vert_count++] = *src;
+    return 1;
+}
+
+static int clone_verts(UcadDrawing *drawing, UcadEntity *entity)
+{
+    int n = entity->nvert;
+    if (n <= 0) {
+        entity->vert0 = 0;
+        entity->nvert = 0;
+        return 1;
+    }
+    if (!drawing->verts || entity->vert0 < 0 || entity->vert0 + n > drawing->vert_count) {
+        return 0;
+    }
+    UcadVertex *saved = malloc((size_t)n * sizeof(UcadVertex));
+    if (!saved) {
+        return 0;
+    }
+    memcpy(saved, drawing->verts + entity->vert0, (size_t)n * sizeof(UcadVertex));
+    int at = drawing->vert_count;
+    int ok = 1;
+    for (int i = 0; ok && i < n; i++) {
+        ok = push_vert_copy(drawing, &saved[i]);
+    }
+    free(saved);
+    entity->vert0 = at;
+    entity->nvert = n;
+    return ok;
+}
+
+static int clone_scalars(UcadDrawing *drawing, int src, int n, int *out)
+{
+    if (n <= 0) {
+        *out = src;
+        return 1;
+    }
+    if (!drawing->scalars || src < 0 || src + n > drawing->scalar_count) {
+        return 0;
+    }
+    double *saved = malloc((size_t)n * sizeof(double));
+    if (!saved) {
+        return 0;
+    }
+    memcpy(saved, drawing->scalars + src, (size_t)n * sizeof(double));
+    int at = drawing->scalar_count;
+    int ok = 1;
+    for (int i = 0; ok && i < n; i++) {
+        ok = push_hatch_scalar(drawing, saved[i]);
+    }
+    free(saved);
+    *out = at;
+    return ok;
+}
+
+static int clone_patterns(UcadDrawing *drawing, UcadEntity *entity)
+{
+    int n = entity->extra1;
+    if (n <= 0) {
+        return 1;
+    }
+    if (!drawing->patterns || entity->extra0 < 0 || entity->extra0 + n > drawing->pattern_count) {
+        return 0;
+    }
+    UcadPattern *saved = malloc((size_t)n * sizeof(UcadPattern));
+    if (!saved) {
+        return 0;
+    }
+    memcpy(saved, drawing->patterns + entity->extra0, (size_t)n * sizeof(UcadPattern));
+    int at = drawing->pattern_count;
+    int ok = 1;
+    for (int i = 0; ok && i < n; i++) {
+        UcadPattern pat = saved[i];
+        int dashes = pat.ndash;
+        int dash_at = 0;
+        if (!clone_scalars(drawing, pat.dash0, dashes, &dash_at)) {
+            ok = 0;
+            break;
+        }
+        pat.dash0 = dash_at;
+        pat.ndash = dashes;
+        if (!push_hatch_pattern(drawing, pat)) {
+            ok = 0;
+        }
+    }
+    free(saved);
+    entity->extra0 = at;
+    entity->extra1 = n;
+    return ok;
+}
+
+static int clone_entity_at(UcadDrawing *drawing, int index)
+{
+    UcadEntity src = drawing->entities[index];
+    UcadEntity *dst = new_model_entity(drawing);
+    if (!dst) {
+        return 0;
+    }
+    *dst = src;
+    dst->selected = 0;
+    dst->block_owned = 0;
+    if (!clone_verts(drawing, dst)) {
+        return 0;
+    }
+    if (src.kind == UCAD_ENT_HATCH && !clone_patterns(drawing, dst)) {
+        return 0;
+    }
+    if (src.kind == UCAD_ENT_SPLINE && src.extra1 > 0) {
+        int knots = 0;
+        if (!clone_scalars(drawing, src.text0, src.extra1, &knots)) {
+            return 0;
+        }
+        dst->text0 = knots;
+    }
+    return 1;
+}
+
+static int mirror_verts(UcadDrawing *drawing, UcadEntity *entity, double ax, double ay, double bx, double by)
+{
+    if (entity->nvert <= 0) {
+        return 1;
+    }
+    if (!drawing->verts || entity->vert0 < 0 || entity->vert0 + entity->nvert > drawing->vert_count) {
+        return 0;
+    }
+    for (int i = 0; i < entity->nvert; i++) {
+        UcadVertex *vert = &drawing->verts[entity->vert0 + i];
+        double x = 0.0;
+        double y = 0.0;
+        if (!reflect_stored(entity, vert->x, vert->y, vert->z, ax, ay, bx, by, &x, &y)) {
+            return 0;
+        }
+        vert->x = x;
+        vert->y = y;
+        vert->bulge = -vert->bulge;
+    }
+    return 1;
+}
+
+static int mirror_patterns(UcadDrawing *drawing, UcadEntity *entity, double ax, double ay, double bx, double by)
+{
+    if (entity->extra1 <= 0) {
+        return 1;
+    }
+    if (!drawing->patterns || entity->extra0 < 0 || entity->extra0 + entity->extra1 > drawing->pattern_count) {
+        return 0;
+    }
+    for (int i = 0; i < entity->extra1; i++) {
+        UcadPattern *pat = &drawing->patterns[entity->extra0 + i];
+        double base_x = 0.0;
+        double base_y = 0.0;
+        double step_x = 0.0;
+        double step_y = 0.0;
+        double dir_x = 0.0;
+        double dir_y = 0.0;
+        if (!reflect_stored(entity, pat->bx, pat->by, entity->z, ax, ay, bx, by, &base_x, &base_y) ||
+            !reflect_stored(entity, pat->bx + pat->ox, pat->by + pat->oy, entity->z, ax, ay, bx, by, &step_x,
+                            &step_y) ||
+            !reflect_dir(entity, cos(pat->angle), sin(pat->angle), ax, ay, bx, by, &dir_x, &dir_y)) {
+            return 0;
+        }
+        pat->bx = base_x;
+        pat->by = base_y;
+        pat->ox = step_x - base_x;
+        pat->oy = step_y - base_y;
+        pat->angle = atan2(dir_y, dir_x);
+    }
+    return 1;
+}
+
+static int mirror_entity(UcadDrawing *drawing, UcadEntity *entity, double ax, double ay, double bx, double by)
+{
+    if (!move_capable(entity)) {
+        return 0;
+    }
+    switch (entity->kind) {
+    case UCAD_ENT_LINE: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_stored(entity, entity->x2, entity->y2, entity->z2, ax, ay, bx, by, &x2, &y2)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        entity->u4 = -entity->u4;
+        return 1;
+    }
+    case UCAD_ENT_POINT:
+    case UCAD_ENT_CIRCLE:
+    case UCAD_ENT_INSERT:
+    case UCAD_ENT_TOLERANCE: {
+        double x = 0.0;
+        double y = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        if (entity->kind == UCAD_ENT_INSERT) {
+            double rot = 0.0;
+            if (!reflect_degrees(entity, entity->u2, ax, ay, bx, by, &rot)) {
+                return 0;
+            }
+            entity->u2 = wrap_deg(rot);
+            entity->u0 = -entity->u0;
+        }
+        if (entity->kind == UCAD_ENT_TOLERANCE) {
+            double rot = 0.0;
+            if (!reflect_degrees(entity, entity->u1, ax, ay, bx, by, &rot)) {
+                return 0;
+            }
+            entity->u1 = readable_deg(rot);
+        }
+        return 1;
+    }
+    case UCAD_ENT_ARC: {
+        double x = 0.0;
+        double y = 0.0;
+        double start = 0.0;
+        double end = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_degrees(entity, entity->u1, ax, ay, bx, by, &start) ||
+            !reflect_degrees(entity, entity->u2, ax, ay, bx, by, &end)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->u1 = wrap_deg(end);
+        entity->u2 = wrap_deg(start);
+        return 1;
+    }
+    case UCAD_ENT_ELLIPSE: {
+        double x = 0.0;
+        double y = 0.0;
+        double mx = 0.0;
+        double my = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_stored(entity, entity->x + entity->x2, entity->y + entity->y2, entity->z, ax, ay, bx, by, &mx,
+                            &my)) {
+            return 0;
+        }
+        double t0 = entity->u1;
+        double t1 = entity->u2;
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = mx - x;
+        entity->y2 = my - y;
+        entity->u1 = -t1;
+        entity->u2 = -t0;
+        return 1;
+    }
+    case UCAD_ENT_TEXT: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        double rot = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_stored(entity, entity->x2, entity->y2, entity->z, ax, ay, bx, by, &x2, &y2) ||
+            !reflect_degrees(entity, entity->u1, ax, ay, bx, by, &rot)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        entity->u1 = readable_deg(rot);
+        return 1;
+    }
+    case UCAD_ENT_XLINE:
+    case UCAD_ENT_RAY: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_stored(entity, entity->x + entity->x2, entity->y + entity->y2, entity->z, ax, ay, bx, by, &x2,
+                            &y2)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2 - x;
+        entity->y2 = y2 - y;
+        return 1;
+    }
+    case UCAD_ENT_MLEADER: {
+        double x = 0.0;
+        double y = 0.0;
+        double rot = 0.0;
+        if (!mirror_verts(drawing, entity, ax, ay, bx, by) ||
+            !reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_degrees(entity, entity->u1, ax, ay, bx, by, &rot)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->u1 = readable_deg(rot);
+        return 1;
+    }
+    case UCAD_ENT_POLY:
+    case UCAD_ENT_SPLINE:
+    case UCAD_ENT_SOLID:
+    case UCAD_ENT_TRACE:
+    case UCAD_ENT_MLINE:
+    case UCAD_ENT_WIPEOUT:
+        return mirror_verts(drawing, entity, ax, ay, bx, by);
+    case UCAD_ENT_HATCH:
+        if (!mirror_verts(drawing, entity, ax, ay, bx, by)) {
+            return 0;
+        }
+        return mirror_patterns(drawing, entity, ax, ay, bx, by);
+    default:
+        return 0;
+    }
+}
+
+int ucad_entities_copy(UcadDrawing *drawing, double dx, double dy, int *out_first, int *out_count)
+{
+    if (out_first) {
+        *out_first = -1;
+    }
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!drawing || !isfinite(dx) || !isfinite(dy)) {
+        return 0;
+    }
+    int before = drawing->ent_count;
+    int vert0 = drawing->vert_count;
+    int pat0 = drawing->pattern_count;
+    int scalar0 = drawing->scalar_count;
+    int made = 0;
+    for (int i = 0; i < before; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || entity->block_owned || !move_capable(entity)) {
+            continue;
+        }
+        if (!clone_entity_at(drawing, i)) {
+            drawing->ent_count = before;
+            drawing->vert_count = vert0;
+            drawing->pattern_count = pat0;
+            drawing->scalar_count = scalar0;
+            return -1;
+        }
+        if ((dx != 0.0 || dy != 0.0) && !move_entity(drawing, &drawing->entities[drawing->ent_count - 1], dx, dy)) {
+            drawing->ent_count = before;
+            drawing->vert_count = vert0;
+            drawing->pattern_count = pat0;
+            drawing->scalar_count = scalar0;
+            return -1;
+        }
+        made++;
+    }
+    if (made > 0) {
+        drawing->modified = 1;
+    }
+    if (out_first) {
+        *out_first = made > 0 ? before : -1;
+    }
+    if (out_count) {
+        *out_count = made;
+    }
+    return made;
+}
+
+int ucad_entities_mirror(UcadDrawing *drawing, double ax, double ay, double bx, double by, int keep_source)
+{
+    if (!drawing || !isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by)) {
+        return 0;
+    }
+    double dx = bx - ax;
+    double dy = by - ay;
+    if (!(dx * dx + dy * dy > 1.0e-18)) {
+        return 0;
+    }
+    if (keep_source) {
+        int before = drawing->ent_count;
+        int made = ucad_entities_copy(drawing, 0.0, 0.0, NULL, NULL);
+        if (made <= 0) {
+            return made;
+        }
+        for (int i = before; i < drawing->ent_count; i++) {
+            UcadEntity *entity = &drawing->entities[i];
+            if (entity->kind == UCAD_ENT_NONE) {
+                continue;
+            }
+            if (!mirror_entity(drawing, entity, ax, ay, bx, by)) {
+                for (int j = before; j < drawing->ent_count; j++) {
+                    drawing->entities[j].kind = UCAD_ENT_NONE;
+                    drawing->entities[j].selected = 0;
+                }
+                return -1;
+            }
+        }
+        return made;
+    }
+    int made = 0;
+    int limit = drawing->ent_count;
+    for (int i = 0; i < limit; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || entity->block_owned || !move_capable(entity)) {
+            continue;
+        }
+        if (!mirror_entity(drawing, entity, ax, ay, bx, by)) {
+            return -1;
+        }
+        made++;
+    }
+    if (made > 0) {
+        drawing->modified = 1;
+    }
+    return made > 0 ? made : 0;
+}
+
+int ucad_entities_erase(UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return 0;
+    }
+    int count = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || entity->block_owned || entity->kind == UCAD_ENT_NONE) {
+            continue;
+        }
+        entity->kind = UCAD_ENT_NONE;
+        entity->selected = 0;
+        count++;
+    }
+    if (count > 0) {
+        drawing->modified = 1;
+    }
+    return count > 0;
+}
+
+int ucad_entities_explode(UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return 0;
+    }
+    int limit = drawing->ent_count;
+    int exploded = 0;
+    for (int i = 0; i < limit; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || !entity_pickable(drawing, entity) || entity->kind != UCAD_ENT_POLY) {
+            continue;
+        }
+        int made = explode_poly(drawing, i);
+        if (made < 0) {
+            return -1;
+        }
+        if (made > 0) {
+            exploded++;
+        }
+    }
+    if (exploded > 0) {
+        drawing->modified = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int same_segment(double x0, double y0, double x1, double y1, double ax, double ay, double bx, double by)
+{
+    double scale = coord_scale(x0, y0, 1.0);
+    scale = coord_scale(x1, y1, scale);
+    scale = coord_scale(ax, ay, scale);
+    scale = coord_scale(bx, by, scale);
+    double tol = line_tol(scale);
+    int forward = hypot(x0 - ax, y0 - ay) <= tol && hypot(x1 - bx, y1 - by) <= tol;
+    int back = hypot(x0 - bx, y0 - by) <= tol && hypot(x1 - ax, y1 - ay) <= tol;
+    return forward || back;
+}
+
+static int unit2(double x, double y, double *ux, double *uy)
+{
+    double len = hypot(x, y);
+    if (!(len > 1.0e-12) || !isfinite(len)) {
+        return 0;
+    }
+    *ux = x / len;
+    *uy = y / len;
+    return 1;
+}
+
+static int lines_meet(double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy,
+                      double *ix, double *iy)
+{
+    double d1x = bx - ax;
+    double d1y = by - ay;
+    double d2x = dx - cx;
+    double d2y = dy - cy;
+    double n1 = hypot(d1x, d1y);
+    double n2 = hypot(d2x, d2y);
+    double cross = d1x * d2y - d1y * d2x;
+    if (!(n1 > 1.0e-12) || !(n2 > 1.0e-12) || !isfinite(cross)) {
+        return 0;
+    }
+    if (fabs(cross) / (n1 * n2) < 1.0e-10) {
+        return 0;
+    }
+    double t = ((cx - ax) * d2y - (cy - ay) * d2x) / cross;
+    *ix = ax + t * d1x;
+    *iy = ay + t * d1y;
+    return isfinite(*ix) && isfinite(*iy);
+}
+
+/* u points from the intersection toward the pick. A pick on the intersection uses the farther end. */
+static int kept_dir(double ix, double iy, double x0, double y0, double x1, double y1, double px, double py,
+                    double *ux, double *uy)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len2 = dx * dx + dy * dy;
+    if (!(len2 > 0.0) || !isfinite(px) || !isfinite(py)) {
+        return 0;
+    }
+    double t = ((px - x0) * dx + (py - y0) * dy) / len2;
+    double qx = x0 + t * dx;
+    double qy = y0 + t * dy;
+    if (hypot(qx - ix, qy - iy) > 1.0e-9) {
+        return unit2(qx - ix, qy - iy, ux, uy);
+    }
+    double d0 = hypot(x0 - ix, y0 - iy);
+    double d1 = hypot(x1 - ix, y1 - iy);
+    if (d0 >= d1) {
+        return unit2(x0 - ix, y0 - iy, ux, uy);
+    }
+    return unit2(x1 - ix, y1 - iy, ux, uy);
+}
+
+static void farther_end(double ix, double iy, double ux, double uy, double x0, double y0, double x1, double y1,
+                        double *kx, double *ky)
+{
+    double t0 = (x0 - ix) * ux + (y0 - iy) * uy;
+    double t1 = (x1 - ix) * ux + (y1 - iy) * uy;
+    if (t0 >= t1) {
+        *kx = x0;
+        *ky = y0;
+    } else {
+        *kx = x1;
+        *ky = y1;
+    }
+}
+
+static void remap_line_label(UcadDrawing *drawing, UcadEntity *entity, const UcadEntity *saved, double ox0,
+                             double oy0, double ox1, double oy1, double nx0, double ny0, double nx1, double ny1)
+{
+    if (!entity_string(drawing, saved->text0)[0]) {
+        clear_label_fields(entity);
+        return;
+    }
+    double along = saved->u3;
+    if (!isfinite(along)) {
+        along = 0.5;
+    }
+    if (along < 0.0) {
+        along = 0.0;
+    }
+    if (along > 1.0) {
+        along = 1.0;
+    }
+    double lx = ox0 + along * (ox1 - ox0);
+    double ly = oy0 + along * (oy1 - oy0);
+    double ndx = nx1 - nx0;
+    double ndy = ny1 - ny0;
+    double nlen2 = ndx * ndx + ndy * ndy;
+    double scale = coord_scale(nx0, ny0, 1.0);
+    scale = coord_scale(nx1, ny1, scale);
+    if (!(nlen2 > line_tol(scale) * line_tol(scale))) {
+        clear_label_fields(entity);
+        return;
+    }
+    double t = ((lx - nx0) * ndx + (ly - ny0) * ndy) / nlen2;
+    if (t < -1.0e-8 || t > 1.0 + 1.0e-8) {
+        clear_label_fields(entity);
+        return;
+    }
+    if (t < 0.0) {
+        t = 0.0;
+    }
+    if (t > 1.0) {
+        t = 1.0;
+    }
+    double side = saved->u4;
+    if ((ox1 - ox0) * ndx + (oy1 - oy0) * ndy < 0.0) {
+        side = -side;
+    }
+    entity->text0 = saved->text0;
+    entity->u2 = saved->u2;
+    entity->u3 = t;
+    entity->u4 = side;
+}
+
+static void place_fillet_line(UcadDrawing *drawing, UcadEntity *entity, const UcadEntity *saved, double ox0,
+                              double oy0, double ox1, double oy1, double nx0, double ny0, double nx1, double ny1)
+{
+    set_world_line(entity, nx0, ny0, nx1, ny1);
+    copy_line_look(entity, saved);
+    remap_line_label(drawing, entity, saved, ox0, oy0, ox1, oy1, nx0, ny0, nx1, ny1);
+    entity->selected = 0;
+}
+
+/* Radius direction from the center to the tangent. The normal points the other way.
+   An exact axis skips atan2: atan2 of a negative value and -0 is a half turn. */
+static double fillet_end_angle(double nx, double ny)
+{
+    double x = -nx;
+    double y = -ny;
+    if (x == 0.0 && y == 0.0) {
+        return 0.0;
+    }
+    if (x == 0.0) {
+        return y > 0.0 ? k_pi * 0.5 : -k_pi * 0.5;
+    }
+    if (y == 0.0) {
+        return x > 0.0 ? 0.0 : k_pi;
+    }
+    return atan2(y, x);
+}
+
+int ucad_lines_fillet(UcadDrawing *drawing, int first, int second, double px, double py, double qx, double qy,
+                      double radius, int trim)
+{
+    if (!drawing || first < 0 || second < 0 || first >= drawing->ent_count || second >= drawing->ent_count) {
+        return 0;
+    }
+    if (first == second || !isfinite(radius) || radius < 0.0) {
+        return 0;
+    }
+    UcadEntity saved0 = drawing->entities[first];
+    UcadEntity saved1 = drawing->entities[second];
+    if (!line_pickable(drawing, &saved0) || !line_pickable(drawing, &saved1)) {
+        return 0;
+    }
+    double ax = 0.0;
+    double ay = 0.0;
+    double bx = 0.0;
+    double by = 0.0;
+    double cx = 0.0;
+    double cy = 0.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    if (!line_world(&saved0, &ax, &ay, &bx, &by) || !line_world(&saved1, &cx, &cy, &dx, &dy)) {
+        return 0;
+    }
+    double ix = 0.0;
+    double iy = 0.0;
+    if (!lines_meet(ax, ay, bx, by, cx, cy, dx, dy, &ix, &iy)) {
+        return -2;
+    }
+    double u1x = 0.0;
+    double u1y = 0.0;
+    double u2x = 0.0;
+    double u2y = 0.0;
+    if (!kept_dir(ix, iy, ax, ay, bx, by, px, py, &u1x, &u1y) ||
+        !kept_dir(ix, iy, cx, cy, dx, dy, qx, qy, &u2x, &u2y)) {
+        return 0;
+    }
+    double dot = u1x * u2x + u1y * u2y;
+    if (dot > 1.0) {
+        dot = 1.0;
+    }
+    if (dot < -1.0) {
+        dot = -1.0;
+    }
+    double theta = acos(dot);
+    if (!(theta > 1.0e-10) || !(k_pi - theta > 1.0e-10)) {
+        return -2;
+    }
+    double dist = 0.0;
+    if (radius > 0.0) {
+        double half = tan(theta * 0.5);
+        if (!(half > 1.0e-15) || !isfinite(half)) {
+            return 0;
+        }
+        dist = radius / half;
+    }
+    double t1x = ix + u1x * dist;
+    double t1y = iy + u1y * dist;
+    double t2x = ix + u2x * dist;
+    double t2y = iy + u2y * dist;
+    double k1x = ax;
+    double k1y = ay;
+    double k2x = cx;
+    double k2y = cy;
+    farther_end(ix, iy, u1x, u1y, ax, ay, bx, by, &k1x, &k1y);
+    farther_end(ix, iy, u2x, u2y, cx, cy, dx, dy, &k2x, &k2y);
+    int change0 = trim && !same_segment(ax, ay, bx, by, k1x, k1y, t1x, t1y);
+    int change1 = trim && !same_segment(cx, cy, dx, dy, k2x, k2y, t2x, t2y);
+    if (!change0 && !change1 && !(radius > 0.0)) {
+        return 2;
+    }
+    double sx = u1x + u2x;
+    double sy = u1y + u2y;
+    double slen = hypot(sx, sy);
+    if (radius > 0.0 && !(slen > 1.0e-15)) {
+        return 0;
+    }
+    int arc_index = -1;
+    if (radius > 0.0) {
+        if (!new_model_entity(drawing)) {
+            return -1;
+        }
+        arc_index = drawing->ent_count - 1;
+    }
+    if (change0) {
+        place_fillet_line(drawing, &drawing->entities[first], &saved0, ax, ay, bx, by, k1x, k1y, t1x, t1y);
+    }
+    if (change1) {
+        place_fillet_line(drawing, &drawing->entities[second], &saved1, cx, cy, dx, dy, k2x, k2y, t2x, t2y);
+    }
+    if (arc_index >= 0) {
+        double center = radius / sin(theta * 0.5);
+        double ccx = ix + sx / slen * center;
+        double ccy = iy + sy / slen * center;
+        /* The tangent sits on the line, so its angle is the normal of that line.
+           atan2(T - C) flips when the point is nearly on an axis. */
+        double n1x = -u1y;
+        double n1y = u1x;
+        if (n1x * u2x + n1y * u2y < 0.0) {
+            n1x = -n1x;
+            n1y = -n1y;
+        }
+        double n2x = -u2y;
+        double n2y = u2x;
+        if (n2x * u1x + n2y * u1y < 0.0) {
+            n2x = -n2x;
+            n2y = -n2y;
+        }
+        double a1 = fillet_end_angle(n1x, n1y);
+        double a2 = fillet_end_angle(n2x, n2y);
+        double sweep = k_pi - theta;
+        double ccw = a2 - a1;
+        const double turn = k_pi * 2.0;
+        ccw = fmod(ccw, turn);
+        if (ccw < 0.0) {
+            ccw += turn;
+        }
+        double start = a1;
+        double end = a2;
+        if (fabs(ccw - sweep) > 1.0e-4) {
+            start = a2;
+            end = a1;
+        }
+        UcadEntity *arc = &drawing->entities[arc_index];
+        copy_line_look(arc, &saved0);
+        arc->flags = 0;
+        arc->selected = 0;
+        clear_label_fields(arc);
+        arc->kind = UCAD_ENT_ARC;
+        arc->x = ccx;
+        arc->y = ccy;
+        arc->u0 = radius;
+        arc->u1 = norm_deg(start);
+        arc->u2 = norm_deg(end);
+        arc->z = 0.0;
+        arc->z2 = 0.0;
+        arc->nx = 0.0;
+        arc->ny = 0.0;
+        arc->nz = 1.0;
+    }
+    drawing->modified = 1;
+    return 1;
+}
+
+typedef struct FilletCorner {
+    double x, y;
+    double uix, uiy, uox, uoy;
+    double theta;
+    double reach;
+    int live;
+} FilletCorner;
+
+typedef struct FilletVert {
+    double x, y, bulge;
+} FilletVert;
+
+static void emit_fillet_corner(FilletVert *out, int *count, const FilletCorner *corner, double radius)
+{
+    if (!corner->live) {
+        out[*count].x = corner->x;
+        out[*count].y = corner->y;
+        out[*count].bulge = 0.0;
+        (*count)++;
+        return;
+    }
+    double tinx = corner->x + corner->uix * corner->reach;
+    double tiny = corner->y + corner->uiy * corner->reach;
+    double toutx = corner->x + corner->uox * corner->reach;
+    double touty = corner->y + corner->uoy * corner->reach;
+    double sx = corner->uix + corner->uox;
+    double sy = corner->uiy + corner->uoy;
+    double slen = hypot(sx, sy);
+    double sweep = k_pi - corner->theta;
+    double bulge = 0.0;
+    if (slen > 1.0e-15 && radius > 0.0) {
+        double center = radius / sin(corner->theta * 0.5);
+        double ccx = corner->x + sx / slen * center;
+        double ccy = corner->y + sy / slen * center;
+        double cross = (toutx - tinx) * (ccy - tiny) - (touty - tiny) * (ccx - tinx);
+        bulge = tan(sweep * 0.25);
+        if (cross < 0.0) {
+            bulge = -bulge;
+        }
+    }
+    out[*count].x = tinx;
+    out[*count].y = tiny;
+    out[*count].bulge = bulge;
+    (*count)++;
+    out[*count].x = toutx;
+    out[*count].y = touty;
+    out[*count].bulge = 0.0;
+    (*count)++;
+}
+
+int ucad_poly_fillet(UcadDrawing *drawing, int index, double radius)
+{
+    if (!drawing || index < 0 || index >= drawing->ent_count || !isfinite(radius) || radius < 0.0) {
+        return 0;
+    }
+    UcadEntity saved = drawing->entities[index];
+    if (saved.kind != UCAD_ENT_POLY || saved.block_owned || !poly_span_ok(drawing, &saved) || saved.nvert < 2) {
+        return 0;
+    }
+    if (layer_hidden(drawing, saved.layer)) {
+        return 0;
+    }
+    int mirror = poly_mirrored(&saved);
+    int count = 0;
+    for (int i = 0; i < saved.nvert; i++) {
+        const UcadVertex *vert = &drawing->verts[saved.vert0 + i];
+        if (!poly_kept(&saved, vert)) {
+            continue;
+        }
+        double bulge = mirror ? -vert->bulge : vert->bulge;
+        if (fabs(bulge) > 1.0e-8) {
+            return 0;
+        }
+        count++;
+    }
+    int closed = (saved.flags & UCAD_POLY_CLOSED) != 0;
+    if (count < 3) {
+        return 2;
+    }
+    FilletCorner *corners = calloc((size_t)count, sizeof(FilletCorner));
+    if (!corners) {
+        return -1;
+    }
+    int n = 0;
+    for (int i = 0; i < saved.nvert; i++) {
+        const UcadVertex *vert = &drawing->verts[saved.vert0 + i];
+        if (!poly_kept(&saved, vert)) {
+            continue;
+        }
+        map_ocs(&saved, vert->x, vert->y, vert->z, &corners[n].x, &corners[n].y);
+        n++;
+    }
+    int had = 0;
+    for (int c = 0; c < n; c++) {
+        int interior = closed || (c > 0 && c + 1 < n);
+        if (!interior) {
+            continue;
+        }
+        int prev = (c + n - 1) % n;
+        int next = (c + 1) % n;
+        if (!unit2(corners[prev].x - corners[c].x, corners[prev].y - corners[c].y, &corners[c].uix,
+                   &corners[c].uiy) ||
+            !unit2(corners[next].x - corners[c].x, corners[next].y - corners[c].y, &corners[c].uox,
+                   &corners[c].uoy)) {
+            continue;
+        }
+        double dot = corners[c].uix * corners[c].uox + corners[c].uiy * corners[c].uoy;
+        if (dot > 1.0) {
+            dot = 1.0;
+        }
+        if (dot < -1.0) {
+            dot = -1.0;
+        }
+        double theta = acos(dot);
+        if (!(theta > 1.0e-8) || !(k_pi - theta > 1.0e-8)) {
+            continue;
+        }
+        corners[c].theta = theta;
+        corners[c].live = 1;
+        had = 1;
+        if (radius > 0.0) {
+            double half = tan(theta * 0.5);
+            if (!(half > 1.0e-15)) {
+                corners[c].live = 0;
+                continue;
+            }
+            corners[c].reach = radius / half;
+        }
+    }
+    if (!had || !(radius > 0.0)) {
+        free(corners);
+        return 2;
+    }
+    int guard = n + 2;
+    while (guard-- > 0) {
+        int changed = 0;
+        int edges = closed ? n : n - 1;
+        for (int e = 0; e < edges; e++) {
+            int a = e;
+            int b = (e + 1) % n;
+            double len = hypot(corners[b].x - corners[a].x, corners[b].y - corners[a].y);
+            double limit = len + 1.0e-8 * (len > 1.0 ? len : 1.0);
+            if (corners[a].reach + corners[b].reach > limit) {
+                if (corners[a].reach > corners[b].reach) {
+                    corners[a].reach = 0.0;
+                    corners[a].live = 0;
+                } else {
+                    corners[b].reach = 0.0;
+                    corners[b].live = 0;
+                }
+                changed = 1;
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    int live = 0;
+    for (int c = 0; c < n; c++) {
+        if (corners[c].live) {
+            live++;
+        }
+    }
+    if (live <= 0) {
+        free(corners);
+        return -3;
+    }
+    FilletVert *out = calloc((size_t)n * 2, sizeof(FilletVert));
+    if (!out) {
+        free(corners);
+        return -1;
+    }
+    int out_n = 0;
+    if (closed) {
+        for (int e = 0; e < n; e++) {
+            emit_fillet_corner(out, &out_n, &corners[(e + 1) % n], radius);
+        }
+    } else {
+        emit_fillet_corner(out, &out_n, &corners[0], radius);
+        for (int c = 1; c + 1 < n; c++) {
+            emit_fillet_corner(out, &out_n, &corners[c], radius);
+        }
+        emit_fillet_corner(out, &out_n, &corners[n - 1], radius);
+    }
+    free(corners);
+    if (out_n < 2) {
+        free(out);
+        return 0;
+    }
+    int base = drawing->vert_count;
+    for (int i = 0; i < out_n; i++) {
+        if (!push_vert(drawing, out[i].x, out[i].y)) {
+            drawing->vert_count = base;
+            free(out);
+            return -1;
+        }
+        drawing->verts[drawing->vert_count - 1].bulge = out[i].bulge;
+    }
+    free(out);
+    UcadEntity *entity = &drawing->entities[index];
+    entity->vert0 = base;
+    entity->nvert = out_n;
+    entity->flags &= ~UCAD_POLY_SPLINE;
+    entity->nx = 0.0;
+    entity->ny = 0.0;
+    entity->nz = 1.0;
+    entity->z = 0.0;
+    entity->z2 = 0.0;
+    entity->selected = 0;
+    drawing->modified = 1;
+    return 1;
 }
 
 static void resolve_color(const Walk *walk, const UcadEntity *entity, int layer, int *aci, int *truecolor)
@@ -8035,16 +13351,24 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
     }
     if (entity->kind == UCAD_ENT_CIRCLE) {
         double radius = entity->u0;
+        UcadColor stroke_color = color;
+        if (entity->selected) {
+            stroke_color = rgb_color(0x00, 0x7A, 0xCC);
+        }
         if (!(radius > 0.0)) {
-            stroke(walk, entity->x, entity->y, entity->x, entity->y, color);
+            stroke(walk, entity->x, entity->y, entity->x, entity->y, stroke_color);
             walk->xf = saved_ocs;
             return;
         }
-        tess_curve(walk, entity->x, entity->y, radius, 0.0, 0.0, radius, 0.0, k_pi * 2.0, color);
+        tess_curve(walk, entity->x, entity->y, radius, 0.0, 0.0, radius, 0.0, k_pi * 2.0, stroke_color);
     } else if (entity->kind == UCAD_ENT_ARC) {
         double radius = entity->u0;
+        UcadColor stroke_color = color;
+        if (entity->selected) {
+            stroke_color = rgb_color(0x00, 0x7A, 0xCC);
+        }
         if (!(radius > 0.0)) {
-            stroke(walk, entity->x, entity->y, entity->x, entity->y, color);
+            stroke(walk, entity->x, entity->y, entity->x, entity->y, stroke_color);
             walk->xf = saved_ocs;
             return;
         }
@@ -8053,7 +13377,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         if (t1 <= t0) {
             t1 += k_pi * 2.0;
         }
-        tess_curve(walk, entity->x, entity->y, radius, 0.0, 0.0, radius, t0, t1, color);
+        tess_curve(walk, entity->x, entity->y, radius, 0.0, 0.0, radius, t0, t1, stroke_color);
     } else if (entity->kind == UCAD_ENT_ELLIPSE) {
         double mx = entity->x2;
         double my = entity->y2;

@@ -19,6 +19,8 @@ static void expect_snap(const UcadDrawing *drawing, const UcadShell *shell, doub
                         double from_x, double from_y, int use, int marker, int grid, double sx, double sy,
                         const char *message);
 
+static int same_rgb(UcadColor color, unsigned rgb);
+
 static int near(double value, double expected)
 {
     double scale = fabs(expected);
@@ -211,6 +213,11 @@ static void test_shell(void)
 {
     UcadShell shell;
     ucad_shell_init(&shell);
+    expect(shell.history_limit == UCAD_HISTORY_MAX && shell.history_count == 0 && shell.history_browse < 0,
+           "command history keeps 100 lines");
+    expect(ucad_shell_key(&shell, UCAD_KEY_UP, 1) == UCAD_SHELL_IGNORED &&
+               ucad_shell_key(&shell, UCAD_KEY_DOWN, 1) == UCAD_SHELL_IGNORED && !shell.command_open,
+           "up and down do nothing before a command");
     expect(ucad_shell_text(&shell, ' ') == UCAD_SHELL_IGNORED && !shell.command_open,
            "space does not open the command line");
     expect(ucad_shell_text(&shell, 'p') == UCAD_SHELL_HANDLED && shell.command_open, "typing opens it");
@@ -327,11 +334,21 @@ static void test_shell(void)
     ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     ucad_shell_text(&shell, 'c');
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
-    expect(strcmp(ghost, "lose") == 0, "c completes to close");
+    expect(strcmp(ghost, "ircle <x,y>: ") == 0, "c completes to circle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'c');
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ose") == 0, "cl completes to close");
     ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     ucad_shell_text(&shell, 'd');
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
-    expect(strcmp(ghost, "b") == 0, "d completes to db");
+    expect(ghost[0] == 0, "d completes to nothing");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'b');
+    ucad_shell_text(&shell, 'd');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(ghost[0] == 0, "bd is buffer delete");
     ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     ucad_shell_text(&shell, 'n');
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
@@ -354,6 +371,64 @@ static void test_shell(void)
     expect(!repeat.command_open && strcmp(repeat.command, "zoom 200") == 0, "repeat keeps the arguments and the box closed");
     ucad_shell_submit(&repeat, &view, &tune, 2.0f, NULL, 100.0f, 100.0f);
     expect(!repeat.command_open, "a repeated command stays closed");
+    expect(repeat.history_count == 1 && strcmp(repeat.history[0], "zoom 200") == 0,
+           "a repeated command stays one history entry");
+    snprintf(repeat.command, sizeof repeat.command, "pan 1 2");
+    ucad_shell_submit(&repeat, &view, &tune, 2.0f, NULL, 100.0f, 100.0f);
+    expect(repeat.history_count == 2, "pan is the next command");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && repeat.command_open &&
+               strcmp(repeat.command, "pan 1 2") == 0,
+           "up recalls the newest command");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && strcmp(repeat.command, "zoom 200") == 0,
+           "up recalls the older command");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && strcmp(repeat.command, "zoom 200") == 0,
+           "up stays on the oldest command");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_DOWN, 1) == UCAD_SHELL_HANDLED && strcmp(repeat.command, "pan 1 2") == 0,
+           "down walks toward the newest command");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_DOWN, 1) == UCAD_SHELL_HANDLED && !repeat.command_open &&
+               repeat.command[0] == 0 && repeat.history_browse < 0,
+           "down restores the empty line");
+    ucad_shell_text(&repeat, 'l');
+    ucad_shell_text(&repeat, 'i');
+    expect(ucad_shell_key(&repeat, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && strcmp(repeat.command, "pan 1 2") == 0,
+           "up keeps the typed line for later");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_DOWN, 1) == UCAD_SHELL_HANDLED && repeat.command_open &&
+               strcmp(repeat.command, "li") == 0,
+           "down restores the typed line");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED && !repeat.command_open &&
+               repeat.history_browse < 0,
+           "escape clears the recalled line");
+    expect(ucad_shell_key(&repeat, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && strcmp(repeat.command, "pan 1 2") == 0,
+           "up after escape starts at the newest command");
+    ucad_shell_key(&repeat, UCAD_KEY_ESCAPE, 1);
+
+    UcadDrawing history_drawing;
+    ucad_drawing_init(&history_drawing);
+    snprintf(repeat.command, sizeof repeat.command, "line");
+    ucad_shell_submit(&repeat, &view, &tune, 2.0f, &history_drawing, 100.0f, 100.0f);
+    expect(repeat.draw_mode == UCAD_DRAW_LINE && ucad_shell_key(&repeat, UCAD_KEY_UP, 1) == UCAD_SHELL_IGNORED &&
+               repeat.draw_mode == UCAD_DRAW_LINE && repeat.command[0] == 0,
+           "up during line leaves the point prompt");
+    ucad_shell_key(&repeat, UCAD_KEY_ESCAPE, 1);
+    ucad_drawing_free(&history_drawing);
+
+    UcadShell hist;
+    ucad_shell_init(&hist);
+    for (int i = 0; i <= UCAD_HISTORY_MAX; i++) {
+        snprintf(hist.command, sizeof hist.command, "ppu %d", i);
+        ucad_shell_submit(&hist, &view, &tune, 2.0f, NULL, 100.0f, 100.0f);
+    }
+    expect(hist.history_count == UCAD_HISTORY_MAX && strcmp(hist.history[0], "ppu 1") == 0 &&
+               strcmp(hist.history[UCAD_HISTORY_MAX - 1], "ppu 100") == 0,
+           "the history keeps the newest 100 commands");
+    expect(ucad_shell_key(&hist, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && strcmp(hist.command, "ppu 100") == 0,
+           "up starts at the newest of the 100");
+    for (int i = 0; i < UCAD_HISTORY_MAX - 1; i++) {
+        ucad_shell_key(&hist, UCAD_KEY_UP, 1);
+    }
+    expect(strcmp(hist.command, "ppu 1") == 0, "up reaches the oldest kept command");
+    expect(ucad_shell_key(&hist, UCAD_KEY_UP, 1) == UCAD_SHELL_HANDLED && strcmp(hist.command, "ppu 1") == 0,
+           "up stays on the oldest kept command");
 }
 
 static void test_tune_file(void)
@@ -432,6 +507,34 @@ static void test_ghost_draw(void)
             }
         }
     }
+    int bar_activity = 0;
+    int bar_command = 0;
+    int bar_status = 0;
+    int bar_selected = 0;
+    for (int i = 0; i < frame.rect_count; i++) {
+        UcadRect rect = frame.rects[i];
+        if (same_rgb(rect.color, 0x252526) && fabsf(rect.x - layout.activity.x) < 0.1f &&
+            fabsf(rect.y - layout.activity.y) < 0.1f && fabsf(rect.w - layout.activity.w) < 0.1f &&
+            fabsf(rect.h - layout.activity.h) < 0.1f) {
+            bar_activity = 1;
+        }
+        if (same_rgb(rect.color, 0x252526) && fabsf(rect.x - layout.command.x) < 0.1f &&
+            fabsf(rect.y - layout.command.y) < 0.1f && fabsf(rect.w - layout.command.w) < 0.1f &&
+            fabsf(rect.h - layout.command.h) < 0.1f) {
+            bar_command = 1;
+        }
+        if (same_rgb(rect.color, 0x252526) && fabsf(rect.x - layout.status.x) < 0.1f &&
+            fabsf(rect.y - layout.status.y) < 0.1f && fabsf(rect.w - layout.status.w) < 0.1f &&
+            fabsf(rect.h - layout.status.h) < 0.1f) {
+            bar_status = 1;
+        }
+        if (same_rgb(rect.color, 0x3C3C3C) && fabsf(rect.x - layout.activity.x) < 0.1f &&
+            fabsf(rect.w - layout.activity.w) < 0.1f && fabsf(rect.h - layout.activity.w) < 0.1f) {
+            bar_selected = 1;
+        }
+    }
+    expect(bar_activity && bar_command && bar_status, "activity, command, and status match the tab bar");
+    expect(bar_selected, "the selected activity stays lighter than the bar");
     expect(typed >= 4, "typed command text is white");
     expect(ghost > 8, "completion is drawn in dim light blue");
     expect(ghost_x > typed_x, "the ghost starts after the typed prefix");
@@ -1637,6 +1740,15 @@ static void test_dxf(void)
             }
         }
         expect(window_outlines == 6, "each window has a light rounded outline");
+        int column_header = 0;
+        for (int i = 0; i < style_frame.rect_count; i++) {
+            UcadRect rect = style_frame.rects[i];
+            if (same_rgb(rect.color, 0x252526) && fabsf(rect.x - geom.x) < 0.1f && fabsf(rect.y - geom.y) < 0.1f &&
+                fabsf(rect.w - geom.w) < 0.1f && fabsf(rect.h - geom.header) < 0.1f) {
+                column_header = 1;
+            }
+        }
+        expect(column_header, "the right column header matches the tab bar");
         float chip_x = 0.0f;
         float chip_y = 0.0f;
         float chip_w = 0.0f;
@@ -2429,10 +2541,10 @@ static void test_draw(void)
 
     submit_text(&shell, &view, &tune, &drawing, "rect");
     expect(strcmp(shell.status, "Specify first corner point:") == 0, "rect asks for the first corner");
-    ucad_shell_pick(&shell, &drawing, 0.0, 0.0);
+    ucad_shell_pick(&shell, &drawing, 0.0, 0.0, 0.0);
     expect(shell.draw_points == 1, "a click enters the first corner");
     expect(strcmp(shell.status, "Specify other corner point:") == 0, "rect asks for the other corner");
-    ucad_shell_pick(&shell, &drawing, 10.0, 4.0);
+    ucad_shell_pick(&shell, &drawing, 10.0, 4.0, 0.0);
     expect(shell.draw_mode == UCAD_DRAW_NONE, "the second corner ends rect");
     expect(strcmp(shell.status, "Rectangle") == 0, "rect reports Rectangle");
     expect(drawing.entities[0].kind == UCAD_ENT_POLY && (drawing.entities[0].flags & UCAD_POLY_CLOSED) &&
@@ -2693,7 +2805,7 @@ static void test_snap(void)
     UcadSnap hit;
     ucad_snap_resolve(&drawing, &shell, 10.0, 1.0, 1.0, 1, 0.2, 0.1, &hit);
     expect(hit.use == 1 && hit.marker == UCAD_OSNAP_END, "the endpoint is acquired");
-    ucad_shell_pick(&shell, &drawing, hit.x, hit.y);
+    ucad_shell_pick(&shell, &drawing, hit.x, hit.y, 0.0);
     expect(shell.osnap_override == 0 && shell.draw_points == 2, "a snapped pick clears the override");
     expect(near(drawing.entities[drawing.ent_count - 1].x, 1.0) &&
                near(drawing.entities[drawing.ent_count - 1].y, 1.0) &&
@@ -2879,9 +2991,10 @@ static void test_tabs(void)
     snprintf(shell.command, sizeof shell.command, "help");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
     expect(strlen(shell.status) + 1 < sizeof shell.status, "help fits in the status line");
-    expect(strstr(shell.status, " close ") != NULL && strstr(shell.status, " db <n>") != NULL &&
-               strstr(shell.status, " new <file>") != NULL,
-           "help lists close, db, and new");
+    expect(strstr(shell.status, " close ") != NULL && strstr(shell.status, " bd <n>") != NULL &&
+               strstr(shell.status, " new <file>") != NULL && strstr(shell.status, "db") == NULL &&
+               strstr(shell.status, "quit") == NULL,
+           "help lists close, bd, and new");
 
     UcadDrawing drawing;
     ucad_drawing_init(&drawing);
@@ -2906,9 +3019,9 @@ static void test_tabs(void)
     expect(ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED, "escape cancels close");
     expect(strcmp(shell.status, "*Cancel*") == 0 && shell.close_phase == 0 && ucad_drawing_model_count(&drawing) == 1,
            "escape leaves the drawing open");
-    snprintf(shell.command, sizeof shell.command, "db 1");
+    snprintf(shell.command, sizeof shell.command, "bd 1");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
-    expect(strcmp(shell.status, "No tab 1") == 0 && ucad_drawing_model_count(&drawing) == 1, "db rejects a missing tab");
+    expect(strcmp(shell.status, "No tab 1") == 0 && ucad_drawing_model_count(&drawing) == 1, "bd rejects a missing tab");
     snprintf(shell.command, sizeof shell.command, "close");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
     snprintf(shell.command, sizeof shell.command, "y");
@@ -3007,31 +3120,31 @@ static void test_tabs(void)
                        tab_y0 + tab_h0 * 0.5f) < 0,
            "the gap between tabs is not a tab");
     docs.items[1].drawing.modified = 1;
-    snprintf(shell.command, sizeof shell.command, "db 0");
+    snprintf(shell.command, sizeof shell.command, "bd 0");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
                       600.0f);
     expect(docs.count == 2 && docs.active == 1 && strcmp(docs.items[0].drawing.name, "ucad-tab-b.dxf") == 0 &&
                strcmp(docs.items[1].drawing.name, "ucad-tab-a.dxf") == 0 && docs.items[0].drawing.modified,
-           "db 0 closes the left tab and the others slide left");
+           "bd 0 closes the left tab and the others slide left");
     expect(ucad_tab_rect(&shell, &layout, 0, &tab_x0, &tab_y0, &tab_w0, &tab_h0) &&
                ucad_tab_at(&shell, &layout, tab_x0 + tab_w0 * 0.5f, tab_y0 + tab_h0 * 0.5f) == 0,
            "the old second tab now occupies the left slot");
     docs.active = 1;
-    snprintf(shell.command, sizeof shell.command, "db 0");
+    snprintf(shell.command, sizeof shell.command, "bd 0");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
                       600.0f);
-    expect(shell.close_phase == 1 && docs.active == 0 && docs.count == 2, "db on a changed tab asks and shows it");
+    expect(shell.close_phase == 1 && docs.active == 0 && docs.count == 2, "bd on a changed tab asks and shows it");
     snprintf(shell.command, sizeof shell.command, "n");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
                       600.0f);
     expect(docs.count == 1 && docs.active == 0 && strcmp(docs.items[0].drawing.name, "ucad-tab-a.dxf") == 0 &&
                strcmp(shell.status, "Ready") == 0,
            "no closes that tab and the tab on its right slides left");
-    snprintf(shell.command, sizeof shell.command, "db");
+    snprintf(shell.command, sizeof shell.command, "bd");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
                       600.0f);
     expect(docs.count == 1 && docs.items[0].drawing.untitled == 4 && !docs.items[0].drawing.name[0],
-           "db with no index closes the current tab and leaves a new blank one");
+           "bd with no index closes the current tab and leaves a new blank one");
     ucad_docs_free(&docs);
     remove("/tmp/ucad-close-as.dxf");
     remove("/tmp/ucad-close-yes.dxf");
@@ -3095,6 +3208,206 @@ static void test_tabs(void)
            "new does not open a tab when the path cannot be created");
     ucad_docs_free(&made);
     remove("/tmp/ucad-new-noext.dxf");
+
+    UcadDrawing quitting;
+    ucad_drawing_init(&quitting);
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "quit");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 1 && shell.quitting == 0 && shell.close_phase == 0 &&
+               ucad_drawing_model_count(&quitting) == 0,
+           "quit leaves at once when nothing has changed");
+
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "line 0,0 4,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(quitting.modified && ucad_drawing_model_count(&quitting) == 1, "a line is a change to save");
+    snprintf(shell.command, sizeof shell.command, "quit later");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.close_phase == 1 && shell.request_quit == 0 && shell.quitting == 1 &&
+               strstr(shell.status, "Save changes to Drawing 1?") != NULL,
+           "quit with any other word still asks");
+    snprintf(shell.command, sizeof shell.command, "c");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.request_quit == 0 && shell.quitting == 0 &&
+               quitting.modified && ucad_drawing_model_count(&quitting) == 1,
+           "cancel leaves the drawing open");
+    snprintf(shell.command, sizeof shell.command, "quit");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED, "escape cancels quit");
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.request_quit == 0 && shell.quitting == 0 &&
+               ucad_drawing_model_count(&quitting) == 1,
+           "escape leaves ucad open");
+    quitting.modified = 0;
+    snprintf(shell.command, sizeof shell.command, "close");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 0 && ucad_drawing_model_count(&quitting) == 0,
+           "escape ends the quit, so a later close stays in ucad");
+
+    ucad_drawing_free(&quitting);
+    ucad_drawing_init(&quitting);
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "line 0,0 4,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "save /tmp/ucad-quit-yes");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "line 4,0 8,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(quitting.modified && ucad_drawing_model_count(&quitting) == 2, "the named drawing has a new line");
+    snprintf(shell.command, sizeof shell.command, "quit");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(strstr(shell.status, "ucad-quit-yes.dxf") != NULL && shell.close_phase == 1 && shell.request_quit == 0,
+           "quit names the file it is about to save");
+    shell.command[0] = 0;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 1 && ucad_drawing_model_count(&quitting) == 0, "yes saves and then quits");
+    UcadDrawing quit_saved;
+    ucad_drawing_init(&quit_saved);
+    expect(ucad_dxf_load(&quit_saved, "/tmp/ucad-quit-yes.dxf", error, sizeof error) &&
+               ucad_drawing_model_count(&quit_saved) == 2,
+           "yes writes the drawing before quitting");
+    ucad_drawing_free(&quit_saved);
+    ucad_drawing_free(&quitting);
+
+    ucad_drawing_init(&quitting);
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "line 0,0 1,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "save /tmp/ucad-quit-bang");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "line 1,0 2,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "quit!");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 1 && shell.close_phase == 0 && shell.quitting == 0 && quitting.modified &&
+               ucad_drawing_model_count(&quitting) == 2,
+           "quit! leaves without asking");
+    ucad_drawing_init(&quit_saved);
+    expect(ucad_dxf_load(&quit_saved, "/tmp/ucad-quit-bang.dxf", error, sizeof error) &&
+               ucad_drawing_model_count(&quit_saved) == 1,
+           "quit! does not write the new line");
+    ucad_drawing_free(&quit_saved);
+    ucad_drawing_free(&quitting);
+
+    ucad_drawing_init(&quitting);
+    ucad_shell_init(&shell);
+    snprintf(shell.command, sizeof shell.command, "line 0,0 1,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "save /tmp/ucad-quit-now");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "line 1,0 3,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "QUIT NOW");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 1 && shell.close_phase == 0 && quitting.modified &&
+               ucad_drawing_model_count(&quitting) == 2,
+           "quit now leaves without asking");
+    ucad_drawing_init(&quit_saved);
+    expect(ucad_dxf_load(&quit_saved, "/tmp/ucad-quit-now.dxf", error, sizeof error) &&
+               ucad_drawing_model_count(&quit_saved) == 1,
+           "quit now does not write the new line");
+    ucad_drawing_free(&quit_saved);
+    snprintf(shell.command, sizeof shell.command, "line");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    shell.request_quit = 0;
+    snprintf(shell.command, sizeof shell.command, "quit");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 0 && shell.draw_mode == UCAD_DRAW_LINE &&
+               strcmp(shell.status, "Point or option keyword required.") == 0,
+           "quit during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    snprintf(shell.command, sizeof shell.command, "line");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "qua");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &quitting, 800.0f, 600.0f);
+    expect(shell.request_quit == 0 && shell.osnap_override == UCAD_OSNAP_QUA &&
+               strcmp(shell.status, "Quadrant of") == 0,
+           "qua during line is still quadrant");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_init(&shell);
+    ucad_shell_text(&shell, 'q');
+    {
+        char ghost[32];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "uit") == 0, "q completes to quit");
+    }
+    expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED && strcmp(shell.command, "quit ") == 0,
+           "tab completes quit");
+    ucad_drawing_free(&quitting);
+
+    expect(write_text("/tmp/ucad-quit-keep.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDSEC\n0\nEOF\n"),
+           "write quit keep");
+    UcadDocs quit_docs;
+    ucad_docs_init(&quit_docs, 16.0);
+    ucad_shell_init(&shell);
+    shell.docs = &quit_docs;
+    snprintf(shell.command, sizeof shell.command, "line 0,0 5,0");
+    ucad_shell_submit(&shell, &quit_docs.items[0].view, &tune, 2.0f, &quit_docs.items[0].drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &quit_docs.items[0].view, &tune, 2.0f, &quit_docs.items[0].drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-quit-keep.dxf");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f, &quit_docs.items[quit_docs.active].drawing,
+                      800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "new");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f, &quit_docs.items[quit_docs.active].drawing,
+                      800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "line 0,1 4,1");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f, &quit_docs.items[quit_docs.active].drawing,
+                      800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f, &quit_docs.items[quit_docs.active].drawing,
+                      800.0f, 600.0f);
+    expect(quit_docs.count == 3 && quit_docs.items[0].drawing.modified && !quit_docs.items[1].drawing.modified &&
+               quit_docs.items[2].drawing.modified && strcmp(quit_docs.items[1].drawing.name, "ucad-quit-keep.dxf") == 0 &&
+               strcmp(quit_docs.items[2].drawing.name, "untitled") == 0,
+           "quit starts with two changed drawings and one saved drawing");
+    snprintf(shell.command, sizeof shell.command, "quit");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f,
+                      &quit_docs.items[quit_docs.active].drawing, 800.0f, 600.0f);
+    expect(shell.close_phase == 1 && shell.request_quit == 0 && quit_docs.active == 0 && quit_docs.count == 3 &&
+               strstr(shell.status, "Save changes to Drawing 1?") != NULL,
+           "quit asks about the first changed drawing");
+    snprintf(shell.command, sizeof shell.command, "n");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f,
+                      &quit_docs.items[quit_docs.active].drawing, 800.0f, 600.0f);
+    expect(shell.close_phase == 1 && shell.request_quit == 0 && quit_docs.count == 2 && quit_docs.active == 1 &&
+               !quit_docs.items[0].drawing.modified && quit_docs.items[1].drawing.modified &&
+               strcmp(quit_docs.items[0].drawing.name, "ucad-quit-keep.dxf") == 0 &&
+               strstr(shell.status, "Save changes to untitled?") != NULL,
+           "no discards that drawing and asks about the next changed one");
+    snprintf(shell.command, sizeof shell.command, "cancel");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f,
+                      &quit_docs.items[quit_docs.active].drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.request_quit == 0 && shell.quitting == 0 &&
+               quit_docs.count == 2 && quit_docs.items[1].drawing.modified &&
+               ucad_drawing_model_count(&quit_docs.items[0].drawing) == 1,
+           "cancel stops the quit and keeps the remaining drawings");
+    snprintf(shell.command, sizeof shell.command, "quit now");
+    ucad_shell_submit(&shell, &quit_docs.items[quit_docs.active].view, &tune, 2.0f,
+                      &quit_docs.items[quit_docs.active].drawing, 800.0f, 600.0f);
+    expect(shell.request_quit == 1 && shell.close_phase == 0 && quit_docs.count == 2 &&
+               quit_docs.items[1].drawing.modified && ucad_drawing_model_count(&quit_docs.items[0].drawing) == 1,
+           "quit now skips the remaining prompt");
+    ucad_docs_free(&quit_docs);
+    remove("/tmp/ucad-quit-yes.dxf");
+    remove("/tmp/ucad-quit-bang.dxf");
+    remove("/tmp/ucad-quit-now.dxf");
+    remove("/tmp/ucad-quit-keep.dxf");
 }
 
 static int same_rgb(UcadColor color, unsigned rgb)
@@ -4352,6 +4665,4201 @@ static void test_units(void)
     ucad_drawing_free(&drawing);
 }
 
+static const UcadEntity *last_circle(const UcadDrawing *drawing)
+{
+    if (!drawing) {
+        return NULL;
+    }
+    for (int i = drawing->ent_count - 1; i >= 0; i--) {
+        if (drawing->entities[i].kind == UCAD_ENT_CIRCLE && !drawing->entities[i].block_owned) {
+            return &drawing->entities[i];
+        }
+    }
+    return NULL;
+}
+
+static int white_lines(const UcadFrame *frame)
+{
+    int count = 0;
+    for (int i = 0; i < frame->line_count; i++) {
+        if (same_rgb(frame->lines[i].color, 0xFFFFFF)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static int near_white_line(const UcadFrame *frame, float x, float y)
+{
+    for (int i = 0; i < frame->line_count; i++) {
+        const UcadLine *line = &frame->lines[i];
+        float dx = line->x1 - line->x0;
+        float dy = line->y1 - line->y0;
+        float len2 = dx * dx + dy * dy;
+        float t = 0.0f;
+        float px = 0.0f;
+        float py = 0.0f;
+        if (!same_rgb(line->color, 0xFFFFFF)) {
+            continue;
+        }
+        if (len2 > 1.0e-6f) {
+            t = ((x - line->x0) * dx + (y - line->y0) * dy) / len2;
+            if (t < 0.0f) {
+                t = 0.0f;
+            }
+            if (t > 1.0f) {
+                t = 1.0f;
+            }
+        }
+        px = line->x0 + t * dx;
+        py = line->y0 + t * dy;
+        if ((px - x) * (px - x) + (py - y) * (py - y) < 4.0f) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_circles(void)
+{
+    UcadTuning tune;
+    UcadView view;
+    UcadShell shell;
+    UcadDrawing drawing;
+    const UcadEntity *circle = NULL;
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    char error[160];
+    int unwritten = 0;
+    int layer = 0;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    ucad_view_init(&view, 16.0);
+    ucad_shell_init(&shell);
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_circle_through(0.0, 0.0, 4.0, 0.0, 0.0, 2.0, &cx, &cy, &radius) && near(cx, 2.0) && near(cy, 1.0) &&
+               near(radius, sqrt(5.0)),
+           "three points fix the circle through (0,0), (4,0), and (0,2)");
+    expect(!ucad_circle_through(0.0, 0.0, 1.0, 0.0, 2.0, 0.0, &cx, &cy, &radius), "collinear points do not define a circle");
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0),
+           "perpendicular tangent lines");
+    expect(ucad_circle_tangent(&drawing, 5.0, 0.0, 0.0, 5.0, 1.0, 0.0, &cx, &cy) == 1 && near(cx, 1.0) && near(cy, 1.0),
+           "tangent to two perpendicular lines");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_circle(&drawing, 5.0, 5.0, 1.0),
+           "a line and a circle to tangent");
+    expect(ucad_circle_tangent(&drawing, 5.0, 0.0, 5.0, 4.0, 2.0, 0.0, &cx, &cy) == 1 && near(cx, 5.0) && near(cy, 2.0),
+           "tangent to a line and a circle");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 1.0) && ucad_drawing_add_circle(&drawing, 6.0, 0.0, 1.0),
+           "two circles to tangent");
+    expect(ucad_circle_tangent(&drawing, 1.0, 0.0, 5.0, 0.0, 2.0, 0.0, &cx, &cy) == 1 && near(cx, 3.0) && near(cy, 0.0),
+           "tangent to two circles");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_line(&drawing, 0.0, 4.0, 10.0, 4.0),
+           "parallel tangent lines");
+    expect(ucad_circle_tangent(&drawing, 1.0, 0.0, 3.0, 4.0, 2.0, 0.0, &cx, &cy) == 1 && near(cx, 2.0) && near(cy, 2.0),
+           "tangent to two parallel lines");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        double ang = 20.0 * 3.141592653589793 / 180.0;
+        UcadEntity *arc = NULL;
+        expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 5.0) && ucad_drawing_add_line(&drawing, 5.0, -10.0, 5.0, 10.0),
+               "an internal tangent pair");
+        expect(ucad_circle_tangent(&drawing, 5.0 * cos(ang), 5.0 * sin(ang), 5.0, 1.0, 2.0, 0.0, &cx, &cy) == 1 &&
+                   near(cx, 3.0) && near(cy, 0.0),
+               "the nearer center wins when the tangent points match");
+        ucad_drawing_free(&drawing);
+        ucad_drawing_init(&drawing);
+        arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "arc storage");
+        if (arc) {
+            arc->x = 0.0;
+            arc->y = 0.0;
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+        }
+        expect(ucad_drawing_add_line(&drawing, -10.0, 3.0, 10.0, 3.0), "a line above the arc");
+        expect(ucad_circle_tangent(&drawing, 0.0, 2.0, 0.0, 3.0, 0.5, 0.0, &cx, &cy) == 1 && near(cx, 0.0) &&
+                   near(cy, 2.5),
+               "tangent to an arc and a line");
+    }
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 10.0) && ucad_drawing_add_line(&drawing, 0.0, 12.0, 10.0, 12.0),
+           "a polyline edge and a line");
+    expect(ucad_circle_tangent(&drawing, 5.0, 10.0, 5.0, 12.0, 1.0, 0.0, &cx, &cy) == 1 && near(cx, 5.0) && near(cy, 11.0),
+           "tangent to a polyline edge");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "one tangent line");
+    expect(ucad_circle_tangent(&drawing, 5.0, 0.05, 5.0, 0.0, 1.0, 0.0, &cx, &cy) == -1, "pad 0 misses a point off the line");
+    expect(ucad_circle_tangent(&drawing, 5.0, 0.05, 5.0, 0.0, 1.0, 0.1, &cx, &cy) == 0,
+           "a wider pad finds the line twice");
+    expect(ucad_circle_tangent(&drawing, 100.0, 100.0, 200.0, 200.0, 1.0, 0.0, &cx, &cy) == -1, "a miss finds no object");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, NULL, "circle 0,0 1");
+    expect(strcmp(shell.status, "No drawing") == 0 && shell.draw_mode == UCAD_DRAW_NONE, "circle with a null drawing");
+    expect(!drawing.modified, "a new drawing is unchanged");
+    submit_text(&shell, &view, &tune, &drawing, "circle 3");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && ucad_drawing_model_count(&drawing) == 0,
+           "a bare number is not a center");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0, "enter at the first circle prompt ends it");
+    submit_text(&shell, &view, &tune, &drawing, "circle");
+    expect(strcmp(shell.status, "Specify center point for circle or [3P/2P/Ttr (tan tan radius)]:") == 0,
+           "circle asks for a center");
+    submit_text(&shell, &view, &tune, &drawing, "0,0 -2");
+    expect(strcmp(shell.status, "Value must be positive and nonzero.") == 0 && shell.draw_mode == UCAD_DRAW_CIRCLE &&
+               !drawing.modified,
+           "a negative radius is rejected");
+    expect(ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1) == UCAD_SHELL_HANDLED && strcmp(shell.status, "*Cancel*") == 0 &&
+               shell.draw_mode == UCAD_DRAW_NONE,
+           "escape cancels a circle and adds nothing");
+
+    submit_text(&shell, &view, &tune, &drawing, "circle 1,2 3");
+    circle = last_circle(&drawing);
+    expect(circle && strcmp(shell.status, "Circle") == 0 && near(circle->x, 1.0) && near(circle->y, 2.0) &&
+               near(circle->u0, 3.0) && circle->color == 256 && circle->ltype == -1 && circle->weight == -1 &&
+               circle->layer == 0 && drawing.modified,
+           "circle 1,2 3 stores a bylayer circle");
+    expect(shell.have_last && near(shell.last_x, 1.0) && near(shell.last_y, 2.0), "the center becomes the last point");
+    submit_text(&shell, &view, &tune, &drawing, "circle @2,0 1");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 3.0) && near(circle->y, 2.0) && near(circle->u0, 1.0),
+           "the next circle is relative to the center");
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 4,0");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 0.0) && near(circle->y, 0.0) && near(circle->u0, 4.0),
+           "a second point sets the radius");
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 d 10");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->u0, 5.0), "d takes the diameter");
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 d 6,0");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->u0, 3.0), "a point sets the diameter");
+    submit_text(&shell, &view, &tune, &drawing, "circle");
+    expect(strcmp(shell.status, "Specify center point for circle or [3P/2P/Ttr (tan tan radius)]:") == 0,
+           "circle starts again");
+    submit_text(&shell, &view, &tune, &drawing, "8,8");
+    expect(strcmp(shell.status, "Specify radius of circle or [Diameter] <3>:") == 0, "the radius prompt offers the last radius");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 8.0) && near(circle->y, 8.0) && near(circle->u0, 3.0) &&
+               strcmp(shell.status, "Circle") == 0,
+           "enter repeats the last radius");
+    submit_text(&shell, &view, &tune, &drawing, "circle");
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    submit_text(&shell, &view, &tune, &drawing, "d");
+    expect(strcmp(shell.status, "Specify diameter of circle <6>:") == 0, "diameter offers twice the last radius");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 1.0) && near(circle->y, 1.0) && near(circle->u0, 3.0), "enter accepts that diameter");
+
+    submit_text(&shell, &view, &tune, &drawing, "circle 2p");
+    expect(strcmp(shell.status, "Specify first end point of circle's diameter:") == 0, "2p asks for the first end");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0, "enter before the diameter is complete adds nothing");
+    submit_text(&shell, &view, &tune, &drawing, "circle 2p 0,0 6,0");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 3.0) && near(circle->y, 0.0) && near(circle->u0, 3.0), "2p uses the diameter");
+    submit_text(&shell, &view, &tune, &drawing, "circle 2p 1,1 1,1");
+    expect(strcmp(shell.status, "Circle does not exist.") == 0 && shell.draw_mode == UCAD_DRAW_CIRCLE,
+           "coincident 2p points do not make a circle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    submit_text(&shell, &view, &tune, &drawing, "circle 3p 0,0 4,0 0,2");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 2.0) && near(circle->y, 1.0) && near(circle->u0, sqrt(5.0)),
+           "3p stores the circle through the three points");
+    submit_text(&shell, &view, &tune, &drawing, "circle 3p 0,0 1,0 2,0");
+    expect(strcmp(shell.status, "Circle does not exist.") == 0 && shell.draw_mode == UCAD_DRAW_CIRCLE,
+           "collinear 3p points do not make a circle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(shell.circle_radius > 0.0, "cancel keeps the last radius");
+
+    submit_text(&shell, &view, &tune, &drawing, "circle d");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "diameter is not a center option");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 3p");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.draw_mode == UCAD_DRAW_CIRCLE,
+           "3p is only offered at the first prompt");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    {
+        int before = ucad_drawing_model_count(&drawing);
+        submit_text(&shell, &view, &tune, &drawing, "circle 9,9 2");
+        expect(ucad_shell_key(&shell, UCAD_KEY_RETURN, 1) == UCAD_SHELL_SUBMIT, "enter repeats circle");
+        ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+        circle = last_circle(&drawing);
+        expect(circle && ucad_drawing_model_count(&drawing) == before + 2 && near(circle->x, 9.0) && near(circle->u0, 2.0),
+               "repeating circle uses the same arguments");
+    }
+
+    layer = ucad_layer_add(&drawing);
+    ucad_layer_set_current(&drawing, layer);
+    submit_text(&shell, &view, &tune, &drawing, "circle 4,4 1");
+    circle = last_circle(&drawing);
+    expect(layer > 0 && circle && circle->layer == layer && circle->color == 256, "circle uses the current layer");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0),
+           "lines for the tangent command");
+    submit_text(&shell, &view, &tune, &drawing, "circle t 5,0 0,5 1");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 1.0) && near(circle->y, 1.0) && near(circle->u0, 1.0) &&
+               strcmp(shell.status, "Circle") == 0,
+           "circle t draws the tangent circle");
+    submit_text(&shell, &view, &tune, &drawing, "circle");
+    submit_text(&shell, &view, &tune, &drawing, "t");
+    expect(strcmp(shell.status, "Specify point on object for first tangent of circle:") == 0, "t asks for the first object");
+    ucad_shell_pick(&shell, &drawing, 5.0, 0.0, 0.0);
+    ucad_shell_pick(&shell, &drawing, 0.0, 5.0, 0.0);
+    ucad_shell_pick(&shell, &drawing, 0.0, 4.0, 0.0);
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->x, 1.0) && near(circle->y, 1.0) && near(circle->u0, 1.0),
+           "picks place a tangent circle");
+    submit_text(&shell, &view, &tune, &drawing, "circle t 8,0 9,0 1");
+    expect(strcmp(shell.status, "Circle does not exist.") == 0, "two picks on one line do not make a circle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "circle t 100,100 200,200 1");
+    expect(strcmp(shell.status, "No tangent object found.") == 0 && shell.draw_mode == UCAD_DRAW_CIRCLE,
+           "a missed tangent object stays in the command");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-circle-cmd.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "the circle drawing saves");
+    {
+        UcadDrawing loaded;
+        ucad_drawing_init(&loaded);
+        expect(ucad_dxf_load(&loaded, "/tmp/ucad-circle-cmd.dxf", error, sizeof error), "the circle drawing loads");
+        circle = last_circle(&loaded);
+        expect(circle && near(circle->x, 1.0) && near(circle->y, 1.0) && near(circle->u0, 1.0),
+               "a saved circle keeps its center and radius");
+        ucad_drawing_free(&loaded);
+    }
+    remove("/tmp/ucad-circle-cmd.dxf");
+
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        int base = 0;
+        ucad_drawing_free(&drawing);
+        ucad_drawing_init(&drawing);
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "circle preview job pool");
+        if (jobs) {
+            ucad_shell_init(&shell);
+            shell.osnap_on = 0;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 2.0, 0.0, 1, 60.0, "test", &drawing);
+            base = white_lines(&frame);
+            shell.draw_mode = UCAD_DRAW_CIRCLE;
+            shell.circle_kind = UCAD_CIRCLE_CENTER;
+            shell.draw_points = 1;
+            shell.draw_x = 0.0;
+            shell.draw_y = 0.0;
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 2.0, 0.0, 1, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 2.0, 0.0, &sx, &sy);
+            expect(white_lines(&frame) == base + 48 && near_white_line(&frame, sx, sy),
+                   "the radius rubber-band is a white circle");
+            shell.circle_kind = UCAD_CIRCLE_DIAMETER;
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 0.0, 1, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 2.0, 0.0, &sx, &sy);
+            expect(near_white_line(&frame, sx, sy), "diameter preview uses half the distance");
+            screen_point(&view, layout.viewport, 4.0, 0.0, &sx, &sy);
+            expect(!near_white_line(&frame, sx, sy), "diameter preview stops at the radius");
+            shell.circle_kind = UCAD_CIRCLE_3P;
+            shell.draw_x0 = 0.0;
+            shell.draw_y0 = 0.0;
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 0.0, 1, 60.0, "test", &drawing);
+            expect(white_lines(&frame) == base + 1, "the first 3p point previews a chord");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "circle");
+    ucad_shell_text(&shell, 'c');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(ghost[0] == 0, "completion stays quiet during circle");
+        expect(ucad_shell_key(&shell, UCAD_KEY_TAB, 1) == UCAD_SHELL_HANDLED && strcmp(shell.command, "c") == 0,
+               "tab does not complete during circle");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, " circle ") != NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help lists circle and still fits");
+    ucad_drawing_free(&drawing);
+}
+
+static int count_kind(const UcadDrawing *drawing, int kind)
+{
+    int count = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].kind == kind) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static int has_line(const UcadDrawing *drawing, double x0, double y0, double x1, double y1)
+{
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (entity->kind != UCAD_ENT_LINE) {
+            continue;
+        }
+        int forward = near(entity->x, x0) && near(entity->y, y0) && near(entity->x2, x1) && near(entity->y2, y1);
+        int back = near(entity->x, x1) && near(entity->y, y1) && near(entity->x2, x0) && near(entity->y2, y0);
+        if (forward || back) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int poly_chain(const UcadDrawing *drawing, const double *xs, const double *ys, int n, int closed)
+{
+    const UcadEntity *entity = NULL;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].kind != UCAD_ENT_POLY) {
+            continue;
+        }
+        if (entity) {
+            return 0;
+        }
+        entity = &drawing->entities[i];
+    }
+    if (!entity || entity->nvert != n || entity->vert0 < 0 || entity->vert0 + n > drawing->vert_count) {
+        return 0;
+    }
+    int is_closed = (entity->flags & UCAD_POLY_CLOSED) != 0;
+    if ((closed != 0) != (is_closed != 0)) {
+        return 0;
+    }
+    const UcadVertex *vert = &drawing->verts[entity->vert0];
+    int turns = closed ? n : 1;
+    for (int rot = 0; rot < turns; rot++) {
+        int forward = 1;
+        int back = 1;
+        for (int i = 0; i < n; i++) {
+            int f = closed ? (i + rot) % n : i;
+            int b = closed ? (rot - i + n) % n : n - 1 - i;
+            if (!near(vert[i].x, xs[f]) || !near(vert[i].y, ys[f]) || vert[i].bulge != 0.0) {
+                forward = 0;
+            }
+            if (!near(vert[i].x, xs[b]) || !near(vert[i].y, ys[b])) {
+                back = 0;
+            }
+        }
+        if (forward || back) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static UcadEntity *only_line(UcadDrawing *drawing)
+{
+    UcadEntity *found = NULL;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].kind != UCAD_ENT_LINE) {
+            continue;
+        }
+        if (found) {
+            return NULL;
+        }
+        found = &drawing->entities[i];
+    }
+    return found;
+}
+
+static void click_world(UcadShell *shell, UcadDrawing *drawing, const UcadView *view, UcadViewport viewport, double x,
+                        double y, int shift)
+{
+    double sx = 0.0;
+    double sy = 0.0;
+    ucad_view_world_to_screen(view, viewport, x, y, &sx, &sy);
+    ucad_shell_select_press(shell, drawing, sx, sy);
+    ucad_shell_select_release(shell, drawing, view, viewport, sx, sy, shift);
+}
+
+static void drag_world(UcadShell *shell, UcadDrawing *drawing, const UcadView *view, UcadViewport viewport, double x0,
+                       double y0, double x1, double y1, int shift)
+{
+    double sx0 = 0.0;
+    double sy0 = 0.0;
+    double sx1 = 0.0;
+    double sy1 = 0.0;
+    ucad_view_world_to_screen(view, viewport, x0, y0, &sx0, &sy0);
+    ucad_view_world_to_screen(view, viewport, x1, y1, &sx1, &sy1);
+    ucad_shell_select_press(shell, drawing, sx0, sy0);
+    ucad_shell_select_move(shell, sx1, sy1);
+    ucad_shell_select_release(shell, drawing, view, viewport, sx1, sy1, shift);
+}
+
+static int accent_through(const UcadFrame *frame, float x, float y)
+{
+    for (int i = 0; i < frame->line_count; i++) {
+        const UcadLine *line = &frame->lines[i];
+        if (!same_rgb(line->color, 0x007ACC)) {
+            continue;
+        }
+        float mid_x = (line->x0 + line->x1) * 0.5f;
+        float mid_y = (line->y0 + line->y1) * 0.5f;
+        if (fabsf(mid_x - x) < 2.0f && fabsf(mid_y - y) < 2.0f) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int accent_grip_at(const UcadFrame *frame, float x, float y)
+{
+    for (int i = 0; i < frame->rect_count; i++) {
+        const UcadRect *rect = &frame->rects[i];
+        if (!same_rgb(rect->color, 0x007ACC) || rect->w < 4.5f || rect->w > 5.5f || rect->h < 4.5f || rect->h > 5.5f) {
+            continue;
+        }
+        float cx = rect->x + rect->w * 0.5f;
+        float cy = rect->y + rect->h * 0.5f;
+        if (fabsf(cx - x) < 2.0f && fabsf(cy - y) < 2.0f) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_select(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "select fixture line");
+    expect(ucad_drawing_add_line(&drawing, 12.0, 0.0, 18.0, 0.0), "second line on the same layer");
+    expect(drawing.entities[0].layer == 0 && drawing.entities[1].layer == 0 && drawing.entities[0].color == 256 &&
+               drawing.entities[1].color == 256,
+           "new lines stay bylayer on layer 0");
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 14.0, 0.0, 0);
+    expect(ucad_selection_count(&drawing) == 2 && drawing.entities[0].selected && drawing.entities[1].selected,
+           "two lines on one layer can both be selected");
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 1);
+    expect(ucad_selection_count(&drawing) == 1 && !drawing.entities[0].selected && drawing.entities[1].selected,
+           "shift-click removes one line");
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 1);
+    expect(ucad_selection_count(&drawing) == 2, "shift-click adds a line back");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 20.0, 1);
+    expect(ucad_selection_count(&drawing) == 2, "shift-click on empty paper keeps the selection");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 20.0, 0);
+    expect(ucad_selection_count(&drawing) == 0, "a click on empty paper clears the selection");
+
+    drag_world(&shell, &drawing, &view, viewport, 2.0, -1.0, 4.0, 1.0, 0);
+    expect(ucad_selection_count(&drawing) == 0, "a window misses a line that sticks out of the box");
+    drag_world(&shell, &drawing, &view, viewport, 4.0, 1.0, 2.0, -1.0, 0);
+    expect(ucad_selection_count(&drawing) == 1 && drawing.entities[0].selected && !drawing.entities[1].selected,
+           "a right-to-left drag selects a line that crosses the box");
+    drag_world(&shell, &drawing, &view, viewport, -1.0, -1.0, 11.0, 1.0, 0);
+    expect(drawing.entities[0].selected && !drawing.entities[1].selected,
+           "a left-to-right window keeps only the line inside it");
+    drag_world(&shell, &drawing, &view, viewport, 11.0, -1.0, 20.0, 1.0, 0);
+    expect(ucad_selection_count(&drawing) == 2, "a window adds the second line");
+    drag_world(&shell, &drawing, &view, viewport, -1.0, -1.0, 11.0, 1.0, 1);
+    expect(ucad_selection_count(&drawing) == 1 && !drawing.entities[0].selected && drawing.entities[1].selected,
+           "shift and a window remove the lines inside it");
+    drawing.entities[0].block_owned = 1;
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, -1.0, -1.0, 20.0, 1.0, 0);
+    expect(!drawing.entities[0].selected && drawing.entities[1].selected, "a block-owned line is not selected");
+    drawing.entities[0].block_owned = 0;
+    ucad_layer_set_off(&drawing, 0, 1);
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 0);
+    expect(ucad_selection_count(&drawing) == 0, "a line on a hidden layer is not selected");
+    ucad_layer_set_off(&drawing, 0, 0);
+
+    drawing.entities[0].color = 1;
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, 1.0, 0.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 14.0, 0.0, 0);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "join");
+    expect(strcmp(shell.status, "Joined") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 1 &&
+               has_line(&drawing, 0.0, 0.0, 18.0, 0.0),
+           "join closes the gap between two collinear lines");
+    {
+        UcadEntity *joined = only_line(&drawing);
+        expect(joined && joined->color == 1 && joined->layer == 0 && joined->selected && drawing.modified == 1,
+               "the joined line keeps the first line's color and stays selected");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    int layer = ucad_layer_add(&drawing);
+    ucad_layer_set_current(&drawing, layer);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "line on the new layer");
+    ucad_layer_set_current(&drawing, 0);
+    expect(ucad_drawing_add_line(&drawing, 6.0, 0.0, 10.0, 0.0), "line on layer 0");
+    click_world(&shell, &drawing, &view, viewport, 1.0, 0.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 8.0, 0.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "join");
+    {
+        UcadEntity *joined = only_line(&drawing);
+        expect(joined && joined->layer == layer && has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+               "join keeps the first line's layer");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "partial join base");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 6.0), "partial join corner");
+    expect(ucad_drawing_add_line(&drawing, 6.0, 0.0, 10.0, 0.0), "partial join tail");
+    click_world(&shell, &drawing, &view, viewport, 3.0, 0.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 0.0, 4.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 8.0, 0.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "join");
+    {
+        static const double xs[3] = {10.0, 0.0, 0.0};
+        static const double ys[3] = {0.0, 0.0, 6.0};
+        expect(strcmp(shell.status, "Joined") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 0 &&
+                   count_kind(&drawing, UCAD_ENT_POLY) == 1 && poly_chain(&drawing, xs, ys, 3, 0),
+               "a corner that meets the collinear span becomes one polyline");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "separate corner base");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 1.0, 0.0, 6.0), "separate corner that misses");
+    ucad_line_select_click(&drawing, 2.0, 0.0, 0.0, 0, 1);
+    ucad_line_select_click(&drawing, 0.0, 4.0, 0.0, 0, 0);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "join");
+    expect(strcmp(shell.status, "Lines must meet end to end.") == 0 && drawing.modified == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 2,
+           "lines that do not meet stay separate");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 10.0, 0.0, 6.0, 0.0), "reversed line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 3.0, 0.0), "forward line");
+    ucad_line_select_click(&drawing, 8.0, 0.0, 0.0, 0, 1);
+    ucad_line_select_click(&drawing, 1.0, 0.0, 0.0, 0, 0);
+    expect(ucad_lines_join(&drawing) == 1 && has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "join spans opposite directions");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 8.0, 1.0), "skewed rectangle base");
+    drawing.entities[0].color = 4;
+    expect(ucad_drawing_add_line(&drawing, 8.0, 1.0, 9.0, 5.0), "skewed rectangle right");
+    expect(ucad_drawing_add_line(&drawing, 9.0, 5.0, 1.0, 4.0), "skewed rectangle top");
+    expect(ucad_drawing_add_line(&drawing, 1.0, 4.0, 0.0, 0.0), "skewed rectangle left");
+    /* A diagonal is not an exact floating-point hit at pad 0. */
+    ucad_line_select_click(&drawing, 4.0, 0.5, 1.0e-4, 0, 1);
+    ucad_line_select_click(&drawing, 8.5, 3.0, 1.0e-4, 0, 0);
+    ucad_line_select_click(&drawing, 5.0, 4.5, 1.0e-4, 0, 0);
+    ucad_line_select_click(&drawing, 0.5, 2.0, 1.0e-4, 0, 0);
+    expect(ucad_selection_count(&drawing) == 4, "the four rectangle lines are selected");
+    expect(ucad_lines_join(&drawing) == 1 && count_kind(&drawing, UCAD_ENT_LINE) == 0 &&
+               count_kind(&drawing, UCAD_ENT_POLY) == 1,
+           "a snapped rectangle joins into one polyline");
+    {
+        static const double xs[4] = {0.0, 8.0, 9.0, 1.0};
+        static const double ys[4] = {0.0, 1.0, 5.0, 4.0};
+        const UcadEntity *shape = NULL;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            if (drawing.entities[i].kind == UCAD_ENT_POLY) {
+                shape = &drawing.entities[i];
+            }
+        }
+        expect(shape && shape->color == 4 && shape->selected && (shape->flags & UCAD_POLY_CLOSED) &&
+                   poly_chain(&drawing, xs, ys, 4, 1),
+               "the joined rectangle is a closed polyline in the first line's color");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "tee arm");
+    expect(ucad_drawing_add_line(&drawing, 10.0, 0.0, 20.0, 0.0), "tee arm continued");
+    expect(ucad_drawing_add_line(&drawing, 10.0, 0.0, 10.0, 4.0), "tee stem");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    ucad_line_select_click(&drawing, 15.0, 0.0, 0.0, 0, 0);
+    ucad_line_select_click(&drawing, 10.0, 2.0, 0.0, 0, 0);
+    expect(ucad_lines_join(&drawing) == 1 && has_line(&drawing, 0.0, 0.0, 20.0, 0.0) &&
+               has_line(&drawing, 10.0, 0.0, 10.0, 4.0),
+           "a stem that meets the middle of a span stays a line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "break line");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.2, 0.0, 1.0), "label before the break");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "break 4,0 6,0");
+    expect(strcmp(shell.status, "Break") == 0 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0) &&
+               has_line(&drawing, 6.0, 0.0, 10.0, 0.0) && ucad_selection_count(&drawing) == 0,
+           "break removes the span between two points");
+    {
+        int kept = 0;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            double x = 0.0;
+            double y = 0.0;
+            double angle = 0.0;
+            double width = 0.0;
+            double height = 0.0;
+            if (ucad_line_label_geom(&drawing, i, &x, &y, &angle, &width, &height)) {
+                kept++;
+                expect(near(x, 2.0) && near(y, 0.0), "a label before the gap stays on the first piece");
+            }
+        }
+        expect(kept == 1, "the gap does not keep a second label");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "point-break line");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "break 5,0 @");
+    expect(strcmp(shell.status, "Break") == 0 && has_line(&drawing, 0.0, 0.0, 5.0, 0.0) &&
+               has_line(&drawing, 5.0, 0.0, 10.0, 0.0),
+           "break @ splits a line without a gap");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "trim line");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "br 2,0 -5,0");
+    expect(strcmp(shell.status, "Break") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 1 &&
+               has_line(&drawing, 2.0, 0.0, 10.0, 0.0),
+           "a break past the end shortens the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "delete-break line");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "break 0,0 10,0");
+    expect(strcmp(shell.status, "Break") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 0,
+           "a break across the whole line removes it");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "endpoint line");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "break 0,0 @");
+    expect(strcmp(shell.status, "Object does not break.") == 0 && has_line(&drawing, 0.0, 0.0, 10.0, 0.0) &&
+               drawing.modified == 0 && ucad_selection_count(&drawing) == 1,
+           "a break at an endpoint leaves the line");
+
+    ucad_selection_clear(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "break");
+    expect(strcmp(shell.status, "Select object:") == 0 && shell.pick_phase == UCAD_PICK_BREAK_OBJECT,
+           "break with no selection asks for one line");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 8.0, 0);
+    expect(strcmp(shell.status, "No line") == 0 && shell.pick_phase == UCAD_PICK_BREAK_OBJECT, "a missed break pick stays");
+    click_world(&shell, &drawing, &view, viewport, 2.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_BREAK_SECOND && strcmp(shell.status, "Specify second break point or [First point]:") == 0,
+           "the break pick is the first point");
+    submit_text(&shell, &view, &tune, &drawing, "f");
+    expect(shell.pick_phase == UCAD_PICK_BREAK_FIRST && strcmp(shell.status, "Specify first break point:") == 0,
+           "f picks the first break point again");
+    submit_text(&shell, &view, &tune, &drawing, "3,0 8,0");
+    expect(strcmp(shell.status, "Break") == 0 && has_line(&drawing, 0.0, 0.0, 3.0, 0.0) &&
+               has_line(&drawing, 8.0, 0.0, 10.0, 0.0),
+           "typed break points follow f");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "prompt join first");
+    submit_text(&shell, &view, &tune, &drawing, "join");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_JOIN, "join asks for lines");
+    submit_text(&shell, &view, &tune, &drawing, "1,0");
+    expect(ucad_selection_count(&drawing) == 1 && shell.pick_phase == UCAD_PICK_JOIN, "a typed point selects a line");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 8.0, 0);
+    expect(ucad_selection_count(&drawing) == 1, "a miss during join keeps the lines already selected");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Select at least two lines.") == 0 && shell.pick_phase == UCAD_PICK_NONE,
+           "enter with one line ends join");
+    expect(ucad_drawing_add_line(&drawing, 6.0, 0.0, 10.0, 0.0), "prompt join second");
+    ucad_line_select_click(&drawing, 8.0, 0.0, 0.0, 0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "join");
+    expect(strcmp(shell.status, "Joined") == 0 && has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "join uses the lines already selected");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 'j');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "oin") == 0, "j completes to join");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'b');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "reak") == 0, "b completes to break");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_text(&shell, 'a');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "n <0, 0>: ") == 0, "pa still completes to pan");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_text(&shell, 'r');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(ghost[0] == 0, "par does not complete");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'e');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "rase") == 0, "e completes to erase");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'e');
+    ucad_shell_text(&shell, 'x');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "plode") == 0, "ex completes to explode");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, 2.0, 0.0, 0);
+    expect(ucad_selection_count(&drawing) == 1, "the joined line can be selected");
+    ucad_shell_escape(&shell, &drawing);
+    expect(ucad_selection_count(&drawing) == 0 && strcmp(shell.status, "*Cancel*") == 0, "escape clears the selection");
+
+    shell.label_drag = 1;
+    ucad_shell_select_press(&shell, &drawing, 10.0, 10.0);
+    expect(!shell.sel_down, "a label drag does not start a selection box");
+    shell.label_drag = 0;
+    shell.draw_mode = UCAD_DRAW_LINE;
+    ucad_shell_select_press(&shell, &drawing, 10.0, 10.0);
+    expect(!shell.sel_down, "a draw command does not start a selection box");
+    shell.draw_mode = UCAD_DRAW_NONE;
+
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "selection highlight job pool");
+        if (jobs) {
+            ucad_view_init(&view, 16.0);
+            ucad_shell_init(&shell);
+            shell.osnap_on = 0;
+            ucad_selection_clear(&drawing);
+            click_world(&shell, &drawing, &view, layout.viewport, 5.0, 0.0, 0);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &sx, &sy);
+            expect(accent_through(&frame, sx, sy), "a selected line is drawn in accent blue");
+            ucad_frame_reset(&frame);
+            ucad_selection_clear(&drawing);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            expect(!accent_through(&frame, sx, sy), "clearing the selection drops the accent line");
+            shell.sel_dragging = 1;
+            shell.sel_x0 = layout.viewport.x + layout.viewport.w * 0.6f;
+            shell.sel_y0 = layout.viewport.y + 30.0f;
+            shell.sel_x1 = layout.viewport.x + 30.0f;
+            shell.sel_y1 = layout.viewport.y + 90.0f;
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            int green = 0;
+            for (int i = 0; i < frame.line_count; i++) {
+                if (same_rgb(frame.lines[i].color, 0x6FCF97)) {
+                    green = 1;
+                }
+            }
+            expect(green, "a right-to-left drag draws a green box");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_view_init(&view, 10.0);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "part");
+    expect(strcmp(shell.status, "Unknown command: part") == 0, "part is not a command");
+
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "rectangle to explode");
+    drawing.entities[0].color = 5;
+    drawing.entities[0].truecolor = -1;
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    expect(ucad_selection_model_count(&drawing) == 1 && drawing.entities[0].selected &&
+               ucad_selection_count(&drawing) == 0,
+           "a click selects a rectangle");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 1);
+    expect(!drawing.entities[0].selected, "shift-click removes a rectangle");
+    drag_world(&shell, &drawing, &view, viewport, 2.0, 1.0, 4.0, 2.0, 0);
+    expect(!drawing.entities[0].selected, "a window misses a rectangle that sticks out");
+    drag_world(&shell, &drawing, &view, viewport, 8.0, -1.0, 2.0, 1.0, 0);
+    expect(drawing.entities[0].selected, "a right-to-left drag selects a rectangle that crosses the box");
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, -1.0, -1.0, 11.0, 5.0, 0);
+    expect(drawing.entities[0].selected, "a window selects a rectangle wholly inside it");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "explode");
+    expect(strcmp(shell.status, "Exploded") == 0 && count_kind(&drawing, UCAD_ENT_POLY) == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 4 && has_line(&drawing, 0.0, 0.0, 10.0, 0.0) &&
+               has_line(&drawing, 10.0, 0.0, 10.0, 4.0) && has_line(&drawing, 10.0, 4.0, 0.0, 4.0) &&
+               has_line(&drawing, 0.0, 4.0, 0.0, 0.0) && drawing.modified == 1,
+           "explode turns a rectangle into four lines");
+    {
+        int kept = 1;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            if (drawing.entities[i].kind != UCAD_ENT_LINE) {
+                continue;
+            }
+            if (drawing.entities[i].color != 5 || drawing.entities[i].selected || drawing.entities[i].layer != 0) {
+                kept = 0;
+            }
+        }
+        expect(kept, "exploded lines keep the polyline color and are not selected");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 8.0, 0.0), "line beside a rectangle");
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 2.0, 6.0, 6.0), "second rectangle");
+    drawing.entities[1].color = 3;
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 3.0, 2.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "x");
+    expect(strcmp(shell.status, "Exploded") == 0 && count_kind(&drawing, UCAD_ENT_POLY) == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 5 && has_line(&drawing, 0.0, 0.0, 8.0, 0.0) &&
+               drawing.entities[0].selected && ucad_selection_count(&drawing) == 1,
+           "x explodes the rectangle and leaves the line selected");
+
+    ucad_selection_clear(&drawing);
+    drawing.modified = 0;
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "explode");
+    expect(strcmp(shell.status, "Cannot explode.") == 0 && drawing.modified == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 5 && ucad_selection_count(&drawing) == 1,
+           "a line cannot explode");
+
+    ucad_selection_clear(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "explode");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_EXPLODE,
+           "explode with nothing selected asks for objects");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 20.0, 0);
+    expect(ucad_selection_model_count(&drawing) == 0 && shell.pick_phase == UCAD_PICK_EXPLODE,
+           "a miss during explode keeps the prompt");
+    submit_text(&shell, &view, &tune, &drawing, "1,2");
+    expect(ucad_selection_model_count(&drawing) == 1 && shell.pick_phase == UCAD_PICK_EXPLODE,
+           "a typed point selects a line during explode");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Cannot explode.") == 0 && shell.pick_phase == UCAD_PICK_NONE,
+           "enter on a selected line reports that it cannot explode");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 0.0), "bulge polyline for explode");
+    {
+        UcadVertex *verts = calloc(2, sizeof(UcadVertex));
+        expect(verts != NULL, "explode bulge vertices");
+        if (verts) {
+            verts[0].bulge = 1.0;
+            verts[0].sw = 0.5;
+            verts[1].x = 10.0;
+            drawing.verts = verts;
+            drawing.vert_count = 2;
+            drawing.vert_cap = 2;
+            drawing.entities[0].kind = UCAD_ENT_POLY;
+            drawing.entities[0].vert0 = 0;
+            drawing.entities[0].nvert = 2;
+            drawing.entities[0].color = 1;
+            ucad_entity_select_click(&drawing, 5.0, 5.0, 0.0, 0, 1);
+            expect(drawing.entities[0].selected, "a click on the bulge selects the polyline");
+            submit_text(&shell, &view, &tune, &drawing, "explode");
+            expect(strcmp(shell.status, "Exploded") == 0 && count_kind(&drawing, UCAD_ENT_POLY) == 0 &&
+                       count_kind(&drawing, UCAD_ENT_ARC) == 1,
+                   "a bulge explodes to one arc");
+            {
+                const UcadEntity *arc = NULL;
+                for (int i = 0; i < drawing.ent_count; i++) {
+                    if (drawing.entities[i].kind == UCAD_ENT_ARC) {
+                        arc = &drawing.entities[i];
+                    }
+                }
+                expect(arc && near(arc->x, 5.0) && near(arc->y, 0.0) && near(arc->u0, 5.0) && arc->color == 1 &&
+                           near(arc->u1, 0.0) && near(arc->u2, 180.0),
+                       "the exploded arc is the upper semicircle");
+            }
+            {
+                double minx = 0.0;
+                double miny = 0.0;
+                double maxx = 0.0;
+                double maxy = 0.0;
+                expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy), "exploded arc bounds");
+                expect(maxy > 4.9 && maxy < 5.05 && miny > -0.05 && miny < 0.05, "the exploded arc passes through y +5");
+            }
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 0.0), "mirrored bulge polyline");
+    {
+        UcadVertex *verts = calloc(2, sizeof(UcadVertex));
+        expect(verts != NULL, "mirrored bulge vertices");
+        if (verts) {
+            verts[0].bulge = 1.0;
+            verts[1].x = 10.0;
+            drawing.verts = verts;
+            drawing.vert_count = 2;
+            drawing.vert_cap = 2;
+            drawing.entities[0].kind = UCAD_ENT_POLY;
+            drawing.entities[0].vert0 = 0;
+            drawing.entities[0].nvert = 2;
+            drawing.entities[0].nz = -1.0;
+            drawing.entities[0].selected = 1;
+            expect(ucad_entities_explode(&drawing) == 1 && count_kind(&drawing, UCAD_ENT_ARC) == 1, "a mirrored bulge explodes");
+            double minx = 0.0;
+            double miny = 0.0;
+            double maxx = 0.0;
+            double maxy = 0.0;
+            expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy), "mirrored arc bounds");
+            expect(minx < -9.9 && maxx < 0.05 && maxy > 4.9 && miny > -0.05, "a mirrored bulge passes through (-5, +5)");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 0.0), "spline-frame polyline");
+    {
+        UcadVertex *verts = calloc(3, sizeof(UcadVertex));
+        expect(verts != NULL, "spline-frame vertices");
+        if (verts) {
+            verts[0].flags = UCAD_VERT_SPLINE_FRAME;
+            verts[0].x = 50.0;
+            verts[1].x = 0.0;
+            verts[2].x = 10.0;
+            drawing.verts = verts;
+            drawing.vert_count = 3;
+            drawing.vert_cap = 3;
+            drawing.entities[0].kind = UCAD_ENT_POLY;
+            drawing.entities[0].flags = UCAD_POLY_SPLINE;
+            drawing.entities[0].vert0 = 0;
+            drawing.entities[0].nvert = 3;
+            drawing.entities[0].selected = 1;
+            expect(ucad_entities_explode(&drawing) == 1 && count_kind(&drawing, UCAD_ENT_LINE) == 1 &&
+                       has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+                   "explode skips a spline-frame vertex");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "rectangle highlight");
+    ucad_entity_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "polyline highlight job pool");
+        if (jobs) {
+            ucad_view_init(&view, 16.0);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &sx, &sy);
+            expect(accent_through(&frame, sx, sy), "a selected rectangle is drawn in accent blue");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+}
+
+static const UcadEntity *find_kind(const UcadDrawing *drawing, int kind)
+{
+    const UcadEntity *found = NULL;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].kind == kind) {
+            found = &drawing->entities[i];
+        }
+    }
+    return found;
+}
+
+static void test_fillet(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(shell.fillet_trim == 1 && shell.fillet_radius == 0.0, "fillet starts trimmed with radius 0");
+
+    ucad_shell_text(&shell, 'f');
+    char ghost[80];
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "illet") == 0, "f completes to fillet");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'f');
+    ucad_shell_text(&shell, 'i');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "llet") == 0, "fi completes to fillet");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "an <0, 0>: ") == 0, "p still completes to pan");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'b');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "reak") == 0, "b still completes to break");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = (int)strlen(shell.command);
+    shell.caret = shell.command_len;
+    shell.command_open = 1;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strlen(shell.status) + 1 < sizeof shell.status, "help still fits");
+    expect(strstr(shell.status, "fillet") == NULL, "help does not list fillet");
+
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "fillet horizontal");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "fillet vertical");
+    drawing.entities[0].color = 4;
+    drawing.entities[0].truecolor = 0x112233;
+    drawing.entities[0].weight = 50;
+    drawing.modified = 0;
+    expect(ucad_lines_fillet(&drawing, 0, 1, 10.0, 0.0, 0.0, 10.0, 2.0, 1) == 1, "two perpendicular lines fillet");
+    expect(drawing.modified == 1, "a fillet marks the drawing");
+    expect(near(drawing.entities[0].x, 10.0) && near(drawing.entities[0].y, 0.0) && near(drawing.entities[0].x2, 2.0) &&
+               near(drawing.entities[0].y2, 0.0),
+           "the first line ends at the tangent point");
+    expect(near(drawing.entities[1].x, 0.0) && near(drawing.entities[1].y, 10.0) && near(drawing.entities[1].x2, 0.0) &&
+               near(drawing.entities[1].y2, 2.0),
+           "the second line ends at the tangent point");
+    {
+        const UcadEntity *arc = find_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc && near(arc->x, 2.0) && near(arc->y, 2.0) && near(arc->u0, 2.0), "the fillet arc is centered at (2, 2)");
+        expect(arc && near(arc->u1, 180.0) && near(arc->u2, 270.0), "the fillet arc runs toward the corner");
+        expect(arc && arc->color == 4 && arc->truecolor == 0x112233 && arc->weight == 50 && arc->selected == 0 &&
+                   arc->nz == 1.0 && arc->nx == 0.0 && arc->ny == 0.0 && arc->flags == 0,
+               "the fillet arc keeps the first line and is not selected");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 5.0, 0.0), "gap horizontal");
+    expect(ucad_drawing_add_line(&drawing, 8.0, 0.0, 8.0, 4.0), "gap vertical");
+    drawing.modified = 0;
+    expect(ucad_lines_fillet(&drawing, 0, 1, 2.0, 0.0, 8.0, 3.0, 0.0, 1) == 1, "radius 0 meets at the intersection");
+    expect(count_kind(&drawing, UCAD_ENT_ARC) == 0, "a sharp corner adds no arc");
+    expect(near(drawing.entities[0].x, 0.0) && near(drawing.entities[0].y, 0.0) && near(drawing.entities[0].x2, 8.0) &&
+               near(drawing.entities[0].y2, 0.0),
+           "radius 0 extends the first line");
+    expect(has_line(&drawing, 8.0, 0.0, 8.0, 4.0), "radius 0 keeps the second line, which already met the corner");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "parallel a");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 2.0, 10.0, 2.0), "parallel b");
+    drawing.modified = 0;
+    expect(ucad_lines_fillet(&drawing, 0, 1, 5.0, 0.0, 5.0, 2.0, 2.0, 1) == -2, "parallel lines do not fillet");
+    expect(drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 10.0, 0.0) && has_line(&drawing, 0.0, 2.0, 10.0, 2.0),
+           "parallel lines stay put");
+    expect(ucad_lines_fillet(&drawing, 0, 0, 1.0, 0.0, 2.0, 0.0, 1.0, 1) == 0, "a line cannot fillet itself");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 5.0, 10.0, 5.0), "crossing horizontal");
+    expect(ucad_drawing_add_line(&drawing, 5.0, 0.0, 5.0, 10.0), "crossing vertical");
+    expect(ucad_lines_fillet(&drawing, 0, 1, 1.0, 5.0, 5.0, 1.0, 2.0, 1) == 1, "crossing lines fillet the picked corner");
+    expect(near(drawing.entities[0].x, 0.0) && near(drawing.entities[0].y, 5.0) && near(drawing.entities[0].x2, 3.0) &&
+               near(drawing.entities[0].y2, 5.0),
+           "the crossing fillet keeps the west side");
+    expect(near(drawing.entities[1].x, 5.0) && near(drawing.entities[1].y, 0.0) && near(drawing.entities[1].x2, 5.0) &&
+               near(drawing.entities[1].y2, 3.0),
+           "the crossing fillet keeps the south side");
+    {
+        const UcadEntity *arc = find_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc && near(arc->x, 3.0) && near(arc->y, 3.0) && near(arc->u0, 2.0) && near(arc->u1, 0.0) &&
+                   near(arc->u2, 90.0),
+               "the crossing arc is centered at (3, 3)");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 5.0, 10.0, 5.0), "no-trim horizontal");
+    expect(ucad_drawing_add_line(&drawing, 5.0, 0.0, 5.0, 10.0), "no-trim vertical");
+    drawing.modified = 0;
+    expect(ucad_lines_fillet(&drawing, 0, 1, 1.0, 5.0, 5.0, 1.0, 2.0, 0) == 1, "no trim still adds the arc");
+    expect(has_line(&drawing, 0.0, 5.0, 10.0, 5.0) && has_line(&drawing, 5.0, 0.0, 5.0, 10.0) &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 1 && drawing.modified == 1,
+           "no trim leaves both lines");
+    drawing.modified = 0;
+    expect(ucad_lines_fillet(&drawing, 0, 1, 1.0, 5.0, 5.0, 1.0, 0.0, 0) == 2, "no trim and radius 0 change nothing");
+    expect(drawing.modified == 0, "a no-op fillet does not mark the drawing");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "labeled fillet line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "labeled fillet mate");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.9, 1.0, 1.0) == 1, "a label on the line being filleted");
+    expect(ucad_lines_fillet(&drawing, 0, 1, 10.0, 0.0, 0.0, 10.0, 2.0, 1) == 1, "fillet keeps a label that still fits");
+    expect(drawing.entities[0].text0 >= 0 && near(drawing.entities[0].u3, 0.125) && near(drawing.entities[0].u4, -1.0) &&
+               near(drawing.entities[0].u2, 1.0),
+           "the label follows the trimmed line and flips when it reverses");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "rectangle to fillet");
+    drawing.entities[0].color = 5;
+    drawing.verts[0].sw = 0.5;
+    drawing.verts[0].ew = 0.5;
+    expect(ucad_poly_fillet(&drawing, 0, 1.0) == 1, "a rectangle fillets in place");
+    expect(count_kind(&drawing, UCAD_ENT_POLY) == 1 && drawing.entities[0].kind == UCAD_ENT_POLY &&
+               drawing.entities[0].nvert == 8 && (drawing.entities[0].flags & UCAD_POLY_CLOSED) &&
+               (drawing.entities[0].flags & UCAD_POLY_SPLINE) == 0 && drawing.entities[0].color == 5 &&
+               drawing.entities[0].nz == 1.0,
+           "the filleted rectangle stays one closed polyline");
+    {
+        static const double vx[8] = {9.0, 10.0, 10.0, 9.0, 1.0, 0.0, 0.0, 1.0};
+        static const double vy[8] = {0.0, 1.0, 3.0, 4.0, 4.0, 3.0, 1.0, 0.0};
+        double bulge = tan(3.141592653589793 / 8.0);
+        int base = drawing.entities[0].vert0;
+        int verts_ok = base >= 0 && drawing.entities[0].nvert == 8;
+        for (int i = 0; verts_ok && i < 8; i++) {
+            const UcadVertex *vert = &drawing.verts[base + i];
+            if (!near(vert->x, vx[i]) || !near(vert->y, vy[i]) || vert->sw != 0.0 || vert->ew != 0.0) {
+                verts_ok = 0;
+            }
+            if ((i % 2 == 0 && !near(vert->bulge, bulge)) || (i % 2 == 1 && vert->bulge != 0.0)) {
+                verts_ok = 0;
+            }
+        }
+        expect(verts_ok, "each rectangle corner becomes a tangent and an arc");
+        int arc = 0;
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        expect(ucad_poly_segment(&drawing, 0, 0, &arc, &x0, &y0, &x1, &y1, &cx, &cy, &radius, &a0, &a1) == 2 &&
+                   near(cx, 9.0) && near(cy, 1.0) && near(radius, 1.0) && near(x0, 9.0) && near(y0, 0.0) &&
+                   near(x1, 10.0) && near(y1, 1.0),
+               "the first rectangle fillet is the arc at (9, 1)");
+    }
+    expect(ucad_poly_fillet(&drawing, 0, 1.0) == 0, "a polyline that already has an arc is left alone");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 1.0, 1.0), "small rectangle");
+    drawing.modified = 0;
+    int verts_before = drawing.vert_count;
+    expect(ucad_poly_fillet(&drawing, 0, 5.0) == -3, "a radius larger than the rectangle does not fit");
+    expect(drawing.entities[0].nvert == 4 && drawing.vert_count == verts_before && drawing.modified == 0,
+           "an oversized radius leaves the rectangle");
+    drawing.modified = 0;
+    expect(ucad_poly_fillet(&drawing, 0, 0.0) == 2, "radius 0 on a straight polyline changes nothing");
+    expect(drawing.modified == 0 && drawing.entities[0].nvert == 4, "radius 0 leaves the rectangle");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 0.0), "open polyline slot");
+    {
+        UcadVertex *verts = calloc(3, sizeof(UcadVertex));
+        expect(verts != NULL, "open polyline vertices");
+        if (verts) {
+            verts[1].x = 10.0;
+            verts[2].x = 10.0;
+            verts[2].y = 10.0;
+            drawing.verts = verts;
+            drawing.vert_count = 3;
+            drawing.vert_cap = 3;
+            drawing.entities[0].kind = UCAD_ENT_POLY;
+            drawing.entities[0].flags = 0;
+            drawing.entities[0].vert0 = 0;
+            drawing.entities[0].nvert = 3;
+            drawing.entities[0].nz = 1.0;
+            expect(ucad_poly_fillet(&drawing, 0, 1.0) == 1, "an open polyline fillets its interior corner");
+            int base = drawing.entities[0].vert0;
+            expect(drawing.entities[0].nvert == 4 && near(drawing.verts[base].x, 0.0) &&
+                       near(drawing.verts[base].y, 0.0) && near(drawing.verts[base + 1].x, 9.0) &&
+                       near(drawing.verts[base + 1].y, 0.0) && near(drawing.verts[base + 2].x, 10.0) &&
+                       near(drawing.verts[base + 2].y, 1.0) && near(drawing.verts[base + 3].x, 10.0) &&
+                       near(drawing.verts[base + 3].y, 10.0),
+                   "the open polyline keeps both ends");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "prompt horizontal");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "prompt vertical");
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    expect(strcmp(shell.status, "Select first object or [Undo/Polyline/Radius/Trim/Multiple]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_FILLET_FIRST,
+           "fillet asks for the first object");
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(ghost[0] == 0, "completion stays quiet during fillet");
+    submit_text(&shell, &view, &tune, &drawing, "r");
+    expect(strcmp(shell.status, "Specify fillet radius <0>:") == 0 && shell.pick_phase == UCAD_PICK_FILLET_RADIUS,
+           "r asks for the fillet radius");
+    submit_text(&shell, &view, &tune, &drawing, "-1");
+    expect(strcmp(shell.status, "Value must be positive.") == 0 && shell.pick_phase == UCAD_PICK_FILLET_RADIUS &&
+               shell.fillet_radius == 0.0,
+           "a negative radius is refused");
+    submit_text(&shell, &view, &tune, &drawing, "2");
+    expect(shell.fillet_radius == 2.0 && shell.pick_phase == UCAD_PICK_FILLET_FIRST, "2 becomes the fillet radius");
+    submit_text(&shell, &view, &tune, &drawing, "t");
+    expect(strcmp(shell.status, "Enter Trim mode option [Trim/No trim] <Trim>:") == 0, "t asks for the trim mode");
+    submit_text(&shell, &view, &tune, &drawing, "n");
+    expect(shell.fillet_trim == 0 && shell.pick_phase == UCAD_PICK_FILLET_FIRST, "n turns trim off");
+    submit_text(&shell, &view, &tune, &drawing, "t");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(shell.fillet_trim == 1 && shell.pick_phase == UCAD_PICK_FILLET_FIRST, "trim turns trim on");
+    submit_text(&shell, &view, &tune, &drawing, "50,50");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_FILLET_FIRST, "a miss stays in fillet");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Select second object or shift-select to apply corner or [Radius]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_FILLET_SECOND,
+           "the first line asks for the second");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE && count_kind(&drawing, UCAD_ENT_ARC) == 0,
+           "enter at the second prompt ends fillet");
+    expect(shell.fillet_radius == 2.0, "ending fillet keeps the radius");
+
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    expect(strcmp(shell.status, "Fillet") == 0 && count_kind(&drawing, UCAD_ENT_ARC) == 1, "two picks fillet the lines");
+    {
+        const UcadEntity *arc = find_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc && near(arc->x, 2.0) && near(arc->y, 2.0) && arc->color == 256 && arc->selected == 0,
+               "the prompted fillet uses the stored radius");
+    }
+
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(shell.fillet_radius == 2.0, "escape keeps the fillet radius");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    shell.fillet_radius = 2.0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 5.0, 0.0), "shift horizontal");
+    expect(ucad_drawing_add_line(&drawing, 8.0, 0.0, 8.0, 4.0), "shift vertical");
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    click_world(&shell, &drawing, &view, viewport, 2.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_FILLET_SECOND, "a click selects the first line");
+    click_world(&shell, &drawing, &view, viewport, 8.0, 2.0, 1);
+    expect(strcmp(shell.status, "Fillet") == 0 && shell.fillet_radius == 2.0 && count_kind(&drawing, UCAD_ENT_ARC) == 0,
+           "shift-select applies a corner and keeps the radius");
+    expect(near(drawing.entities[0].x, 0.0) && near(drawing.entities[0].y, 0.0) && near(drawing.entities[0].x2, 8.0) &&
+               near(drawing.entities[0].y2, 0.0) && has_line(&drawing, 8.0, 0.0, 8.0, 4.0),
+           "the shift corner meets at the intersection");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    shell.fillet_radius = 2.0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "undo horizontal");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "undo vertical");
+    drawing.entities[0].selected = 1;
+    drawing.entities[1].selected = 2;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "f");
+    expect(strcmp(shell.status, "Fillet") == 0 && count_kind(&drawing, UCAD_ENT_ARC) == 1 &&
+               ucad_selection_count(&drawing) == 0,
+           "f fillets two selected lines immediately");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "multiple horizontal");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "multiple vertical");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    submit_text(&shell, &view, &tune, &drawing, "m");
+    expect(shell.pick_phase == UCAD_PICK_FILLET_FIRST && shell.fillet_multiple == 1, "m stays in fillet");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    expect(shell.pick_phase == UCAD_PICK_FILLET_FIRST && count_kind(&drawing, UCAD_ENT_ARC) == 1 && drawing.modified == 1,
+           "multiple returns to the first prompt");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(has_line(&drawing, 0.0, 0.0, 10.0, 0.0) && has_line(&drawing, 0.0, 0.0, 0.0, 10.0) &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 0 && drawing.modified == 0 &&
+               shell.pick_phase == UCAD_PICK_FILLET_FIRST,
+           "undo restores both lines, drops the arc, and restores modified");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(strcmp(shell.status, "Nothing to undo.") == 0 && shell.pick_phase == UCAD_PICK_FILLET_FIRST,
+           "a second undo reports that there is nothing to undo");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE, "enter after undo ends fillet");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "selected rectangle");
+    drawing.entities[0].selected = 1;
+    drawing.entities[0].color = 5;
+    shell.fillet_radius = 1.0;
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    expect(strcmp(shell.status, "Fillet") == 0 && drawing.entities[0].kind == UCAD_ENT_POLY &&
+               drawing.entities[0].nvert == 8 && drawing.entities[0].color == 5,
+           "one selected polyline fillets immediately");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "parallel command a");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 2.0, 10.0, 2.0), "parallel command b");
+    drawing.entities[0].selected = 1;
+    drawing.entities[1].selected = 2;
+    drawing.modified = 0;
+    shell.fillet_radius = 2.0;
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    expect(strcmp(shell.status, "Lines are parallel.") == 0 && drawing.modified == 0 && shell.pick_phase == UCAD_PICK_NONE,
+           "selected parallel lines report that they are parallel");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 3.0, 0.0), "three lines");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 1.0, 3.0, 1.0), "three lines b");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 2.0, 3.0, 2.0), "three lines c");
+    drawing.entities[0].selected = 1;
+    drawing.entities[1].selected = 2;
+    drawing.entities[2].selected = 3;
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    expect(shell.pick_phase == UCAD_PICK_FILLET_FIRST && count_kind(&drawing, UCAD_ENT_LINE) == 3,
+           "more than two lines asks instead of guessing");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.fillet_radius == 2.0 && shell.pick_phase == UCAD_PICK_NONE,
+           "escape cancels fillet and keeps the radius");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    shell.fillet_radius = 2.0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "highlight horizontal");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "highlight vertical");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 3.0, 6.0, 3.0), "highlight neighbor");
+    drawing.entities[0].color = 4;
+    drawing.entities[0].truecolor = 0x112233;
+    drawing.entities[2].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    expect(shell.pick_phase == UCAD_PICK_FILLET_SECOND && shell.pick_line == 0 && drawing.entities[0].selected == 0 &&
+               drawing.entities[0].color == 4 && drawing.entities[0].truecolor == 0x112233 &&
+               drawing.entities[2].selected == 1,
+           "the first fillet line keeps its color and stays out of the selection");
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float gx = 0.0f;
+        float gy = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "fillet highlight job pool");
+        if (jobs) {
+            ucad_view_init(&view, 16.0);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &sx, &sy);
+            screen_point(&view, layout.viewport, 10.0, 0.0, &gx, &gy);
+            expect(accent_through(&frame, sx, sy) && accent_grip_at(&frame, gx, gy),
+                   "the first fillet line is drawn in accent blue with grips");
+            screen_point(&view, layout.viewport, 0.0, 5.0, &sx, &sy);
+            expect(!accent_through(&frame, sx, sy), "the second line stays its own color");
+            screen_point(&view, layout.viewport, 3.0, 3.0, &sx, &sy);
+            expect(accent_through(&frame, sx, sy), "a line selected before fillet stays blue");
+            ucad_frame_reset(&frame);
+            submit_text(&shell, &view, &tune, &drawing, "r");
+            expect(shell.pick_phase == UCAD_PICK_FILLET_RADIUS && shell.fillet_back == UCAD_PICK_FILLET_SECOND &&
+                       shell.pick_line == 0,
+                   "radius after the first pick keeps that line");
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &sx, &sy);
+            expect(accent_through(&frame, sx, sy) && drawing.entities[0].selected == 0,
+                   "the first fillet line stays blue during the radius prompt");
+            submit_text(&shell, &view, &tune, &drawing, "2");
+            expect(shell.pick_phase == UCAD_PICK_FILLET_SECOND && shell.fillet_radius == 2.0, "the radius returns to the second object");
+            submit_text(&shell, &view, &tune, &drawing, "50,50");
+            expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_FILLET_SECOND &&
+                       shell.pick_line == 0 && drawing.entities[0].color == 4,
+                   "a miss keeps the first fillet line");
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &sx, &sy);
+            expect(accent_through(&frame, sx, sy), "the first fillet line stays blue after a miss");
+            ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+            expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+                       drawing.entities[0].selected == 0 && drawing.entities[2].selected == 1 &&
+                       drawing.entities[0].color == 4 && drawing.entities[0].truecolor == 0x112233,
+                   "escape drops the fillet highlight and keeps the earlier selection");
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            expect(!accent_through(&frame, sx, sy), "escape removes the first fillet highlight");
+            submit_text(&shell, &view, &tune, &drawing, "fillet");
+            submit_text(&shell, &view, &tune, &drawing, "5,0");
+            submit_text(&shell, &view, &tune, &drawing, "0,5");
+            expect(strcmp(shell.status, "Fillet") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+                       drawing.entities[0].selected == 0 && drawing.entities[0].color == 4 &&
+                       ucad_selection_count(&drawing) == 0,
+                   "a finished fillet clears the highlight and the selection");
+            ucad_frame_reset(&frame);
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &sx, &sy);
+            expect(!accent_through(&frame, sx, sy), "the filleted line is no longer blue");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_shell_drop_fillet(&shell);
+}
+
+static void test_move(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "move line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 2.0, 4.0, 2.0), "move neighbor");
+    drawing.entities[0].color = 3;
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.5, 0.0, 1.0), "label before the move");
+    double label_x = 0.0;
+    double label_y = 0.0;
+    double label_angle = 0.0;
+    double label_w = 0.0;
+    double label_h = 0.0;
+    expect(ucad_line_label_geom(&drawing, 0, &label_x, &label_y, &label_angle, &label_w, &label_h),
+           "the label has a place before the move");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "move 0,0 3,1");
+    expect(strcmp(shell.status, "Move") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 1 &&
+               has_line(&drawing, 3.0, 1.0, 13.0, 1.0) && has_line(&drawing, 0.0, 2.0, 4.0, 2.0) &&
+               drawing.entities[0].color == 3 && drawing.entities[0].selected,
+           "move shifts the selected line and leaves the other");
+    {
+        double x = 0.0;
+        double y = 0.0;
+        double angle = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        expect(ucad_line_label_geom(&drawing, 0, &x, &y, &angle, &width, &height) && near(x, label_x + 3.0) &&
+                   near(y, label_y + 1.0),
+               "a label stays on the moved line");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "move rectangle");
+    drawing.entities[0].color = 4;
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_move(&drawing, 2.0, 3.0) == 1 && drawing.modified == 1 &&
+               (drawing.entities[0].flags & UCAD_POLY_CLOSED) && drawing.entities[0].color == 4 &&
+               drawing.entities[0].selected && drawing.entities[0].nvert == 4,
+           "move keeps a closed polyline selected");
+    {
+        static const double xs[4] = {2.0, 12.0, 12.0, 2.0};
+        static const double ys[4] = {3.0, 3.0, 7.0, 7.0};
+        int match = 1;
+        for (int i = 0; i < 4; i++) {
+            const UcadVertex *vert = &drawing.verts[drawing.entities[0].vert0 + i];
+            if (!near(vert->x, xs[i]) || !near(vert->y, ys[i]) || vert->bulge != 0.0) {
+                match = 0;
+            }
+        }
+        expect(match, "move shifts every corner of the rectangle");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 1.0, 2.0, 3.0), "move circle");
+    drawing.entities[0].selected = 1;
+    drawing.entities[0].color = 5;
+    expect(ucad_entities_move(&drawing, 2.0, 2.0) == 1 && near(drawing.entities[0].x, 3.0) &&
+               near(drawing.entities[0].y, 4.0) && near(drawing.entities[0].u0, 3.0) &&
+               drawing.entities[0].color == 5 && drawing.entities[0].selected,
+           "move shifts a circle center and keeps the radius");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 1.0, 0.0, 4.0, 0.0), "mirrored move line");
+    drawing.entities[0].nz = -1.0;
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_move(&drawing, 2.0, 1.0) == 1, "a mirrored line moves");
+    {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        expect(ucad_line_world(&drawing.entities[0], &x0, &y0, &x1, &y1) && near(x0, 1.0) && near(y0, 1.0) &&
+                   near(x1, -2.0) && near(y1, 1.0),
+               "a mirrored line moves in world space");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *ellipse = add_kind(&drawing, UCAD_ENT_ELLIPSE);
+        expect(ellipse != NULL, "move ellipse");
+        if (ellipse) {
+            ellipse->x = 1.0;
+            ellipse->y = 2.0;
+            ellipse->x2 = 4.0;
+            ellipse->y2 = 0.0;
+            ellipse->selected = 1;
+            expect(ucad_entities_move(&drawing, 3.0, -1.0) == 1 && near(ellipse->x, 4.0) && near(ellipse->y, 1.0) &&
+                       near(ellipse->x2, 4.0) && near(ellipse->y2, 0.0),
+                   "move shifts an ellipse center and keeps its axis");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *xline = add_kind(&drawing, UCAD_ENT_XLINE);
+        expect(xline != NULL, "move xline");
+        if (xline) {
+            xline->x = 1.0;
+            xline->y = 2.0;
+            xline->x2 = 0.0;
+            xline->y2 = 1.0;
+            xline->selected = 1;
+            expect(ucad_entities_move(&drawing, 5.0, 0.0) == 1 && near(xline->x, 6.0) && near(xline->y, 2.0) &&
+                       near(xline->x2, 0.0) && near(xline->y2, 1.0),
+                   "move shifts an xline base and keeps its direction");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "block-owned move line");
+    drawing.entities[0].block_owned = 1;
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_move(&drawing, 2.0, 0.0) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "a block-owned line stays where it is");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 8.0, 0.0), "prompt move line");
+    submit_text(&shell, &view, &tune, &drawing, "move");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_MOVE, "move asks for objects");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Nothing selected.") == 0 && shell.pick_phase == UCAD_PICK_NONE,
+           "enter with nothing selected ends move");
+    ucad_line_select_click(&drawing, 4.0, 0.0, 0.0, 0, 1);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "move 0,0 0,0");
+    expect(strcmp(shell.status, "Move") == 0 && drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 8.0, 0.0),
+           "a zero move reports Move and leaves the drawing unchanged");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 6.0, 0.0), "displacement line");
+    ucad_line_select_click(&drawing, 3.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "m");
+    expect(strcmp(shell.status, "Specify base point or [Displacement] <Displacement>:") == 0, "m asks for a base point");
+    submit_text(&shell, &view, &tune, &drawing, "d");
+    expect(strcmp(shell.status, "Specify displacement <0,0>:") == 0, "d asks for a displacement");
+    submit_text(&shell, &view, &tune, &drawing, "4,0");
+    expect(strcmp(shell.status, "Move") == 0 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0),
+           "a displacement moves by that vector");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 5.0, 0.0), "first-point displacement line");
+    ucad_line_select_click(&drawing, 2.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "move");
+    submit_text(&shell, &view, &tune, &drawing, "2,3");
+    expect(strcmp(shell.status, "Specify second point or <use first point as displacement>:") == 0,
+           "a base point asks for the second point");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Move") == 0 && has_line(&drawing, 2.0, 3.0, 7.0, 3.0),
+           "enter uses the base point as the displacement");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "relative move line");
+    ucad_line_select_click(&drawing, 2.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "move 1,1 @3,0");
+    expect(strcmp(shell.status, "Move") == 0 && has_line(&drawing, 3.0, 0.0, 7.0, 0.0),
+           "the second point can be relative to the base");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "click move line");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    submit_text(&shell, &view, &tune, &drawing, "move");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_MOVE_SECOND, "a click sets the base point");
+    click_world(&shell, &drawing, &view, viewport, 3.0, 1.0, 0);
+    expect(strcmp(shell.status, "Move") == 0 && has_line(&drawing, 3.0, 1.0, 13.0, 1.0),
+           "a second click moves by the vector");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "cancel move line");
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "move");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "escape cancels move and leaves the line");
+
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "m");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "m during line is not move");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 'm');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ove") == 0, "m completes to move");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'm');
+    ucad_shell_text(&shell, 'o');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ve") == 0, "mo completes to move");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'n');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ew") == 0, "n still completes to new");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = (int)strlen(shell.command);
+    shell.caret = shell.command_len;
+    shell.command_open = 1;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strstr(shell.status, "move") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list move");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "rubber-band move line");
+    drawing.entities[0].selected = 1;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    shell.pick_phase = UCAD_PICK_MOVE_SECOND;
+    shell.pick_x = 0.0;
+    shell.pick_y = 0.0;
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        float x1 = 0.0f;
+        float y1 = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "move preview job pool");
+        if (jobs) {
+            ucad_view_init(&view, 16.0);
+            view.center_x = 2.0;
+            view.center_y = 0.0;
+            view.target_center_x = 2.0;
+            view.target_center_y = 0.0;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 0.0, 1, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 0.0, 0.0, &x0, &y0);
+            screen_point(&view, layout.viewport, 4.0, 0.0, &x1, &y1);
+            expect(has_segment(&frame, x0, y0, x1, y1), "the move rubber-band runs from the base point to the cursor");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+}
+
+static int line_marked(const UcadDrawing *drawing, double x0, double y0, double x1, double y1, int selected)
+{
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (entity->kind != UCAD_ENT_LINE || (selected >= 0 && entity->selected != selected)) {
+            continue;
+        }
+        int forward = near(entity->x, x0) && near(entity->y, y0) && near(entity->x2, x1) && near(entity->y2, y1);
+        int back = near(entity->x, x1) && near(entity->y, y1) && near(entity->x2, x0) && near(entity->y2, y0);
+        if (forward || back) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_copy(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "copy line");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.5, 1.0, 1.0), "a label on the line to copy");
+    drawing.entities[0].color = 3;
+    ucad_line_select_click(&drawing, 2.0, 0.0, 0.0, 0, 1);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "copy 0,0 3,1");
+    expect(strcmp(shell.status, "Specify second point or [Exit/Undo] <Exit>:") == 0 &&
+               shell.pick_phase == UCAD_PICK_COPY_SECOND && drawing.modified == 1 &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1) && line_marked(&drawing, 3.0, 1.0, 7.0, 1.0, 0) &&
+               drawing.entities[0].color == 3 && drawing.entities[1].color == 3,
+           "copy leaves the original and adds the shifted line");
+    {
+        double x = 0.0;
+        double y = 0.0;
+        double angle = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        expect(ucad_line_label_geom(&drawing, 0, &x, &y, &angle, &width, &height) && near(x, 2.0) && near(y, 1.0),
+               "the original label stays put");
+        expect(ucad_line_label_geom(&drawing, 1, &x, &y, &angle, &width, &height) && near(x, 5.0) && near(y, 2.0),
+               "the copy carries its label");
+    }
+    submit_text(&shell, &view, &tune, &drawing, "1,0");
+    expect(shell.pick_phase == UCAD_PICK_COPY_SECOND && line_marked(&drawing, 1.0, 0.0, 5.0, 0.0, 0) &&
+               line_marked(&drawing, 3.0, 1.0, 7.0, 1.0, 0) && line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1),
+           "another point copies the original again");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(shell.pick_phase == UCAD_PICK_COPY_SECOND && drawing.modified == 1 &&
+               !line_marked(&drawing, 1.0, 0.0, 5.0, 0.0, -1) && line_marked(&drawing, 3.0, 1.0, 7.0, 1.0, 0),
+           "undo drops the last copy");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(shell.pick_phase == UCAD_PICK_COPY_SECOND && drawing.modified == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 1 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "undo drops the remaining copy and restores the drawing");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(strcmp(shell.status, "Command has been completely undone.") == 0 &&
+               shell.pick_phase == UCAD_PICK_COPY_SECOND,
+           "undo with nothing left says the command is undone");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Copy") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 2,
+           "enter before any copy uses the base point as the displacement");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "displacement copy line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "copy");
+    expect(strcmp(shell.status, "Specify base point or [Displacement] <Displacement>:") == 0, "copy asks for a base point");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Specify displacement <0,0>:") == 0, "enter at the base asks for a displacement");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Copy") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 2 &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1) && line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 0),
+           "enter at the displacement copies by 0,0");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "vector displacement line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "co");
+    submit_text(&shell, &view, &tune, &drawing, "d");
+    submit_text(&shell, &view, &tune, &drawing, "3,1");
+    expect(strcmp(shell.status, "Copy") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               line_marked(&drawing, 3.0, 1.0, 7.0, 1.0, 0) && line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1),
+           "co and a displacement make one copy");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 1.0, 2.0, 3.0), "copy circle");
+    drawing.entities[0].selected = 1;
+    drawing.entities[0].color = 5;
+    submit_text(&shell, &view, &tune, &drawing, "cp 0,0 2,1");
+    expect(shell.pick_phase == UCAD_PICK_COPY_SECOND && count_kind(&drawing, UCAD_ENT_CIRCLE) == 2 &&
+               near(drawing.entities[0].x, 1.0) && near(drawing.entities[0].y, 2.0) &&
+               near(drawing.entities[0].u0, 3.0) && drawing.entities[0].color == 5 && drawing.entities[0].selected &&
+               near(drawing.entities[1].x, 3.0) && near(drawing.entities[1].y, 3.0) &&
+               near(drawing.entities[1].u0, 3.0) && drawing.entities[1].color == 5 && !drawing.entities[1].selected,
+           "cp copies a circle and keeps the radius and color");
+    submit_text(&shell, &view, &tune, &drawing, "e");
+    expect(strcmp(shell.status, "Copy") == 0 && shell.pick_phase == UCAD_PICK_NONE, "exit ends copy");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "block-owned copy line");
+    drawing.entities[0].block_owned = 1;
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_copy(&drawing, 2.0, 0.0, NULL, NULL) == 0 && drawing.modified == 0 &&
+               drawing.ent_count == 1,
+           "a block-owned line is not copied");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "select copy line");
+    submit_text(&shell, &view, &tune, &drawing, "copy");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_COPY, "copy asks for objects");
+    drag_world(&shell, &drawing, &view, viewport, -1.0, -1.0, 5.0, 1.0, 0);
+    expect(drawing.entities[0].selected, "a window selects the line for copy");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Specify base point or [Displacement] <Displacement>:") == 0 &&
+               shell.pick_phase == UCAD_PICK_COPY_BASE,
+           "enter finishes the copy selection");
+    drawing.modified = 0;
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 0,
+           "escape before a copy leaves the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "empty selection copy line");
+    submit_text(&shell, &view, &tune, &drawing, "copy");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Nothing selected.") == 0 && shell.pick_phase == UCAD_PICK_NONE,
+           "enter with nothing selected ends copy");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "click copy line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "copy");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_COPY_SECOND, "a click sets the copy base point");
+    click_world(&shell, &drawing, &view, viewport, 3.0, 1.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_COPY_SECOND && line_marked(&drawing, 3.0, 1.0, 7.0, 1.0, 0),
+           "a second click copies by the vector and stays in the command");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && line_marked(&drawing, 3.0, 1.0, 7.0, 1.0, 0) &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1),
+           "escape keeps the copies already made");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "keyword copy line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "copy 0,0");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.pick_phase == UCAD_PICK_COPY_SECOND,
+           "u before a copy is not undo");
+    submit_text(&shell, &view, &tune, &drawing, "e");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "e before a copy is not exit");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "copy");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "copy during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "mirror");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "mirror during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 'm');
+    ucad_shell_text(&shell, 'i');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "rror") == 0, "mi completes to mirror");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'm');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ove") == 0, "m still completes to move");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'm');
+    ucad_shell_text(&shell, 'o');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ve") == 0, "mo still completes to move");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'c');
+    ucad_shell_text(&shell, 'o');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "py") == 0, "co completes to copy");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'c');
+    ucad_shell_text(&shell, 'p');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "py") == 0, "cp completes to copy");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'c');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ircle <x,y>: ") == 0, "c still completes to circle");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "copy") == NULL && strstr(shell.status, "mirror") == NULL &&
+               strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list copy or mirror");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "rubber-band copy line");
+    drawing.entities[0].selected = 1;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    shell.pick_phase = UCAD_PICK_COPY_SECOND;
+    shell.pick_x = 0.0;
+    shell.pick_y = 0.0;
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        float x1 = 0.0f;
+        float y1 = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "copy preview job pool");
+        if (jobs) {
+            ucad_view_init(&view, 16.0);
+            view.center_x = 2.0;
+            view.center_y = 0.0;
+            view.target_center_x = 2.0;
+            view.target_center_y = 0.0;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 0.0, 1, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 0.0, 0.0, &x0, &y0);
+            screen_point(&view, layout.viewport, 4.0, 0.0, &x1, &y1);
+            expect(has_segment(&frame, x0, y0, x1, y1), "the copy rubber-band runs from the base point to the cursor");
+            ucad_frame_reset(&frame);
+            shell.pick_phase = UCAD_PICK_MIRROR_SECOND;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 0.0, 1, 60.0, "test", &drawing);
+            expect(has_segment(&frame, x0, y0, x1, y1), "the mirror line runs from the first point to the cursor");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+    ucad_drawing_free(&drawing);
+}
+
+static void test_mirror(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "mirror line");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.5, 1.0, 1.0), "a label on the line to mirror");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "mirror 0,0 0,1 n");
+    expect(strcmp(shell.status, "Mirror") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1) && line_marked(&drawing, 0.0, 0.0, -4.0, 0.0, 0) &&
+               near(drawing.entities[1].u4, -1.0),
+           "the default keeps the source and adds the mirrored line");
+    {
+        double x = 0.0;
+        double y = 0.0;
+        double angle = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        expect(ucad_line_label_geom(&drawing, 1, &x, &y, &angle, &width, &height) && near(x, -2.0) && near(y, 1.0),
+               "the mirrored label stays on the image of the line");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "erase-source mirror line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "mi 0,0 0,1 y");
+    expect(strcmp(shell.status, "Mirror") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 1 &&
+               line_marked(&drawing, 0.0, 0.0, -4.0, 0.0, 1),
+           "yes mirrors the line in place");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "enter mirror line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "mirror 0,0 0,1");
+    expect(strcmp(shell.status, "Erase source objects? [Yes/No] <N>:") == 0 &&
+               shell.pick_phase == UCAD_PICK_MIRROR_ERASE && count_kind(&drawing, UCAD_ENT_LINE) == 1,
+           "the mirror line waits for yes or no");
+    submit_text(&shell, &view, &tune, &drawing, "maybe");
+    expect(strcmp(shell.status, "Erase source objects? [Yes/No] <N>:") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 1,
+           "another word asks the erase question again");
+    drawing.modified = 0;
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0) && count_kind(&drawing, UCAD_ENT_LINE) == 1,
+           "escape before yes or no leaves the drawing unchanged");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "coincident mirror line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "mirror");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(shell.pick_phase == UCAD_PICK_MIRROR_SECOND, "the first point asks for the second");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && shell.pick_phase == UCAD_PICK_MIRROR_SECOND &&
+               drawing.modified == 0,
+           "coincident mirror points stay on the second prompt");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 2.0, 1.0), "mirror circle");
+    drawing.entities[0].selected = 1;
+    drawing.entities[0].color = 4;
+    expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 0.0, 1.0, 1) == 1 && count_kind(&drawing, UCAD_ENT_CIRCLE) == 2 &&
+               near(drawing.entities[0].x, 5.0) && near(drawing.entities[0].y, 2.0) &&
+               near(drawing.entities[0].u0, 1.0) && near(drawing.entities[1].x, -5.0) &&
+               near(drawing.entities[1].y, 2.0) && near(drawing.entities[1].u0, 1.0) &&
+               drawing.entities[1].color == 4,
+           "a circle mirrors across the Y axis and keeps its radius");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "mirror arc");
+        if (arc) {
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 90.0;
+            arc->selected = 1;
+            expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 1.0, 0.0, 0) == 1 && near(arc->u1, 270.0) &&
+                       near(arc->u2, 0.0) && near(arc->u0, 2.0) && near(arc->x, 0.0) && near(arc->y, 0.0),
+                   "an arc from 0 to 90 mirrors across the X axis");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 4.0, 2.0), "mirror rectangle");
+    drawing.verts[drawing.entities[0].vert0].bulge = 1.0;
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 1.0, 0.0, 0) == 1, "a rectangle mirrors across the X axis");
+    {
+        const UcadVertex *vert = &drawing.verts[drawing.entities[0].vert0];
+        expect(drawing.entities[0].nvert == 4 && near(vert[0].x, 0.0) && near(vert[0].y, 0.0) &&
+                   near(vert[1].x, 4.0) && near(vert[1].y, 0.0) && near(vert[2].x, 4.0) && near(vert[2].y, -2.0) &&
+                   near(vert[3].x, 0.0) && near(vert[3].y, -2.0) && near(vert[0].bulge, -1.0) &&
+                   vert[1].bulge == 0.0,
+               "the rectangle corners flip and the bulge reverses");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *text = add_kind(&drawing, UCAD_ENT_TEXT);
+        expect(text != NULL, "mirror text");
+        if (text) {
+            text->x = 2.0;
+            text->y = 3.0;
+            text->x2 = 2.0;
+            text->y2 = 3.0;
+            text->u1 = 0.0;
+            text->selected = 1;
+            expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 0.0, 1.0, 0) == 1 && near(text->x, -2.0) &&
+                       near(text->y, 3.0) && near(text->u1, 0.0),
+                   "text mirrors across the Y axis and stays readable");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 1.0, 0.0, 4.0, 0.0), "extruded mirror line");
+    drawing.entities[0].nz = -1.0;
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 0.0, 1.0, 0) == 1, "an extruded line mirrors");
+    {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        expect(ucad_line_world(&drawing.entities[0], &x0, &y0, &x1, &y1) && near(x0, 1.0) && near(y0, 0.0) &&
+                   near(x1, 4.0) && near(y1, 0.0),
+               "an extruded line mirrors in world space");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 4.0, 2.0), "hatch mirror rectangle");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    {
+        int hatch_i = -1;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            if (drawing.entities[i].kind == UCAD_ENT_HATCH) {
+                hatch_i = i;
+            }
+        }
+        expect(strcmp(shell.status, "Hatch") == 0 && hatch_i >= 0 && drawing.entities[hatch_i].extra1 >= 1,
+               "the rectangle hatches with a pattern");
+        if (hatch_i >= 0 && drawing.entities[hatch_i].extra1 >= 1) {
+            double before = drawing.patterns[drawing.entities[hatch_i].extra0].angle;
+            drawing.entities[hatch_i].selected = 1;
+            expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 1.0, 0.0, 0) == 1 &&
+                       near(drawing.patterns[drawing.entities[hatch_i].extra0].angle, -before),
+                   "a hatch pattern mirrors across the X axis");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "click mirror line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "mirror");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_MIRROR_SECOND, "a click sets the first mirror point");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 1.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_MIRROR_ERASE, "a second click asks whether to erase the source");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Mirror") == 0 && line_marked(&drawing, 0.0, 0.0, -4.0, 0.0, 0) &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1),
+           "enter keeps the source");
+
+    ucad_drawing_free(&drawing);
+}
+
+static int has_open_chain(const UcadDrawing *drawing, const double *xs, const double *ys, int n)
+{
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (entity->kind != UCAD_ENT_POLY || entity->nvert != n || (entity->flags & UCAD_POLY_CLOSED) != 0) {
+            continue;
+        }
+        if (entity->vert0 < 0 || entity->vert0 + n > drawing->vert_count) {
+            continue;
+        }
+        const UcadVertex *vert = &drawing->verts[entity->vert0];
+        int forward = 1;
+        int back = 1;
+        for (int k = 0; k < n; k++) {
+            if (!near(vert[k].x, xs[k]) || !near(vert[k].y, ys[k]) || vert[k].bulge != 0.0) {
+                forward = 0;
+            }
+            if (!near(vert[k].x, xs[n - 1 - k]) || !near(vert[k].y, ys[n - 1 - k])) {
+                back = 0;
+            }
+        }
+        if (forward || back) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_erase(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "erase line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 2.0, 4.0, 2.0), "erase neighbor");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.5, 0.0, 1.0), "label on the line being erased");
+    drawing.entities[0].color = 3;
+    drawing.entities[1].color = 4;
+    ucad_line_select_click(&drawing, 5.0, 0.0, 0.0, 0, 1);
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    expect(strcmp(shell.status, "Erase") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 1 &&
+               drawing.entities[0].kind == UCAD_ENT_NONE && drawing.entities[0].selected == 0 &&
+               has_line(&drawing, 0.0, 2.0, 4.0, 2.0) && drawing.entities[1].color == 4 &&
+               drawing.entities[1].selected == 0 && ucad_selection_count(&drawing) == 0,
+           "erase removes the selected line and leaves the other");
+    {
+        double x = 0.0;
+        double y = 0.0;
+        double angle = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        expect(!ucad_line_label_geom(&drawing, 0, &x, &y, &angle, &width, &height), "erasing a line removes its label");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "erase rectangle");
+    expect(ucad_drawing_add_line(&drawing, 12.0, 0.0, 16.0, 0.0), "line beside the rectangle");
+    drawing.entities[0].selected = 1;
+    drawing.entities[0].color = 5;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "e");
+    expect(strcmp(shell.status, "Erase") == 0 && drawing.entities[0].kind == UCAD_ENT_NONE &&
+               drawing.entities[0].color == 5 && count_kind(&drawing, UCAD_ENT_LINE) == 1 &&
+               has_line(&drawing, 12.0, 0.0, 16.0, 0.0) && drawing.modified == 1,
+           "e removes a selected rectangle and leaves the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 1.0, 2.0, 3.0), "erase circle");
+    drawing.entities[0].selected = 1;
+    drawing.entities[0].color = 6;
+    drawing.modified = 0;
+    expect(ucad_entities_erase(&drawing) == 1 && drawing.entities[0].kind == UCAD_ENT_NONE &&
+               drawing.entities[0].color == 6 && drawing.entities[0].selected == 0 && drawing.modified == 1,
+           "erase removes a selected circle");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "hidden erase line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 3.0, 4.0, 3.0), "visible erase neighbor");
+    drawing.layers[0].off = 1;
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    expect(strcmp(shell.status, "Erase") == 0 && drawing.entities[0].kind == UCAD_ENT_NONE &&
+               has_line(&drawing, 0.0, 3.0, 4.0, 3.0) && drawing.modified == 1,
+           "erase removes a selected line on a hidden layer");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "block-owned erase line");
+    drawing.entities[0].block_owned = 1;
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_erase(&drawing) == 0 && drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0) &&
+               drawing.entities[0].selected == 1,
+           "a block-owned line stays");
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_ERASE &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "a block-owned line does not count as a selection");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Nothing selected.") == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0) && drawing.entities[0].block_owned == 1,
+           "enter leaves the block-owned line");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 8.0, 0.0), "prompt erase line");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_ERASE,
+           "erase asks for objects");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Nothing selected.") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 8.0, 0.0),
+           "enter with nothing selected ends erase");
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 20.0, 0);
+    expect(ucad_selection_count(&drawing) == 0 && shell.pick_phase == UCAD_PICK_ERASE,
+           "a miss during erase keeps the prompt");
+    submit_text(&shell, &view, &tune, &drawing, "4,0");
+    expect(ucad_selection_count(&drawing) == 1 && shell.pick_phase == UCAD_PICK_ERASE,
+           "a typed point selects a line during erase");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Erase") == 0 && drawing.entities[0].kind == UCAD_ENT_NONE &&
+               ucad_selection_count(&drawing) == 0,
+           "enter erases the line under the typed point");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "click erase line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 4.0, 6.0, 4.0), "click erase neighbor");
+    submit_text(&shell, &view, &tune, &drawing, "e");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 3.0, 4.0, 0);
+    expect(ucad_selection_count(&drawing) == 2 && shell.pick_phase == UCAD_PICK_ERASE, "two clicks add both lines");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Erase") == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 0, "enter erases both lines");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "escape erase line");
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    drawing.modified = 0;
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0) && drawing.entities[0].selected,
+           "escape cancels erase and leaves the line selected");
+
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "e");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 1,
+           "e during line is not erase");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "fillet erase line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "fillet erase mate");
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    submit_text(&shell, &view, &tune, &drawing, "e");
+    expect(shell.pick_phase == UCAD_PICK_FILLET_FIRST && count_kind(&drawing, UCAD_ENT_LINE) == 2,
+           "e during fillet is not erase");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 'e');
+    ucad_shell_text(&shell, 'r');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ase") == 0, "er completes to erase");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'x');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(ghost[0] == 0, "x does not complete");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = (int)strlen(shell.command);
+    shell.caret = shell.command_len;
+    shell.command_open = 1;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strstr(shell.status, "erase") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list erase");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "delete line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_shell_delete(&shell, &drawing) == 1 && strcmp(shell.status, "Erase") == 0 &&
+               drawing.entities[0].kind == UCAD_ENT_NONE && drawing.modified == 1,
+           "delete erases the selection");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 2.0, 0.0, 6.0, 0.0), "backspace erase line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(!shell.command_open && ucad_shell_delete(&shell, &drawing) == 1 && strcmp(shell.status, "Erase") == 0 &&
+               drawing.entities[0].kind == UCAD_ENT_NONE,
+           "backspace with the command line closed erases the selection");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "delete empty line");
+    expect(ucad_shell_delete(&shell, &drawing) == 1 && shell.pick_phase == UCAD_PICK_ERASE &&
+               strcmp(shell.status, "Select objects:") == 0 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "delete with nothing selected asks for objects");
+    expect(ucad_shell_delete(&shell, &drawing) == 1 && shell.pick_phase == UCAD_PICK_ERASE &&
+               strcmp(shell.status, "Select objects:") == 0,
+           "delete again stays in that prompt");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 1.0, 1.0, 5.0, 1.0), "delete typing line");
+    drawing.entities[0].selected = 1;
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_text(&shell, 'b');
+    ucad_shell_text(&shell, 'c');
+    ucad_shell_key(&shell, UCAD_KEY_LEFT, 1);
+    ucad_shell_key(&shell, UCAD_KEY_LEFT, 1);
+    expect(ucad_shell_delete(&shell, &drawing) == 1 && strcmp(shell.command, "ac") == 0 &&
+               has_line(&drawing, 1.0, 1.0, 5.0, 1.0) && drawing.entities[0].selected == 1,
+           "delete in the command line removes the character at the caret");
+    ucad_shell_key(&shell, UCAD_KEY_RIGHT, 1);
+    ucad_shell_key(&shell, UCAD_KEY_RIGHT, 1);
+    expect(ucad_shell_delete(&shell, &drawing) == 1 && strcmp(shell.command, "ac") == 0 &&
+               has_line(&drawing, 1.0, 1.0, 5.0, 1.0),
+           "delete at the end of the command line leaves the selection");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    snprintf(shell.command, sizeof shell.command, "line 0,0");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(shell.draw_mode == UCAD_DRAW_LINE && ucad_shell_delete(&shell, &drawing) == 1 &&
+               shell.draw_mode == UCAD_DRAW_LINE && has_line(&drawing, 1.0, 1.0, 5.0, 1.0),
+           "delete during line leaves the drawing");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+}
+
+static int sweep_holds(double start, double end, double deg)
+{
+    double ccw = end - start;
+    double rel = deg - start;
+    if (ccw <= 0.0) {
+        ccw += 360.0;
+    }
+    if (rel < 0.0) {
+        rel += 360.0;
+    }
+    if (rel >= 360.0) {
+        rel -= 360.0;
+    }
+    return rel <= ccw + 1.0e-4;
+}
+
+static void test_trim(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "trim target");
+    drawing.entities[0].color = 3;
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "one cutting edge");
+    drawing.entities[1].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 0) == 1 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0) &&
+               drawing.entities[0].color == 3 && drawing.entities[0].selected == 0 && drawing.modified == 1,
+           "a pick on the near side shortens the line to the cutting edge");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "far trim target");
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "far cutting edge");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, 8.0, 0.0, 0) == 1 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0) &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 2,
+           "a pick on the far side keeps the other end");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "split trim target");
+    expect(ucad_drawing_add_line(&drawing, 3.0, -1.0, 3.0, 1.0), "left cutting edge");
+    expect(ucad_drawing_add_line(&drawing, 7.0, -1.0, 7.0, 1.0), "right cutting edge");
+    drawing.entities[1].selected = 1;
+    drawing.entities[2].selected = 2;
+    expect(ucad_entity_trim(&drawing, 0, 5.0, 0.0, 0) == 1 && has_line(&drawing, 0.0, 0.0, 3.0, 0.0) &&
+               has_line(&drawing, 7.0, 0.0, 10.0, 0.0) && count_kind(&drawing, UCAD_ENT_LINE) == 4,
+           "a pick between two edges splits the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "end pick target");
+    expect(ucad_drawing_add_line(&drawing, 3.0, -1.0, 3.0, 1.0), "end pick left edge");
+    expect(ucad_drawing_add_line(&drawing, 7.0, -1.0, 7.0, 1.0), "end pick right edge");
+    drawing.entities[1].selected = 1;
+    drawing.entities[2].selected = 2;
+    expect(ucad_entity_trim(&drawing, 0, 1.0, 0.0, 0) == 1 && has_line(&drawing, 3.0, 0.0, 10.0, 0.0) &&
+               !has_line(&drawing, 0.0, 0.0, 3.0, 0.0),
+           "a pick before both edges stops at the nearer one");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "parallel target");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 1.0, 10.0, 1.0), "parallel edge");
+    drawing.entities[1].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 5.0, 0.0, 0) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0) && has_line(&drawing, 0.0, 1.0, 10.0, 1.0),
+           "a parallel edge leaves the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "unselected target");
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "unselected edge");
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 0) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "an unselected edge is ignored");
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 1) == 1 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0),
+           "select all uses that edge");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "lone trim line");
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 5.0, 0.0, 1) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "a line is not its own cutting edge");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "circle cutter target");
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "circle cutter");
+    expect(ucad_entity_trim(&drawing, 0, 5.0, 0.0, 1) == 1 && has_line(&drawing, 0.0, 0.0, 3.0, 0.0) &&
+               has_line(&drawing, 7.0, 0.0, 10.0, 0.0),
+           "a circle cuts the line at both crossings");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, -10.0, 0.0, 10.0, 0.0), "arc cutter target");
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "arc cutter storage");
+        if (arc) {
+            arc->x = 0.0;
+            arc->y = 0.0;
+            arc->u0 = 5.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+        }
+    }
+    expect(ucad_entity_trim(&drawing, 0, 0.0, 0.0, 1) == 1 && has_line(&drawing, -10.0, 0.0, -5.0, 0.0) &&
+               has_line(&drawing, 5.0, 0.0, 10.0, 0.0),
+           "an arc cuts the line at its ends");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "ray target");
+    {
+        UcadEntity *ray = add_kind(&drawing, UCAD_ENT_RAY);
+        expect(ray != NULL, "ray storage");
+        if (ray) {
+            ray->x = 4.0;
+            ray->y = 2.0;
+            ray->x2 = 0.0;
+            ray->y2 = 1.0;
+        }
+    }
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 1) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "a ray does not cut behind its start");
+    drawing.entities[1].kind = UCAD_ENT_XLINE;
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 1) == 1 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0),
+           "an xline cuts on both sides of its base");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "forward ray target");
+    {
+        UcadEntity *ray = add_kind(&drawing, UCAD_ENT_RAY);
+        expect(ray != NULL, "forward ray storage");
+        if (ray) {
+            ray->x = 4.0;
+            ray->y = -2.0;
+            ray->x2 = 0.0;
+            ray->y2 = 1.0;
+        }
+    }
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 1) == 1 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0),
+           "a ray cuts in front of its start");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, -2.0, 2.0, 8.0, 2.0), "rectangle cutter target");
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 4.0, 4.0), "rectangle cutter");
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 2.0, 1) == 1 && has_line(&drawing, -2.0, 2.0, 0.0, 2.0) &&
+               has_line(&drawing, 4.0, 2.0, 8.0, 2.0),
+           "a rectangle edge cuts the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 6.0, -1.0, 6.0, 5.0), "rectangle trim edge");
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "rectangle to trim");
+    drawing.entities[1].color = 5;
+    expect(ucad_entity_trim(&drawing, 1, 8.0, 0.0, 1) == 1 && drawing.entities[1].kind == UCAD_ENT_NONE &&
+               drawing.entities[1].selected == 0,
+           "trimming a rectangle removes the picked span");
+    {
+        double xs[] = {10.0, 10.0, 0.0, 0.0, 6.0};
+        double ys[] = {0.0, 4.0, 4.0, 0.0, 0.0};
+        const UcadEntity *poly = NULL;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            if (drawing.entities[i].kind == UCAD_ENT_POLY) {
+                poly = &drawing.entities[i];
+            }
+        }
+        expect(poly && poly->color == 5 && poly->selected == 0 && near(poly->nz, 1.0) &&
+                   (poly->flags & UCAD_POLY_CLOSED) == 0 && poly_chain(&drawing, xs, ys, 5, 0),
+               "the rectangle opens along the kept chain");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 0.0), "open polyline slot");
+    {
+        UcadVertex *verts = calloc(3, sizeof(UcadVertex));
+        expect(verts != NULL, "open polyline vertices");
+        if (verts) {
+            verts[1].x = 10.0;
+            verts[2].x = 20.0;
+            drawing.verts = verts;
+            drawing.vert_count = 3;
+            drawing.vert_cap = 3;
+            drawing.entities[0].kind = UCAD_ENT_POLY;
+            drawing.entities[0].flags = 0;
+            drawing.entities[0].vert0 = 0;
+            drawing.entities[0].nvert = 3;
+            drawing.entities[0].nz = 1.0;
+            expect(ucad_drawing_add_line(&drawing, 6.0, -1.0, 6.0, 1.0), "open polyline cutter");
+            expect(ucad_entity_trim(&drawing, 0, 8.0, 0.0, 1) == 1 && drawing.entities[0].kind == UCAD_ENT_NONE,
+                   "an open polyline drops the picked span");
+            double head_x[] = {0.0, 6.0};
+            double head_y[] = {0.0, 0.0};
+            double tail_x[] = {10.0, 20.0};
+            double tail_y[] = {0.0, 0.0};
+            expect(count_kind(&drawing, UCAD_ENT_POLY) == 2 && has_open_chain(&drawing, head_x, head_y, 2) &&
+                       has_open_chain(&drawing, tail_x, tail_y, 2),
+                   "the open polyline becomes the two kept chains");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "label trim line");
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "label trim edge");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.8, 0.0, 1.0), "label on the kept side");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, 2.0, 0.0, 0) == 1 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0) &&
+               near(drawing.entities[0].u3, (0.8 - 0.4) / (1.0 - 0.4)) &&
+               strcmp(stored_text(&drawing, 0), "A") == 0,
+           "a label on the kept side stays with that side");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "cleared label line");
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "cleared label edge");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.8, 0.0, 1.0), "label on the removed side");
+    drawing.entities[1].selected = 1;
+    {
+        double x = 0.0;
+        double y = 0.0;
+        double angle = 0.0;
+        double width = 0.0;
+        double height = 0.0;
+        expect(ucad_entity_trim(&drawing, 0, 8.0, 0.0, 0) == 1 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0) &&
+                   !ucad_line_label_geom(&drawing, 0, &x, &y, &angle, &width, &height),
+               "a label on the removed side is cleared");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "block-owned trim line");
+    expect(ucad_drawing_add_line(&drawing, 2.0, -1.0, 2.0, 1.0), "block-owned trim edge");
+    drawing.entities[0].block_owned = 1;
+    drawing.entities[1].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 1.0, 0.0, 0) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0) && drawing.entities[0].block_owned == 1,
+           "a block-owned line stays");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 1.0, 1.0, 2.0), "circle trim target");
+    expect(ucad_drawing_add_line(&drawing, -2.0, 1.0, 4.0, 1.0), "circle trim edge");
+    drawing.entities[0].color = 4;
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 1.0, 3.0, 1) == 1 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               near(drawing.entities[0].x, 1.0) && near(drawing.entities[0].y, 1.0) &&
+               near(drawing.entities[0].u0, 2.0) && near(drawing.entities[0].u1, 180.0) &&
+               near(drawing.entities[0].u2, 0.0) && drawing.entities[0].color == 4 &&
+               drawing.entities[0].selected == 0 && drawing.modified == 1 &&
+               has_line(&drawing, -2.0, 1.0, 4.0, 1.0),
+           "a pick on the circle removes that semicircle");
+    expect(ucad_entity_trim(&drawing, 0, 1.0, -1.0, 1) == 0 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               near(drawing.entities[0].u1, 180.0) && near(drawing.entities[0].u2, 0.0),
+           "an arc stays whole when the cutter meets it only at the ends");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 5.0), "chord circle");
+    expect(ucad_drawing_add_line(&drawing, -3.0, -4.0, 3.0, -4.0), "chord edge");
+    drawing.modified = 0;
+    expect(ucad_entity_trim(&drawing, 0, 0.0, -5.0, 0) == 0 && drawing.modified == 0 &&
+               drawing.entities[0].kind == UCAD_ENT_CIRCLE,
+           "an unselected chord does not trim the circle");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, 0.0, -5.0, 0) == 1 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               near(drawing.entities[0].u0, 5.0) && drawing.entities[1].selected,
+           "the selected chord removes the arc under the pick");
+    {
+        double start = drawing.entities[0].u1;
+        double end = drawing.entities[0].u2;
+        double ccw = end - start;
+        double top = 90.0 - start;
+        double bottom = 270.0 - start;
+        if (ccw <= 0.0) {
+            ccw += 360.0;
+        }
+        if (top < 0.0) {
+            top += 360.0;
+        }
+        if (bottom < 0.0) {
+            bottom += 360.0;
+        }
+        expect(top <= ccw + 1.0e-4 && bottom > ccw + 1.0e-4, "the bottom arc is gone and the top arc stays");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "mirrored trim circle");
+    drawing.entities[0].nz = -1.0;
+    expect(ucad_drawing_add_line(&drawing, -8.0, 0.0, -2.0, 0.0), "mirrored trim edge");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, -5.0, 2.0, 0) == 1 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               near(drawing.entities[0].x, 5.0) && near(drawing.entities[0].u0, 2.0) &&
+               drawing.entities[0].nz == -1.0,
+           "a mirrored circle becomes an arc");
+    {
+        double start = drawing.entities[0].u1;
+        double end = drawing.entities[0].u2;
+        double ccw = end - start;
+        double kept = 270.0 - start;
+        double removed = 90.0 - start;
+        if (ccw <= 0.0) {
+            ccw += 360.0;
+        }
+        if (kept < 0.0) {
+            kept += 360.0;
+        }
+        if (removed < 0.0) {
+            removed += 360.0;
+        }
+        expect(kept <= ccw + 1.0e-4 && removed > ccw + 1.0e-4, "the mirrored pick removes the upper world arc");
+    }
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 5.0), "inscribed circle");
+    expect(ucad_drawing_add_rect(&drawing, -3.0, -4.0, 3.0, 4.0), "inscribed rectangle");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entities_explode(&drawing) == 1 && count_kind(&drawing, UCAD_ENT_LINE) == 4,
+           "explode the rectangle inside the circle");
+    for (int i = 0; i < drawing.ent_count; i++) {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        int bottom = drawing.entities[i].kind == UCAD_ENT_LINE &&
+                     ucad_line_world(&drawing.entities[i], &x0, &y0, &x1, &y1) &&
+                     ((near(x0, -3.0) && near(y0, -4.0) && near(x1, 3.0) && near(y1, -4.0)) ||
+                      (near(x0, 3.0) && near(y0, -4.0) && near(x1, -3.0) && near(y1, -4.0)));
+        drawing.entities[i].selected = bottom ? 1 : 0;
+    }
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(strcmp(shell.status, "Select object to trim:") == 0, "one exploded side is the cutting edge");
+    submit_text(&shell, &view, &tune, &drawing, "0,-5");
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 4,
+           "the second click removes the circle section beside that side");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Trim") == 0 && ucad_selection_model_count(&drawing) == 0, "enter ends the circle trim");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0), "outer circle");
+    expect(ucad_drawing_add_circle(&drawing, 8.0, 0.0, 4.0), "inner circle");
+    expect(ucad_entity_trim(&drawing, 1, 12.0, 0.0, 1) == 1 && drawing.entities[1].kind == UCAD_ENT_ARC &&
+               near(drawing.entities[1].u0, 4.0),
+           "trimming the inner circle leaves the arc inside the outer circle");
+    {
+        double start = drawing.entities[1].u1;
+        double end = drawing.entities[1].u2;
+        double ccw = end - start;
+        double kept = 180.0 - start;
+        double removed = 0.0 - start;
+        if (ccw <= 0.0) {
+            ccw += 360.0;
+        }
+        if (kept < 0.0) {
+            kept += 360.0;
+        }
+        if (removed < 0.0) {
+            removed += 360.0;
+        }
+        expect(kept <= ccw + 1.0e-4 && removed > ccw + 1.0e-4, "the inner arc keeps the side inside the outer circle");
+    }
+    expect(ucad_entity_trim(&drawing, 0, 10.0, 0.0, 0) == 0 && drawing.entities[0].kind == UCAD_ENT_CIRCLE,
+           "an unselected arc does not cut the outer circle");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, 10.0, 0.0, 0) == 1 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               near(drawing.entities[0].u0, 10.0) && drawing.entities[1].kind == UCAD_ENT_ARC &&
+               drawing.entities[1].selected,
+           "the inner arc removes the outer section under the pick");
+    {
+        double start = drawing.entities[0].u1;
+        double end = drawing.entities[0].u2;
+        double ccw = end - start;
+        double kept = 180.0 - start;
+        double removed = 0.0 - start;
+        if (ccw <= 0.0) {
+            ccw += 360.0;
+        }
+        if (kept < 0.0) {
+            kept += 360.0;
+        }
+        if (removed < 0.0) {
+            removed += 360.0;
+        }
+        expect(kept <= ccw + 1.0e-4 && removed > ccw + 1.0e-4, "the outer arc keeps the far side");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0), "outer circle for partial arcs");
+    {
+        UcadEntity *miss = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(miss != NULL, "arc that misses the outer circle");
+        if (miss) {
+            miss->x = 8.0;
+            miss->y = 0.0;
+            miss->u0 = 4.0;
+            miss->u1 = 100.0;
+            miss->u2 = 140.0;
+            miss->selected = 1;
+        }
+    }
+    expect(ucad_entity_trim(&drawing, 0, 10.0, 0.0, 0) == 0 && drawing.entities[0].kind == UCAD_ENT_CIRCLE,
+           "an arc that misses the outer circle leaves it whole");
+    drawing.entities[1].u1 = 0.0;
+    drawing.entities[1].u2 = 180.0;
+    expect(ucad_entity_trim(&drawing, 0, 10.0, 0.0, 0) == 0 && drawing.entities[0].kind == UCAD_ENT_CIRCLE,
+           "one partial circle meets the outer circle once and does not cut it");
+    {
+        UcadEntity *lower = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(lower != NULL, "lower partial circle");
+        if (lower) {
+            lower->x = 8.0;
+            lower->y = 0.0;
+            lower->u0 = 4.0;
+            lower->u1 = 180.0;
+            lower->u2 = 360.0;
+            lower->selected = 1;
+        }
+    }
+    expect(ucad_entity_trim(&drawing, 0, 10.0, 0.0, 0) == 1 && drawing.entities[0].kind == UCAD_ENT_ARC,
+           "two partial circles cut the outer section between them");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0), "shell outer circle");
+    expect(ucad_drawing_add_circle(&drawing, 8.0, 0.0, 4.0), "shell inner circle");
+    expect(ucad_entity_trim(&drawing, 1, 12.0, 0.0, 1) == 1 && drawing.entities[1].kind == UCAD_ENT_ARC,
+           "the shell starts from the trimmed inner arc");
+    ucad_selection_clear(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(strcmp(shell.status, "Select objects or <select all>:") == 0, "trim asks for the partial circle");
+    click_world(&shell, &drawing, &view, viewport, 4.0, 0.0, 0);
+    expect(drawing.entities[1].selected && !drawing.entities[0].selected && shell.pick_phase == UCAD_PICK_TRIM_EDGES,
+           "a click on the partial circle selects that cutting edge");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Select object to trim:") == 0, "enter uses the partial circle");
+    click_world(&shell, &drawing, &view, viewport, 10.0, 0.0, 0);
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               drawing.entities[1].kind == UCAD_ENT_ARC,
+           "the next click removes that section of the outer circle");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Trim") == 0 && ucad_selection_model_count(&drawing) == 0,
+           "enter ends the trim after the arc cut");
+
+    view.pixels_per_unit = 1.0;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0), "wide-aperture outer circle");
+    expect(ucad_drawing_add_circle(&drawing, 8.0, 0.0, 4.0), "wide-aperture inner circle");
+    expect(ucad_entity_trim(&drawing, 1, 12.0, 0.0, 1) == 1 && drawing.entities[1].kind == UCAD_ENT_ARC,
+           "the wide aperture starts from the inner arc");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_at(&drawing, 10.0, 0.0, 5.0) == 1, "a wide aperture still reports the later arc");
+    expect(ucad_trim_target_at(&drawing, 10.0, 0.0, 5.0) == 0, "trim keeps the outer circle under that click");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(strcmp(shell.status, "Select object to trim:") == 0, "the selected arc is the cutting edge");
+    click_world(&shell, &drawing, &view, viewport, 10.0, 0.0, 0);
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && drawing.entities[0].kind == UCAD_ENT_ARC,
+           "the outer circle is trimmed when the partial circle is also inside the aperture");
+    view.pixels_per_unit = 10.0;
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "arc trim target");
+        if (arc) {
+            arc->u0 = 5.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+            arc->color = 4;
+        }
+    }
+    expect(ucad_drawing_add_line(&drawing, 0.0, -1.0, 0.0, 6.0), "arc trim edge");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, 3.5355339059327378, 3.5355339059327378, 0) == 1 &&
+               drawing.entities[0].kind == UCAD_ENT_ARC && drawing.entities[0].color == 4 &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 1 &&
+               sweep_holds(drawing.entities[0].u1, drawing.entities[0].u2, 135.0) &&
+               !sweep_holds(drawing.entities[0].u1, drawing.entities[0].u2, 45.0),
+           "one cutting edge shortens the arc");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "split arc target");
+        if (arc) {
+            arc->u0 = 5.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+            arc->color = 6;
+        }
+    }
+    expect(ucad_drawing_add_line(&drawing, -2.5, -1.0, -2.5, 6.0), "left arc edge");
+    expect(ucad_drawing_add_line(&drawing, 2.5, -1.0, 2.5, 6.0), "right arc edge");
+    drawing.entities[1].selected = 1;
+    drawing.entities[2].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, 0.0, 5.0, 0) == 1 && count_kind(&drawing, UCAD_ENT_ARC) == 2,
+           "a pick between two edges splits the arc");
+    {
+        int right = 0;
+        int left = 0;
+        int top = 0;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            const UcadEntity *entity = &drawing.entities[i];
+            if (entity->kind != UCAD_ENT_ARC) {
+                continue;
+            }
+            expect(entity->color == 6 && entity->selected == 0 && near(entity->u0, 5.0),
+                   "each piece keeps the arc");
+            if (sweep_holds(entity->u1, entity->u2, 30.0)) {
+                right = 1;
+            }
+            if (sweep_holds(entity->u1, entity->u2, 150.0)) {
+                left = 1;
+            }
+            if (sweep_holds(entity->u1, entity->u2, 90.0)) {
+                top = 1;
+            }
+        }
+        expect(right && left && !top, "the top of the arc is the removed piece");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "mirrored arc trim target");
+        if (arc) {
+            arc->u0 = 5.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+            arc->nz = -1.0;
+        }
+    }
+    expect(ucad_drawing_add_line(&drawing, 0.0, -1.0, 0.0, 6.0), "mirrored arc edge");
+    drawing.entities[1].selected = 1;
+    expect(ucad_entity_trim(&drawing, 0, -3.5355339059327378, 3.5355339059327378, 0) == 1 &&
+               drawing.entities[0].kind == UCAD_ENT_ARC && drawing.entities[0].nz == -1.0 &&
+               near(drawing.entities[0].u0, 5.0),
+           "a mirrored arc shortens");
+    {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        expect(ucad_arc_world(&drawing.entities[0], &cx, &cy, &radius, &a0, &a1), "mirrored arc world sweep");
+        double mid = (a0 + a1) * 0.5;
+        expect(cx + radius * cos(mid) > 1.0 && cy + radius * sin(mid) > 1.0,
+               "the mirrored pick removes the left side");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "bulged trim rectangle");
+    drawing.verts[drawing.entities[0].vert0].bulge = 0.5;
+    expect(ucad_drawing_add_line(&drawing, 6.0, -1.0, 6.0, 5.0), "bulged trim edge");
+    expect(ucad_entity_trim(&drawing, 0, 8.0, 0.0, 1) == 2 && drawing.entities[0].kind == UCAD_ENT_POLY &&
+               drawing.entities[0].nvert == 4 && drawing.verts[drawing.entities[0].vert0].bulge == 0.5,
+           "a bulged polyline cannot be trimmed");
+    drawing.verts[drawing.entities[0].vert0].bulge = 0.0;
+    drawing.entities[0].flags |= UCAD_POLY_SPLINE;
+    expect(ucad_entity_trim(&drawing, 0, 8.0, 0.0, 1) == 2 && drawing.entities[0].nvert == 4,
+           "a spline polyline cannot be trimmed");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, NULL, "trim");
+    expect(strcmp(shell.status, "No drawing") == 0, "trim with a null drawing");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "prompt trim line");
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "prompt trim edge");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(strcmp(shell.status, "Select objects or <select all>:") == 0 && shell.pick_phase == UCAD_PICK_TRIM_EDGES &&
+               shell.trim_all == 0,
+           "trim asks for cutting edges");
+    submit_text(&shell, &view, &tune, &drawing, "4,-0.5");
+    expect(drawing.entities[1].selected && !drawing.entities[0].selected && shell.pick_phase == UCAD_PICK_TRIM_EDGES,
+           "a typed point selects a cutting edge");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && shell.pick_phase == UCAD_PICK_TRIM_OBJECT &&
+               shell.trim_all == 0 && drawing.entities[1].selected,
+           "enter uses the selected cutting edges");
+    submit_text(&shell, &view, &tune, &drawing, "50,50");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_TRIM_OBJECT &&
+               has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "a miss stays in trim");
+    submit_text(&shell, &view, &tune, &drawing, "2,0");
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && has_line(&drawing, 4.0, 0.0, 10.0, 0.0) &&
+               drawing.entities[1].selected && shell.trim_done == 1,
+           "the typed point removes the near side and stays in the command");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               has_line(&drawing, 4.0, 0.0, 10.0, 0.0) && drawing.entities[1].selected && shell.trim_done == 0,
+           "escape keeps the trim and the cutting edge");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "select all target");
+    expect(ucad_drawing_add_line(&drawing, 3.0, -1.0, 3.0, 1.0), "select all left edge");
+    expect(ucad_drawing_add_line(&drawing, 7.0, -1.0, 7.0, 1.0), "select all right edge");
+    submit_text(&shell, &view, &tune, &drawing, "tr");
+    expect(shell.pick_phase == UCAD_PICK_TRIM_EDGES, "tr starts trim");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.trim_all == 1 && strcmp(shell.status, "Select object to trim:") == 0, "enter with nothing selects all");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    expect(has_line(&drawing, 0.0, 0.0, 3.0, 0.0) && has_line(&drawing, 7.0, 0.0, 10.0, 0.0) &&
+               shell.pick_phase == UCAD_PICK_TRIM_OBJECT,
+           "select all uses both cutting edges");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Trim") == 0 && shell.pick_phase == UCAD_PICK_NONE && ucad_selection_count(&drawing) == 0,
+           "enter after a trim reports Trim and clears the selection");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "one edge target");
+    expect(ucad_drawing_add_line(&drawing, 3.0, -1.0, 3.0, 1.0), "chosen edge");
+    expect(ucad_drawing_add_line(&drawing, 7.0, -1.0, 7.0, 1.0), "ignored edge");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    submit_text(&shell, &view, &tune, &drawing, "3,-0.5");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    expect(has_line(&drawing, 0.0, 0.0, 3.0, 0.0) && !has_line(&drawing, 7.0, 0.0, 10.0, 0.0) &&
+               has_line(&drawing, 7.0, -1.0, 7.0, 1.0),
+           "a middle pick uses only the selected cutting edge");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "parallel prompt target");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 1.0, 10.0, 1.0), "parallel prompt edge");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    expect(strcmp(shell.status, "Object does not intersect an edge.") == 0 && shell.pick_phase == UCAD_PICK_TRIM_OBJECT &&
+               drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "no intersection stays in trim");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 0,
+           "enter with no trim reports Ready");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 4.0, -1.0, 4.0, 1.0), "noun cutter");
+    drawing.entities[0].selected = 1;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "noun target");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && shell.pick_phase == UCAD_PICK_TRIM_OBJECT &&
+               shell.trim_all == 0,
+           "a selected cutting edge skips the first prompt");
+    submit_text(&shell, &view, &tune, &drawing, "8,0");
+    expect(has_line(&drawing, 0.0, 0.0, 4.0, 0.0) && drawing.entities[0].selected, "the selected edge cuts the line");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "prompt rectangle");
+    drawing.verts[drawing.entities[0].vert0].bulge = 0.5;
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    submit_text(&shell, &view, &tune, &drawing, "10,2");
+    expect(strcmp(shell.status, "Cannot trim this object.") == 0 && shell.pick_phase == UCAD_PICK_TRIM_OBJECT &&
+               drawing.entities[0].kind == UCAD_ENT_POLY && drawing.entities[0].nvert == 4,
+           "a bulged polyline stays in the command");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 6.0, -1.0, 6.0, 5.0), "click rectangle edge");
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "click rectangle");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    click_world(&shell, &drawing, &view, viewport, 6.0, 2.0, 0);
+    expect(drawing.entities[0].selected && shell.pick_phase == UCAD_PICK_TRIM_EDGES, "a click selects the cutting edge");
+    drag_world(&shell, &drawing, &view, viewport, 0.0, -1.0, 8.0, 1.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_TRIM_EDGES, "a drag during edge selection stays in trim");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    drag_world(&shell, &drawing, &view, viewport, 1.0, -1.0, 9.0, 1.0, 0);
+    expect(drawing.entities[1].kind == UCAD_ENT_POLY && drawing.entities[1].nvert == 4 &&
+               shell.pick_phase == UCAD_PICK_TRIM_OBJECT,
+           "a drag does not trim");
+    click_world(&shell, &drawing, &view, viewport, 8.0, 0.0, 0);
+    {
+        double xs[] = {10.0, 10.0, 0.0, 0.0, 6.0};
+        double ys[] = {0.0, 4.0, 4.0, 0.0, 0.0};
+        expect(strcmp(shell.status, "Select object to trim:") == 0 && poly_chain(&drawing, xs, ys, 5, 0),
+               "a click trims the rectangle edge under the cursor");
+    }
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 1;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 5.1, -2.0, 5.1, 2.0), "snap cutter");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "snap target");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    click_world(&shell, &drawing, &view, viewport, 5.4, 0.15, 0);
+    expect(has_line(&drawing, 0.0, 0.0, 5.1, 0.0) && !has_line(&drawing, 5.1, 0.0, 10.0, 0.0),
+           "the trim pick stays on the cursor side of the cutting edge");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 8.0, 0.0), "line during trim");
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "tr");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 1,
+           "tr during line is not trim");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "fillet trim line");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0), "fillet trim mate");
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    submit_text(&shell, &view, &tune, &drawing, "tr");
+    expect(shell.pick_phase == UCAD_PICK_FILLET_FIRST &&
+               strcmp(shell.status, "Select first object or [Undo/Polyline/Radius/Trim/Multiple]:") == 0 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 2,
+           "tr during fillet stays in fillet");
+    submit_text(&shell, &view, &tune, &drawing, "t");
+    expect(strcmp(shell.status, "Enter Trim mode option [Trim/No trim] <Trim>:") == 0, "t during fillet asks for trim mode");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(shell.fillet_trim == 1 && shell.pick_phase == UCAD_PICK_FILLET_FIRST, "trim during fillet sets trim mode");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 't');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "rackpad <pan>: ") == 0, "t completes to trackpad");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 't');
+    ucad_shell_text(&shell, 'r');
+    ucad_shell_text(&shell, 'a');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ckpad <pan>: ") == 0, "tra completes to trackpad");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 't');
+    ucad_shell_text(&shell, 'r');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "im") == 0, "tr completes to trim");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 't');
+    ucad_shell_text(&shell, 'r');
+    ucad_shell_text(&shell, 'i');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "m") == 0, "tri completes to trim");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = (int)strlen(shell.command);
+    shell.caret = shell.command_len;
+    shell.command_open = 1;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strstr(shell.status, "trim") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list trim");
+
+    ucad_drawing_free(&drawing);
+}
+
+static void test_circle_select(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "select circle");
+    drawing.entities[0].color = 5;
+    {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        expect(ucad_circle_world(&drawing.entities[0], &cx, &cy, &radius) && near(cx, 5.0) && near(cy, 0.0) &&
+                   near(radius, 2.0),
+               "a circle reports its world center and radius");
+    }
+    expect(ucad_entity_at(&drawing, 7.0, 0.0, 0.0) == 0, "a point on the stroke hits at pad 0");
+    expect(ucad_entity_at(&drawing, 7.05, 0.0, 0.0) < 0, "a point off the stroke misses at pad 0");
+    expect(ucad_entity_at(&drawing, 7.05, 0.0, 0.1) == 0, "the same point hits inside the pad");
+    expect(ucad_entity_at(&drawing, 5.0, 0.0, 1.0) < 0, "the center misses when it is farther than the pad");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    expect(drawing.entities[0].selected && drawing.entities[0].color == 5 && drawing.entities[0].truecolor == -1 &&
+               ucad_selection_model_count(&drawing) == 1 && ucad_selection_count(&drawing) == 0,
+           "a click on the stroke selects the circle and leaves its color");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 1);
+    expect(!drawing.entities[0].selected, "shift-click removes the circle");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 1);
+    expect(drawing.entities[0].selected, "shift-click adds the circle back");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 20.0, 1);
+    expect(drawing.entities[0].selected, "shift-click on empty paper keeps the circle");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    expect(ucad_selection_model_count(&drawing) == 0, "a click in the interior clears the selection");
+
+    drag_world(&shell, &drawing, &view, viewport, 2.5, -2.5, 7.5, 2.5, 0);
+    expect(drawing.entities[0].selected, "a window keeps a circle wholly inside it");
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, 4.0, -2.5, 7.5, 2.5, 0);
+    expect(!drawing.entities[0].selected, "a window misses a circle that sticks out of the box");
+    drag_world(&shell, &drawing, &view, viewport, 7.5, 2.5, 4.0, -2.5, 0);
+    expect(drawing.entities[0].selected, "a crossing box selects a circle whose stroke meets it");
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, 6.0, -1.0, 8.0, 1.0, 0);
+    expect(!drawing.entities[0].selected, "a window misses a circle that is only touched");
+    drag_world(&shell, &drawing, &view, viewport, 8.0, -1.0, 6.0, 1.0, 0);
+    expect(drawing.entities[0].selected, "a right-to-left drag selects the touched circle");
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, 4.0, -1.0, 6.0, 1.0, 0);
+    drag_world(&shell, &drawing, &view, viewport, 6.0, 1.0, 4.0, -1.0, 0);
+    expect(!drawing.entities[0].selected, "a box inside the circle selects nothing");
+    drag_world(&shell, &drawing, &view, viewport, 2.5, -2.5, 7.5, 2.5, 0);
+    drag_world(&shell, &drawing, &view, viewport, 2.5, -2.5, 7.5, 2.5, 1);
+    expect(!drawing.entities[0].selected, "shift and a window remove the circle");
+
+    drawing.entities[0].block_owned = 1;
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    expect(!drawing.entities[0].selected, "a block-owned circle is not selected");
+    drawing.entities[0].block_owned = 0;
+    ucad_layer_set_off(&drawing, 0, 1);
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    expect(!drawing.entities[0].selected, "a circle on a hidden layer is not selected");
+    ucad_layer_set_off(&drawing, 0, 0);
+
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    drawing.entities[0].truecolor = 0xFFFFFF;
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float gx = 0.0f;
+        float gy = 0.0f;
+        double pixels = 2.0 * (2.0 * 3.141592653589793) * view.pixels_per_unit;
+        int steps = (int)ceil(pixels / 8.0);
+        double ang = 2.0 * 3.141592653589793 / (double)steps;
+        double mx = 5.0 + 2.0 * (1.0 + cos(ang)) * 0.5;
+        double my = 2.0 * sin(ang) * 0.5;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "circle highlight job pool");
+        if (jobs) {
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, mx, my, &sx, &sy);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &gx, &gy);
+            int white = 0;
+            for (int i = 0; i < frame.line_count; i++) {
+                const UcadLine *line = &frame.lines[i];
+                float mid_x = (line->x0 + line->x1) * 0.5f;
+                float mid_y = (line->y0 + line->y1) * 0.5f;
+                if (same_rgb(line->color, 0xFFFFFF) && fabsf(mid_x - sx) < 2.0f && fabsf(mid_y - sy) < 2.0f) {
+                    white = 1;
+                }
+            }
+            expect(accent_through(&frame, sx, sy) && !white && accent_grip_at(&frame, gx, gy),
+                   "a selected circle is drawn in accent blue with a center grip");
+            screen_point(&view, layout.viewport, 7.0, 0.0, &gx, &gy);
+            expect(accent_grip_at(&frame, gx, gy) && drawing.entities[0].color == 5 &&
+                       drawing.entities[0].truecolor == 0xFFFFFF,
+                   "a quadrant grip sits on the stroke and the stored color stays");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+    ucad_shell_escape(&shell, &drawing);
+    expect(!drawing.entities[0].selected && strcmp(shell.status, "*Cancel*") == 0, "escape clears a selected circle");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 3.0, 0.4), "tiny circle");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 3.0, 0);
+    expect(drawing.entities[0].selected, "a click on a tiny circle hits from the center");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *flat = add_kind(&drawing, UCAD_ENT_CIRCLE);
+        expect(flat != NULL, "degenerate circle");
+        if (flat) {
+            flat->u0 = 0.0;
+            flat->x = 5.0;
+            click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+            drag_world(&shell, &drawing, &view, viewport, 4.0, -1.0, 6.0, 1.0, 0);
+            expect(!flat->selected, "a circle with no radius is not selected");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "mirrored circle");
+    drawing.entities[0].nz = -1.0;
+    {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        expect(ucad_circle_world(&drawing.entities[0], &cx, &cy, &radius) && near(cx, -5.0) && near(cy, 0.0) &&
+                   near(radius, 2.0),
+               "a mirrored circle keeps its radius in world space");
+    }
+    click_world(&shell, &drawing, &view, viewport, -7.0, 0.0, 0);
+    expect(drawing.entities[0].selected, "a click on the mirrored stroke selects the circle");
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, -5.0, 0.0, 0);
+    expect(!drawing.entities[0].selected, "the mirrored center stays empty");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "erase circle by click");
+    submit_text(&shell, &view, &tune, &drawing, "erase");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    expect(drawing.entities[0].selected && shell.pick_phase == UCAD_PICK_ERASE, "erase accepts a click on the stroke");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Erase") == 0 && drawing.entities[0].kind == UCAD_ENT_NONE, "enter erases the circle");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "move circle by click");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "move 0,0 3,0");
+    expect(strcmp(shell.status, "Move") == 0 && near(drawing.entities[0].x, 8.0) && near(drawing.entities[0].y, 0.0) &&
+               near(drawing.entities[0].u0, 2.0) && drawing.entities[0].selected,
+           "move shifts a circle selected on its stroke");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "trim target under a circle");
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "trim cutter circle");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(drawing.entities[1].selected && !drawing.entities[0].selected, "the stroke pick selects the circle");
+    submit_text(&shell, &view, &tune, &drawing, "trim");
+    expect(strcmp(shell.status, "Select object to trim:") == 0 && shell.pick_phase == UCAD_PICK_TRIM_OBJECT,
+           "a selected circle is a cutting edge");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    expect(has_line(&drawing, 0.0, 0.0, 3.0, 0.0) && has_line(&drawing, 7.0, 0.0, 10.0, 0.0) &&
+               count_kind(&drawing, UCAD_ENT_CIRCLE) == 1,
+           "the circle cuts the line under the pick");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Trim") == 0 && ucad_selection_model_count(&drawing) == 0, "enter ends the trim");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "explode circle");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "explode");
+    expect(strcmp(shell.status, "Cannot explode.") == 0 && drawing.entities[0].kind == UCAD_ENT_CIRCLE &&
+               drawing.entities[0].selected,
+           "a circle stays when explode has no polyline");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 5.0, 0.0, 2.0), "fillet circle");
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    click_world(&shell, &drawing, &view, viewport, 7.0, 0.0, 0);
+    expect(strcmp(shell.status, "Cannot fillet these objects.") == 0 && drawing.entities[0].kind == UCAD_ENT_CIRCLE &&
+               near(drawing.entities[0].u0, 2.0),
+           "a circle pick ends fillet");
+
+    ucad_shell_drop_fillet(&shell);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "select arc");
+        if (arc) {
+            arc->x = 5.0;
+            arc->y = 0.0;
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+            arc->color = 5;
+        }
+    }
+    expect(ucad_circle_world(&drawing.entities[0], NULL, NULL, NULL) == 0, "an arc is not a circle");
+    {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        expect(ucad_arc_world(&drawing.entities[0], &cx, &cy, &radius, &a0, &a1) && near(cx, 5.0) && near(cy, 0.0) &&
+                   near(radius, 2.0) && near(a0, 0.0) && near(a1, 3.141592653589793),
+               "an arc reports its world center, radius, and sweep");
+    }
+    expect(ucad_entity_at(&drawing, 5.0, 2.0, 0.0) == 0, "a point on the arc hits at pad 0");
+    expect(ucad_entity_at(&drawing, 7.0, 0.0, 0.0) == 0, "an arc endpoint hits at pad 0");
+    expect(ucad_entity_at(&drawing, 5.0, -2.0, 0.0) < 0, "the rest of the circle misses");
+    expect(ucad_entity_at(&drawing, 5.0, 0.0, 1.0) < 0, "the arc center misses when it is farther than the pad");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(drawing.entities[0].selected && drawing.entities[0].color == 5 &&
+               ucad_selection_model_count(&drawing) == 1 && ucad_selection_count(&drawing) == 0,
+           "a click on the sweep selects the arc and leaves its color");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 1);
+    expect(!drawing.entities[0].selected, "shift-click removes the arc");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    expect(ucad_selection_model_count(&drawing) == 0, "a click in the interior clears the arc");
+
+    drag_world(&shell, &drawing, &view, viewport, 2.5, -0.5, 7.5, 2.5, 0);
+    expect(drawing.entities[0].selected, "a window keeps an arc wholly inside it");
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, 2.5, 0.5, 7.5, 2.5, 0);
+    expect(!drawing.entities[0].selected, "a window misses an arc whose ends stick out");
+    drag_world(&shell, &drawing, &view, viewport, 6.0, 2.5, 4.0, 1.5, 0);
+    expect(drawing.entities[0].selected, "a crossing box selects an arc whose sweep meets it");
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, 4.0, -2.5, 6.0, -1.5, 0);
+    drag_world(&shell, &drawing, &view, viewport, 6.0, -1.5, 4.0, -2.5, 0);
+    expect(!drawing.entities[0].selected, "a box on the open side of an arc selects nothing");
+
+    drawing.entities[0].block_owned = 1;
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(!drawing.entities[0].selected, "a block-owned arc is not selected");
+    drawing.entities[0].block_owned = 0;
+    ucad_layer_set_off(&drawing, 0, 1);
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(!drawing.entities[0].selected, "an arc on a hidden layer is not selected");
+    ucad_layer_set_off(&drawing, 0, 0);
+
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    drawing.entities[0].truecolor = 0xFFFFFF;
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        float gx = 0.0f;
+        float gy = 0.0f;
+        double pixels = 2.0 * 3.141592653589793 * view.pixels_per_unit;
+        int steps = (int)ceil(pixels / 8.0);
+        double ang = 3.141592653589793 / (double)steps;
+        double mx = (7.0 + 5.0 + 2.0 * cos(ang)) * 0.5;
+        double my = (2.0 * sin(ang)) * 0.5;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "arc highlight job pool");
+        if (jobs) {
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, mx, my, &sx, &sy);
+            screen_point(&view, layout.viewport, 5.0, 0.0, &gx, &gy);
+            int white = 0;
+            for (int i = 0; i < frame.line_count; i++) {
+                const UcadLine *line = &frame.lines[i];
+                float mid_x = (line->x0 + line->x1) * 0.5f;
+                float mid_y = (line->y0 + line->y1) * 0.5f;
+                if (same_rgb(line->color, 0xFFFFFF) && fabsf(mid_x - sx) < 2.0f && fabsf(mid_y - sy) < 2.0f) {
+                    white = 1;
+                }
+            }
+            expect(accent_through(&frame, sx, sy) && !white && accent_grip_at(&frame, gx, gy),
+                   "a selected arc is drawn in accent blue with a center grip");
+            screen_point(&view, layout.viewport, 7.0, 0.0, &gx, &gy);
+            expect(accent_grip_at(&frame, gx, gy), "a grip sits on the arc start");
+            screen_point(&view, layout.viewport, 5.0, 2.0, &gx, &gy);
+            expect(accent_grip_at(&frame, gx, gy), "a grip sits on the arc midpoint");
+            screen_point(&view, layout.viewport, 5.0, -2.0, &sx, &sy);
+            expect(!accent_through(&frame, sx, sy) && drawing.entities[0].color == 5 &&
+                       drawing.entities[0].truecolor == 0xFFFFFF,
+                   "the open side stays empty and the stored color stays");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+    ucad_shell_escape(&shell, &drawing);
+    expect(!drawing.entities[0].selected && strcmp(shell.status, "*Cancel*") == 0, "escape clears a selected arc");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "mirrored arc");
+        if (arc) {
+            arc->x = 5.0;
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+            arc->nz = -1.0;
+        }
+    }
+    click_world(&shell, &drawing, &view, viewport, -5.0, 2.0, 0);
+    expect(drawing.entities[0].selected, "a click on the mirrored sweep selects the arc");
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, -5.0, -2.0, 0);
+    expect(!drawing.entities[0].selected, "the mirrored gap stays empty");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *flat = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(flat != NULL, "degenerate arc");
+        if (flat) {
+            flat->u0 = 0.0;
+            flat->x = 5.0;
+            click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+            expect(!flat->selected, "an arc with no radius is not selected");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "explode arc");
+        if (arc) {
+            arc->x = 5.0;
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+        }
+    }
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    submit_text(&shell, &view, &tune, &drawing, "explode");
+    expect(strcmp(shell.status, "Cannot explode.") == 0 && drawing.entities[0].kind == UCAD_ENT_ARC &&
+               drawing.entities[0].selected,
+           "an arc stays when explode has no polyline");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "fillet arc");
+        if (arc) {
+            arc->x = 5.0;
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 180.0;
+        }
+    }
+    submit_text(&shell, &view, &tune, &drawing, "fillet");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(strcmp(shell.status, "Cannot fillet these objects.") == 0 && drawing.entities[0].kind == UCAD_ENT_ARC,
+           "an arc pick ends fillet");
+
+    ucad_drawing_free(&drawing);
+    ucad_shell_drop_fillet(&shell);
+}
+
+static void test_hatch(void)
+{
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    expect(strcmp(drawing.hatch_pattern, "ANSI31") == 0 && near(drawing.hatch_scale, 1.0) &&
+               near(drawing.hatch_angle, 0.0) && drawing.hatch_bg == -1 && drawing.hatch_trans == 0 &&
+               drawing.hatch_assoc == 1 && drawing.hatch_island == 1 && drawing.hatch_order == 3 &&
+               near(drawing.hatch_gap, 0.0) && !drawing.modified,
+           "a new drawing uses AutoCAD hatch defaults");
+    expect(ucad_hatch_set_pattern(&drawing, "ansi31") && !drawing.modified, "the same pattern does not change the drawing");
+    expect(ucad_hatch_set_scale(&drawing, 1.0) && ucad_hatch_set_island(&drawing, 1) && !drawing.modified,
+           "the same hatch value does not change the drawing");
+    expect(!ucad_hatch_set_pattern(&drawing, "NOPE") && !ucad_hatch_set_scale(&drawing, 0.0) &&
+               !ucad_hatch_set_gap(&drawing, -1.0) && !ucad_hatch_set_trans(&drawing, 91) &&
+               !ucad_hatch_set_order(&drawing, 5) && !ucad_hatch_set_bg(&drawing, 0) && !ucad_hatch_set_bg(&drawing, 256),
+           "hatch values stay inside the AutoCAD ranges");
+    expect(ucad_hatch_set_angle(&drawing, -90.0) && near(drawing.hatch_angle, 270.0), "a hatch angle wraps");
+    drawing.modified = 0;
+    int patterns = ucad_hatch_choice_count(UCAD_HATCH_MENU_PATTERN);
+    int solid = 0;
+    int ansi = 0;
+    int brick = 0;
+    int iso = 0;
+    int gost = 0;
+    int zig = 0;
+    char text[96];
+    for (int i = 0; i < patterns; i++) {
+        ucad_hatch_choice_text(UCAD_HATCH_MENU_PATTERN, i, text, sizeof text);
+        if (strcmp(text, "SOLID") == 0) {
+            solid = 1;
+        }
+        if (strcmp(text, "ANSI31") == 0) {
+            ansi = 1;
+        }
+        if (strcmp(text, "BRICK") == 0) {
+            brick = 1;
+        }
+        if (strcmp(text, "ACAD_ISO02W100") == 0) {
+            iso = 1;
+        }
+        if (strcmp(text, "GOST_GLASS") == 0) {
+            gost = 1;
+        }
+        if (strcmp(text, "ZIGZAG") == 0) {
+            zig = i == patterns - 1;
+        }
+    }
+    expect(patterns == 72 && solid && ansi && brick && iso && gost && zig, "the pattern list is the acad.pat set");
+    expect(ucad_hatch_row_kind(UCAD_HATCH_OPEN_APPEAR, 5) == UCAD_HATCH_COLOR, "appearance ends at alt color");
+    ucad_hatch_choice_text(UCAD_HATCH_MENU_ORDER, 3, text, sizeof text);
+    expect(strcmp(text, "Send behind boundary") == 0, "draw order 3 is behind the boundary");
+    ucad_hatch_choice_text(UCAD_HATCH_MENU_COLOR, 0, text, sizeof text);
+    expect(strcmp(text, "None") == 0 && ucad_hatch_choice_count(UCAD_HATCH_MENU_COLOR) == 256,
+           "alt color lists none and every ACI");
+    UcadSwitchGeom off;
+    UcadSwitchGeom on;
+    ucad_switch_geom(0.0f, 0.0f, 160.0f, 18.0f, 1.0f, 0, &off);
+    ucad_switch_geom(0.0f, 0.0f, 160.0f, 18.0f, 1.0f, 1, &on);
+    expect(off.track == 0 && off.knob == 0xFFFFFFu && off.knob_x < off.x + off.w * 0.5f &&
+               off.knob_x - off.knob_r >= off.x - 0.01f,
+           "an off switch is black with a white knob on the left");
+    expect(on.track == 0x3A3A3Au && on.knob == 0xFFFFFFu && on.knob_x > on.x + on.w * 0.5f &&
+               on.knob_x + on.knob_r <= on.x + on.w + 0.01f,
+           "an on switch is dark gray with a white knob on the right");
+    expect(off.h < 18.0f && on.h == off.h && fabsf(off.w - off.knob_r * 2.0f * 2.5f) < 0.05f &&
+               fabsf((off.x + off.w) - 160.0f) < 0.05f && fabsf((on.x + on.w) - 160.0f) < 0.05f,
+           "a switch is a short pill, 2.5 knob-widths, flush right");
+
+    expect(ucad_hatch_set_pattern(&drawing, "BRICK") && ucad_hatch_set_scale(&drawing, 2.0) &&
+               ucad_hatch_set_angle(&drawing, 45.0) && ucad_hatch_set_bg(&drawing, 1) &&
+               ucad_hatch_set_trans(&drawing, 30) && ucad_hatch_set_assoc(&drawing, 0) &&
+               ucad_hatch_set_island(&drawing, 0) && ucad_hatch_set_order(&drawing, 1) &&
+               ucad_hatch_set_gap(&drawing, 0.25),
+           "the hatch fields accept AutoCAD values");
+    char error[128];
+    int unwritten = 0;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-hatch.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "the hatch header saves");
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-hatch.dxf", error, sizeof error), "the hatch header loads");
+    expect(strcmp(loaded.hatch_pattern, "BRICK") == 0 && near(loaded.hatch_scale, 2.0) && near(loaded.hatch_angle, 45.0) &&
+               loaded.hatch_bg == 1 && loaded.hatch_trans == 30 && loaded.hatch_assoc == 0 && loaded.hatch_island == 0 &&
+               loaded.hatch_order == 1 && near(loaded.hatch_gap, 0.25) && !loaded.modified,
+           "hatch header values round trip");
+    ucad_drawing_free(&loaded);
+    remove("/tmp/ucad-hatch.dxf");
+    UcadDrawing other;
+    ucad_drawing_init(&other);
+    expect(strcmp(other.hatch_pattern, "ANSI31") == 0 && other.hatch_assoc == 1,
+           "another drawing keeps its own hatch defaults");
+    ucad_drawing_free(&other);
+
+    drawing.modified = 0;
+    UcadShell shell;
+    UcadView view;
+    UcadTuning tune;
+    ucad_shell_init(&shell);
+    ucad_view_init(&view, 16.0);
+    ucad_tuning_default(&tune);
+    snprintf(shell.command, sizeof shell.command, "h");
+    shell.command_len = 1;
+    shell.command_open = 1;
+    shell.caret = 1;
+    char ghost[80];
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "elp") == 0, "h still completes to help");
+    snprintf(shell.command, sizeof shell.command, "ha");
+    shell.command_len = 2;
+    shell.caret = 2;
+    ucad_shell_completion(&shell, &view, &tune, 1.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tch") == 0, "ha completes to hatch");
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_HATCH &&
+               shell.pick_phase == UCAD_PICK_HATCH_POINT &&
+               strcmp(shell.status, "Pick internal point or [Select objects]:") == 0,
+           "hatch opens the card and asks for an internal point");
+    expect(ucad_hatch_row_count(0) == 3, "appearance and behavior start folded");
+    UcadLayout layout;
+    ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0, ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    UcadPanelGeom geom;
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.ncard == 1 && geom.cards[0].kind == UCAD_CARD_HATCH, "the hatch card is in the column");
+    UcadUnitsBoxes boxes;
+    ucad_hatch_boxes(1.0f, geom.cards[0].x, &boxes);
+    float appear_y = geom.cards[0].y + boxes.pad + boxes.row_h;
+    UcadPanelHit hit;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, appear_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_APPEAR,
+           "the appearance header is a hit");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect((shell.hatch_open & UCAD_HATCH_OPEN_APPEAR) && ucad_hatch_row_count(shell.hatch_open) == 7,
+           "appearance unfolds pattern, scale, angle, and alt color");
+    int pattern_row = -1;
+    int open_rows = ucad_hatch_row_count(shell.hatch_open);
+    for (int i = 0; i < open_rows; i++) {
+        if (ucad_hatch_row_kind(shell.hatch_open, i) == UCAD_HATCH_PATTERN) {
+            pattern_row = i;
+        }
+    }
+    float pattern_y = geom.cards[0].y + boxes.pad + (float)pattern_row * boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 6.0f, pattern_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_PATTERN,
+           "the pattern box is a hit");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(shell.hatch_menu == UCAD_HATCH_MENU_PATTERN, "the pattern arrow opens the list");
+    shell.hatch_scroll = 0;
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.units_menu && geom.menu_rows >= 8 && geom.menu_first == 0, "the pattern list shows the acad.pat names");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.menu_x + 8.0f, geom.menu_list_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_CHOICE && hit.value == 0,
+           "the first pattern choice is solid");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(!shell.hatch_menu && strcmp(drawing.hatch_pattern, "SOLID") == 0 && drawing.modified,
+           "the list sets the pattern");
+
+    int behave_row = -1;
+    open_rows = ucad_hatch_row_count(shell.hatch_open);
+    for (int i = 0; i < open_rows; i++) {
+        if (ucad_hatch_row_kind(shell.hatch_open, i) == UCAD_HATCH_BEHAVE) {
+            behave_row = i;
+        }
+    }
+    float behave_y = geom.cards[0].y + boxes.pad + (float)behave_row * boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, behave_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_BEHAVE,
+           "the behavior header is a hit");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(shell.hatch_open & UCAD_HATCH_OPEN_BEHAVE, "behavior unfolds");
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    int island_row = -1;
+    int order_row = -1;
+    open_rows = ucad_hatch_row_count(shell.hatch_open);
+    for (int i = 0; i < open_rows; i++) {
+        int kind = ucad_hatch_row_kind(shell.hatch_open, i);
+        if (kind == UCAD_HATCH_ISLAND) {
+            island_row = i;
+        }
+        if (kind == UCAD_HATCH_ORDER) {
+            order_row = i;
+        }
+    }
+    drawing.hatch_island = 1;
+    float island_y = geom.cards[0].y + boxes.pad + (float)island_row * boxes.row_h;
+    float box_y = island_y + boxes.text_h - boxes.value_h - 2.0f;
+    if (box_y < island_y) {
+        box_y = island_y;
+    }
+    UcadSwitchGeom sw;
+    ucad_switch_geom(boxes.box_x, box_y, boxes.box_w, boxes.box_h, 1.0f, drawing.hatch_island, &sw);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "hatch card jobs");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        int gray = 0;
+        int knob_right = 0;
+        int cap_upper_left = 0;
+        float left_cx = sw.x + sw.h * 0.5f;
+        float left_cy = sw.y + sw.h * 0.5f;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x3A3A3A) && rect.w > 4.0f && rect.x >= sw.x - 1.0f &&
+                rect.x < sw.x + sw.w) {
+                gray++;
+            }
+        }
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            float cx = (tri.x0 + tri.x1 + tri.x2) / 3.0f;
+            float cy = (tri.y0 + tri.y1 + tri.y2) / 3.0f;
+            if (same_rgb(tri.color, 0x3A3A3A) && cx < left_cx && cy < left_cy && cx >= sw.x - 1.0f &&
+                cy >= sw.y - 1.0f) {
+                cap_upper_left++;
+            }
+            if (!same_rgb(tri.color, 0xFFFFFF)) {
+                continue;
+            }
+            if (cx > sw.x + sw.w * 0.5f && cx < sw.x + sw.w + 1.0f && cy >= sw.y - 1.0f && cy <= sw.y + sw.h + 1.0f) {
+                knob_right++;
+            }
+        }
+        expect(gray > 0 && knob_right > 0 && cap_upper_left > 0,
+               "island detection on draws a dark gray track, a full left cap, and a white knob on the right");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 8.0f, island_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_ISLAND,
+           "the island switch is a hit");
+    drawing.modified = 0;
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(drawing.hatch_island == 0 && drawing.modified, "the switch turns island detection off");
+    jobs = ucad_jobs_create(0);
+    if (jobs) {
+        memset(&frame, 0, sizeof frame);
+        ucad_switch_geom(boxes.box_x, box_y, boxes.box_w, boxes.box_h, 1.0f, 0, &sw);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+        int black = 0;
+        int knob_left = 0;
+        int cap_lower_right = 0;
+        float right_cx = sw.x + sw.w - sw.h * 0.5f;
+        float right_cy = sw.y + sw.h * 0.5f;
+        for (int i = 0; i < frame.rect_count; i++) {
+            UcadRect rect = frame.rects[i];
+            if (same_rgb(rect.color, 0x000000) && rect.w > 4.0f && rect.x >= sw.x - 1.0f && rect.x < sw.x + sw.w &&
+                rect.y >= sw.y - 1.0f && rect.y < sw.y + sw.h + 1.0f) {
+                black++;
+            }
+        }
+        for (int i = 0; i < frame.tri_count; i++) {
+            UcadTri tri = frame.tris[i];
+            float cx = (tri.x0 + tri.x1 + tri.x2) / 3.0f;
+            float cy = (tri.y0 + tri.y1 + tri.y2) / 3.0f;
+            if (same_rgb(tri.color, 0x000000) && cx > right_cx && cy > right_cy && cx <= sw.x + sw.w + 1.0f &&
+                cy <= sw.y + sw.h + 1.0f) {
+                cap_lower_right++;
+            }
+            if (!same_rgb(tri.color, 0xFFFFFF)) {
+                continue;
+            }
+            if (cx < sw.x + sw.w * 0.5f && cx >= sw.x - 1.0f && cy >= sw.y - 1.0f && cy <= sw.y + sw.h + 1.0f) {
+                knob_left++;
+            }
+        }
+        expect(black > 0 && knob_left > 0 && cap_lower_right > 0,
+               "island detection off draws a black track, a full right cap, and a white knob on the left");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+
+    float order_y = geom.cards[0].y + boxes.pad + (float)order_row * boxes.row_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 6.0f, order_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_ORDER,
+           "the draw order box is a hit");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    shell.hatch_scroll = 0;
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    expect(geom.units_menu && geom.menu_rows >= 5, "draw order lists every AutoCAD order");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.menu_x + 8.0f, geom.menu_list_y + boxes.row_h + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_CHOICE && hit.value == 1,
+           "the second draw order is send to back");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(!shell.hatch_menu && drawing.hatch_order == 1, "the list sets the draw order");
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_HATCH_DISMISS;
+    shell.hatch_menu = UCAD_HATCH_MENU_ORDER;
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(!shell.hatch_menu, "a click elsewhere closes the hatch list");
+
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.pick_phase == UCAD_PICK_NONE && strcmp(shell.status, "Ready") == 0, "enter ends hatch when nothing was filled");
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "hatch") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list hatch");
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "a rectangle to hatch");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    expect(shell.pick_phase == UCAD_PICK_HATCH_POINT, "an empty selection asks for an internal point");
+    submit_text(&shell, &view, &tune, &drawing, "50,50");
+    expect(strcmp(shell.status, "Valid hatch boundary not found.") == 0 && shell.pick_phase == UCAD_PICK_HATCH_POINT &&
+               drawing.ent_count == 1,
+           "a click outside a closed shape does not hatch");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(drawing.ent_count == 2 && drawing.entities[0].kind == UCAD_ENT_HATCH &&
+               drawing.entities[1].kind == UCAD_ENT_POLY && drawing.entities[0].nvert == 4 &&
+               drawing.entities[0].extra1 >= 1 && (drawing.entities[0].flags & UCAD_HATCH_SOLID) == 0 &&
+               drawing.modified && shell.pick_phase == UCAD_PICK_HATCH_POINT &&
+               strcmp(shell.status, "Pick internal point or [Select objects]:") == 0,
+           "an internal point hatches the rectangle behind its boundary");
+    submit_text(&shell, &view, &tune, &drawing, "u");
+    expect(drawing.entities[0].kind == UCAD_ENT_NONE && shell.pick_phase == UCAD_PICK_HATCH_POINT,
+           "undo removes the hatch");
+    UcadViewport hatch_view = {0.0f, 0.0f, 800.0f, 600.0f};
+    click_world(&shell, &drawing, &view, hatch_view, 5.0, 2.0, 0);
+    int clicked = 0;
+    for (int i = 0; i < drawing.ent_count; i++) {
+        if (drawing.entities[i].kind == UCAD_ENT_HATCH) {
+            clicked++;
+        }
+    }
+    expect(clicked == 1 && shell.pick_phase == UCAD_PICK_HATCH_POINT, "a click inside the rectangle hatches it");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.pick_phase == UCAD_PICK_NONE && strcmp(shell.status, "Hatch") == 0, "enter finishes hatch");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 10.0) && ucad_drawing_add_rect(&drawing, 2.0, 2.0, 8.0, 8.0),
+           "an island inside a rectangle");
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    int loops = 0;
+    if (drawing.entities[0].kind == UCAD_ENT_HATCH) {
+        const UcadVertex *verts = drawing.verts + drawing.entities[0].vert0;
+        for (int i = 0; i < drawing.entities[0].nvert; i++) {
+            if (i == 0 || (verts[i].flags & UCAD_VERT_LOOP)) {
+                loops++;
+            }
+        }
+    }
+    expect(loops == 2 && drawing.entities[0].nvert == 8, "island detection keeps the inner rectangle as a hole");
+    drawing.entities[0].kind = UCAD_ENT_NONE;
+    drawing.hatch_island = 0;
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    int plain = 0;
+    for (int i = 0; i < drawing.ent_count; i++) {
+        if (drawing.entities[i].kind == UCAD_ENT_HATCH && drawing.entities[i].nvert == 4) {
+            plain++;
+        }
+    }
+    expect(plain == 1, "island detection off fills through the inner rectangle");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "a selected rectangle");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    expect(strcmp(shell.status, "Hatch") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               drawing.entities[0].kind == UCAD_ENT_HATCH && !drawing.entities[1].selected,
+           "a selected closed shape hatches immediately");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_hatch_set_pattern(&drawing, "SOLID") && ucad_drawing_add_circle(&drawing, 5.0, 2.0, 1.5),
+           "a circle for a solid hatch");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(drawing.entities[0].kind == UCAD_ENT_HATCH && (drawing.entities[0].flags & UCAD_HATCH_SOLID) != 0 &&
+               drawing.entities[0].nvert == 2 && drawing.entities[0].extra1 == 0 &&
+               drawing.verts[drawing.entities[0].vert0].bulge == 1.0,
+           "solid fills a circle");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "a rectangle for hatch scale");
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    double space1 = 0.0;
+    if (drawing.entities[0].kind == UCAD_ENT_HATCH && drawing.entities[0].extra1 >= 1) {
+        const UcadPattern *pat = &drawing.patterns[drawing.entities[0].extra0];
+        space1 = hypot(pat->ox, pat->oy);
+    }
+    expect(near(space1, 0.125), "scale 1 keeps the ANSI31 spacing of 0.125");
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_hatch_set_scale(&drawing, 2.0) && ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0),
+           "a rectangle for a larger hatch scale");
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    double space2 = 0.0;
+    if (drawing.entities[0].kind == UCAD_ENT_HATCH && drawing.entities[0].extra1 >= 1) {
+        const UcadPattern *pat = &drawing.patterns[drawing.entities[0].extra0];
+        space2 = hypot(pat->ox, pat->oy);
+    }
+    expect(near(space2, 0.25), "a larger hatch scale spreads ANSI31 farther apart");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_hatch_set_bg(&drawing, 1) && ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0),
+           "a rectangle for an alt-color hatch");
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(drawing.entities[0].kind == UCAD_ENT_HATCH && drawing.entities[0].color == 1,
+           "alt color stores ACI 1 on the hatch");
+    char color_error[128];
+    int color_unwritten = 0;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-hatch-color.dxf", &color_unwritten, color_error, sizeof color_error) &&
+               color_unwritten == 0,
+           "a colored hatch saves");
+    UcadDrawing colored;
+    ucad_drawing_init(&colored);
+    expect(ucad_dxf_load(&colored, "/tmp/ucad-hatch-color.dxf", color_error, sizeof color_error) &&
+               colored.ent_count > 0 && colored.entities[0].kind == UCAD_ENT_HATCH && colored.entities[0].color == 1,
+           "DXF group 62 keeps the hatch color");
+    ucad_drawing_free(&colored);
+    remove("/tmp/ucad-hatch-color.dxf");
+    drawing.entities[0].kind = UCAD_ENT_NONE;
+    expect(ucad_hatch_set_bg(&drawing, -1), "none is a valid alt color");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    int bylayer = 0;
+    for (int i = 0; i < drawing.ent_count; i++) {
+        if (drawing.entities[i].kind == UCAD_ENT_HATCH && drawing.entities[i].color == 256) {
+            bylayer++;
+        }
+    }
+    expect(bylayer == 1, "alt color none keeps the layer color");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && shell.card_count == 0 &&
+               strcmp(shell.status, "Point or option keyword required.") == 0,
+           "hatch during line stays a point");
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -4371,6 +8879,16 @@ int ucad_self_test(void)
     test_layers();
     test_line_labels();
     test_units();
+    test_hatch();
+    test_circles();
+    test_select();
+    test_circle_select();
+    test_fillet();
+    test_move();
+    test_copy();
+    test_mirror();
+    test_erase();
+    test_trim();
     if (!ucad_gpu_self_test()) {
         fprintf(stderr, "fail: gpu self-test\n");
         g_failed = 1;

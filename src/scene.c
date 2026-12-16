@@ -345,6 +345,73 @@ static void world_segment(UcadFrame *frame, const UcadView *view, UcadViewport v
     ucad_frame_line(frame, line);
 }
 
+static void world_circle(UcadFrame *frame, const UcadView *view, UcadViewport viewport, double cx, double cy,
+                         double radius, UcadColor color)
+{
+    const int steps = 48;
+    double prev_x = 0.0;
+    double prev_y = 0.0;
+    if (!(radius > 0.0) || !isfinite(radius) || !isfinite(cx) || !isfinite(cy)) {
+        return;
+    }
+    prev_x = cx + radius;
+    prev_y = cy;
+    for (int i = 1; i <= steps; i++) {
+        double ang = (double)i * (2.0 * 3.141592653589793 / (double)steps);
+        double x = cx + cos(ang) * radius;
+        double y = cy + sin(ang) * radius;
+        world_segment(frame, view, viewport, prev_x, prev_y, x, y, color);
+        prev_x = x;
+        prev_y = y;
+    }
+}
+
+static void preview_circle(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                           const UcadDrawing *drawing, const UcadShell *shell, double aim_x, double aim_y,
+                           UcadColor color)
+{
+    double cx = shell->draw_x;
+    double cy = shell->draw_y;
+    double radius = 0.0;
+    if (shell->draw_points < 1) {
+        return;
+    }
+    if (shell->circle_kind == UCAD_CIRCLE_3P && shell->draw_points == 1) {
+        world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, color);
+        return;
+    }
+    if (shell->circle_kind == UCAD_CIRCLE_2P) {
+        radius = hypot(aim_x - shell->draw_x0, aim_y - shell->draw_y0) * 0.5;
+        cx = (shell->draw_x0 + aim_x) * 0.5;
+        cy = (shell->draw_y0 + aim_y) * 0.5;
+    } else if (shell->circle_kind == UCAD_CIRCLE_3P) {
+        if (shell->draw_points < 2 ||
+            !ucad_circle_through(shell->draw_x0, shell->draw_y0, shell->circle_x, shell->circle_y, aim_x, aim_y, &cx,
+                                 &cy, &radius)) {
+            return;
+        }
+    } else if (shell->circle_kind == UCAD_CIRCLE_TTR) {
+        double pad = 0.0;
+        if (shell->draw_points < 2) {
+            return;
+        }
+        radius = hypot(aim_x - shell->draw_x, aim_y - shell->draw_y);
+        if (view->pixels_per_unit > 0.0) {
+            pad = 10.0 / view->pixels_per_unit;
+        }
+        if (ucad_circle_tangent(drawing, shell->draw_x0, shell->draw_y0, shell->draw_x, shell->draw_y, radius, pad,
+                                &cx, &cy) != 1) {
+            return;
+        }
+    } else {
+        radius = hypot(aim_x - shell->draw_x, aim_y - shell->draw_y);
+        if (shell->circle_kind == UCAD_CIRCLE_DIAMETER) {
+            radius *= 0.5;
+        }
+    }
+    world_circle(frame, view, viewport, cx, cy, radius, color);
+}
+
 static void draw_label_box(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
                            const UcadDrawing *drawing, int index)
 {
@@ -381,12 +448,12 @@ static float snap_min(float scale)
     return px < 1.0f ? 1.0f : px;
 }
 
-static void draw_icon(UcadFrame *frame, int index, float x, float y, float size, UcadColor color)
+static void draw_icon(UcadFrame *frame, int index, float x, float y, float size, UcadColor color, UcadColor hole)
 {
     float t = size > 16.0f ? 2.0f : 1.0f;
     if (index == 0) {
         fill(frame, x, y + size * 0.15f, size * 0.72f, size * 0.85f, color);
-        fill(frame, x + t, y + size * 0.15f + t, size * 0.72f - 2.0f * t, size * 0.85f - 2.0f * t, hex(0x333333));
+        fill(frame, x + t, y + size * 0.15f + t, size * 0.72f - 2.0f * t, size * 0.85f - 2.0f * t, hole);
         fill(frame, x + size * 0.5f, y, size * 0.5f, size * 0.28f, color);
     } else if (index == 1) {
         for (int i = 0; i < 3; i++) {
@@ -412,15 +479,15 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
                        double cursor_wx, double cursor_wy, int cursor_inside, double fps,
                        const char *backend)
 {
-    UcadColor activity = hex(0x333333);
-    UcadColor activity_on = hex(0x3C3C3C);
     UcadColor tab_bar = hex(0x252526);
+    UcadColor activity = tab_bar;
+    UcadColor activity_on = hex(0x3C3C3C);
     UcadColor tab_on = hex(0x1E1E1E);
     UcadColor text_dim = hex(0x858585);
     UcadColor text_fg = hex(0xCCCCCC);
     UcadColor white = hex(0xFFFFFF);
     UcadColor accent = hex(0x007ACC);
-    UcadColor command_bg = hex(0x3C3C3C);
+    UcadColor command_bg = tab_bar;
     float scale = layout->scale;
     float text_scale = 2.0f * scale;
     if (text_scale < 1.0f) {
@@ -451,7 +518,8 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         }
         float ix = layout->activity.x + (stride - icon) * 0.5f;
         float iy = slot_y + (stride - icon) * 0.5f;
-        draw_icon(frame, i, ix, iy, icon, shell->activity == i ? white : text_dim);
+        draw_icon(frame, i, ix, iy, icon, shell->activity == i ? white : text_dim,
+                  shell->activity == i ? activity_on : activity);
     }
 
     fill(frame, layout->tabs.x, layout->tabs.y, layout->tabs.w, layout->tabs.h, tab_bar);
@@ -1245,6 +1313,238 @@ static void draw_units_menu(UcadFrame *frame, const UcadPanelGeom *geom, const U
     stroke_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, outline);
 }
 
+static const char *hatch_row_label(int kind)
+{
+    if (kind == UCAD_HATCH_APPEAR) {
+        return "Appearance";
+    }
+    if (kind == UCAD_HATCH_BEHAVE) {
+        return "Behavior";
+    }
+    if (kind == UCAD_HATCH_PATTERN) {
+        return "Pattern";
+    }
+    if (kind == UCAD_HATCH_SCALE) {
+        return "Scale";
+    }
+    if (kind == UCAD_HATCH_ANGLE) {
+        return "Angle";
+    }
+    if (kind == UCAD_HATCH_COLOR) {
+        return "Alt color";
+    }
+    if (kind == UCAD_HATCH_TRANS) {
+        return "Transparency";
+    }
+    if (kind == UCAD_HATCH_ASSOC) {
+        return "Associative";
+    }
+    if (kind == UCAD_HATCH_ISLAND) {
+        return "Island detection";
+    }
+    if (kind == UCAD_HATCH_ORDER) {
+        return "Draw order";
+    }
+    if (kind == UCAD_HATCH_GAP) {
+        return "Gap tolerance";
+    }
+    return "";
+}
+
+static void draw_switch(UcadFrame *frame, const UcadSwitchGeom *sw)
+{
+    if (!frame || !sw || sw->w <= 0.0f || sw->h <= 0.0f) {
+        return;
+    }
+    /* A radius of half the height collapses the rounded-rect corners onto two
+       centers, and that fan leaves the upper-left and lower-right quarters empty.
+       A center bar plus two circles closes both ends. */
+    UcadColor track = hex(sw->track);
+    float radius = sw->h * 0.5f;
+    if (radius > sw->w * 0.5f) {
+        radius = sw->w * 0.5f;
+    }
+    float cy = sw->y + sw->h * 0.5f;
+    fill(frame, sw->x + radius, sw->y, sw->w - 2.0f * radius, sw->h, track);
+    fill_dot(frame, sw->x + radius, cy, radius, track);
+    fill_dot(frame, sw->x + sw->w - radius, cy, radius, track);
+    fill_dot(frame, sw->knob_x, sw->knob_y, sw->knob_r, hex(sw->knob));
+}
+
+static void draw_hatch_card(UcadFrame *frame, const UcadCardGeom *card, const UcadShell *shell,
+                            const UcadDrawing *drawing, float scale, float view_top, float view_bot)
+{
+    if (!frame || !card || !shell) {
+        return;
+    }
+    UcadUnitsBoxes boxes;
+    ucad_hatch_boxes(scale, card->x, &boxes);
+    UcadColor title_color = hex(0x9CDCFF);
+    UcadColor name_color = hex(0xCCCCCC);
+    UcadColor value_color = hex(0x8A8A8A);
+    UcadColor twistie = hex(0xC5C5C5);
+    UcadColor outline = hex(0x6A6A6A);
+    float radius = 3.0f * scale;
+    if (radius < 2.0f) {
+        radius = 2.0f;
+    }
+    int count = ucad_hatch_row_count(shell->hatch_open);
+    for (int r = 0; r < count; r++) {
+        float ry = card->y + boxes.pad + (float)r * boxes.row_h;
+        if (ry + boxes.text_h <= view_top || ry >= view_bot) {
+            continue;
+        }
+        float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - boxes.pad;
+        int kind = ucad_hatch_row_kind(shell->hatch_open, r);
+        if (r == 0) {
+            text_box_bold(frame, card->x + boxes.pad, ry, boxes.text_scale, title_color, "Hatch/Fill", card->x + 2.0f,
+                          view_top, right, view_bot);
+            continue;
+        }
+        int section = kind == UCAD_HATCH_APPEAR || kind == UCAD_HATCH_BEHAVE;
+        float text_x = card->x + boxes.pad;
+        if (section) {
+            int bit = kind == UCAD_HATCH_APPEAR ? UCAD_HATCH_OPEN_APPEAR : UCAD_HATCH_OPEN_BEHAVE;
+            if (ry >= view_top && ry + boxes.text_h <= view_bot) {
+                draw_twistie(frame, text_x, ry, boxes.text_h, twistie, (shell->hatch_open & bit) != 0);
+            }
+            text_x += boxes.indent;
+            text_box(frame, text_x, ry, boxes.text_scale, name_color, hatch_row_label(kind), card->x + 2.0f, view_top,
+                     right, view_bot);
+            continue;
+        }
+        text_x += boxes.indent;
+        char label[40];
+        snprintf(label, sizeof label, "%s: ", hatch_row_label(kind));
+        text_box(frame, text_x, ry, boxes.text_scale, name_color, label, card->x + 2.0f, view_top, boxes.box_x,
+                 view_bot);
+        float box_y = ry + boxes.text_h - boxes.value_h - 2.0f * scale;
+        if (box_y < ry) {
+            box_y = ry;
+        }
+        int switched = kind == UCAD_HATCH_ASSOC || kind == UCAD_HATCH_ISLAND;
+        int dropdown = kind == UCAD_HATCH_PATTERN || kind == UCAD_HATCH_COLOR || kind == UCAD_HATCH_ORDER;
+        int editing = shell->hatch_edit == kind;
+        float arrow_x = boxes.box_x + boxes.box_w - 3.0f * scale - boxes.arrow;
+        if (switched) {
+            int on = 0;
+            if (drawing) {
+                on = kind == UCAD_HATCH_ASSOC ? drawing->hatch_assoc : drawing->hatch_island;
+            }
+            UcadSwitchGeom sw;
+            ucad_switch_geom(boxes.box_x, box_y, boxes.box_w, boxes.box_h, scale, on, &sw);
+            draw_switch(frame, &sw);
+            continue;
+        }
+        stroke_round_rect(frame, boxes.box_x, box_y, boxes.box_w, boxes.box_h, radius, outline);
+        if (dropdown) {
+            float ay = box_y + (boxes.box_h - boxes.arrow) * 0.5f;
+            draw_twistie(frame, arrow_x, ay, boxes.arrow, twistie, 1);
+        }
+        char value[96];
+        value[0] = 0;
+        float caret_x = 0.0f;
+        int show_caret = 0;
+        if (editing) {
+            snprintf(value, sizeof value, "%s", shell->hatch_text);
+            int caret = shell->hatch_caret;
+            if (caret < 0) {
+                caret = 0;
+            }
+            if (caret > shell->hatch_len) {
+                caret = shell->hatch_len;
+            }
+            char prefix[32];
+            int n = caret;
+            if (n > (int)sizeof prefix - 1) {
+                n = (int)sizeof prefix - 1;
+            }
+            memcpy(prefix, shell->hatch_text, (size_t)n);
+            prefix[n] = 0;
+            caret_x = boxes.box_x + 4.0f * scale + ucad_text_width(prefix, boxes.value_scale);
+            show_caret = 1;
+        } else {
+            ucad_hatch_value_text(drawing, kind, value, sizeof value);
+        }
+        float text_left = boxes.box_x + 4.0f * scale;
+        if (!editing && kind == UCAD_HATCH_COLOR && drawing && drawing->hatch_bg >= 1 && drawing->hatch_bg <= 255) {
+            int red = 255;
+            int green = 255;
+            int blue = 255;
+            ucad_aci_rgb(drawing->hatch_bg, &red, &green, &blue);
+            unsigned rgb = ((unsigned)red << 16) | ((unsigned)green << 8) | (unsigned)blue;
+            float swatch = boxes.value_h;
+            float sy = box_y + (boxes.box_h - swatch) * 0.5f;
+            fill(frame, text_left, sy, swatch, swatch, hex(rgb));
+            text_left += swatch + 3.0f * scale;
+        }
+        float value_right = dropdown ? arrow_x - 2.0f * scale : boxes.box_x + boxes.box_w - 4.0f * scale;
+        float value_y = ry + boxes.text_h - boxes.value_h;
+        text_box(frame, text_left, value_y, boxes.value_scale, value_color, value, boxes.box_x + 2.0f, view_top,
+                 value_right, view_bot);
+        if (show_caret && caret_x >= boxes.box_x && caret_x <= value_right) {
+            ui_line(frame, caret_x, box_y + 2.0f * scale, caret_x, box_y + boxes.box_h - 2.0f * scale, name_color);
+        }
+    }
+}
+
+static void draw_hatch_menu(UcadFrame *frame, const UcadPanelGeom *geom, const UcadShell *shell,
+                            const UcadDrawing *drawing, float scale)
+{
+    if (!frame || !geom || !geom->units_menu || !shell || !shell->hatch_menu) {
+        return;
+    }
+    float radius = 4.0f * scale;
+    if (radius < 2.0f) {
+        radius = 2.0f;
+    }
+    UcadColor veil = hex(0x1E1E1E);
+    veil.a = 0.95f;
+    UcadColor outline = hex(0x6A6A6A);
+    UcadColor text_fg = hex(0xCCCCCC);
+    UcadColor accent = hex(0x007ACC);
+    fill_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, veil);
+    int selected = ucad_hatch_choice_selected(drawing, shell->hatch_menu);
+    float text_scale = 2.0f * scale;
+    if (text_scale < 1.0f) {
+        text_scale = 1.0f;
+    }
+    float text_h = 8.0f * text_scale;
+    for (int i = 0; i < geom->menu_rows; i++) {
+        int choice = geom->menu_first + i;
+        float ry = geom->menu_list_y + (float)i * geom->menu_row_h;
+        if (choice == selected) {
+            float inset = 3.0f * scale;
+            float x0 = geom->menu_x + inset;
+            float y0 = ry + 1.0f * scale;
+            float x1 = geom->menu_x + geom->menu_w - inset;
+            float y1 = ry + geom->menu_row_h - 1.0f * scale;
+            ui_line(frame, x0, y0, x1, y0, accent);
+            ui_line(frame, x1, y0, x1, y1, accent);
+            ui_line(frame, x1, y1, x0, y1, accent);
+            ui_line(frame, x0, y1, x0, y0, accent);
+        }
+        char label[96];
+        ucad_hatch_choice_text(shell->hatch_menu, choice, label, sizeof label);
+        float tx = geom->menu_x + 6.0f * scale;
+        if (shell->hatch_menu == UCAD_HATCH_MENU_COLOR && choice >= 1 && choice <= 255) {
+            int red = 255;
+            int green = 255;
+            int blue = 255;
+            ucad_aci_rgb(choice, &red, &green, &blue);
+            unsigned rgb = ((unsigned)red << 16) | ((unsigned)green << 8) | (unsigned)blue;
+            float swatch = text_h;
+            float sy = ry + (geom->menu_row_h - swatch) * 0.5f;
+            fill(frame, tx, sy, swatch, swatch, hex(rgb));
+            tx += swatch + 4.0f * scale;
+        }
+        float ty = ry + (geom->menu_row_h - text_h) * 0.5f;
+        text_box(frame, tx, ty, text_scale, text_fg, label, geom->menu_x + 2.0f, geom->menu_y,
+                 geom->menu_x + geom->menu_w - 4.0f * scale, geom->menu_y + geom->menu_h);
+    }
+    stroke_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, outline);
+}
+
 static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
                        const UcadDrawing *drawing, float text_scale, float text_h)
 {
@@ -1255,7 +1555,7 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     }
     float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
     UcadColor paper = hex(0x1E1E1E);
-    UcadColor header = hex(0x333333);
+    UcadColor header = hex(0x252526);
     UcadColor major = hex(0x454545);
     UcadColor text_fg = hex(0xCCCCCC);
     UcadColor black = hex(0x000000);
@@ -1295,6 +1595,10 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         }
         if (card->kind == UCAD_CARD_UNITS) {
             draw_units_card(frame, card, shell, drawing, scale, view_top, view_bot);
+            continue;
+        }
+        if (card->kind == UCAD_CARD_HATCH) {
+            draw_hatch_card(frame, card, shell, drawing, scale, view_top, view_bot);
             continue;
         }
         if (card->kind != UCAD_CARD_STYLE || !shell) {
@@ -1385,7 +1689,218 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         fill(frame, gutter_x + 2.0f * scale, thumb_y, geom.gutter - 4.0f * scale, thumb_h, thumb);
     }
     draw_palette(frame, &geom, shell, drawing, scale);
-    draw_units_menu(frame, &geom, shell, drawing, scale);
+    if (shell && shell->hatch_menu) {
+        draw_hatch_menu(frame, &geom, shell, drawing, scale);
+    } else {
+        draw_units_menu(frame, &geom, shell, drawing, scale);
+    }
+}
+
+static void screen_stroke(UcadFrame *frame, UcadViewport viewport, float x0, float y0, float x1, float y1,
+                          UcadColor color);
+
+static int layer_not_drawn(const UcadDrawing *drawing, int layer)
+{
+    if (!drawing || layer < 0 || layer >= drawing->layer_count || !drawing->layers) {
+        return 0;
+    }
+    return drawing->layers[layer].off || drawing->layers[layer].frozen;
+}
+
+static void accent_grip(UcadFrame *frame, const UcadView *view, UcadViewport viewport, double x, double y,
+                        UcadColor accent)
+{
+    double sx = 0.0;
+    double sy = 0.0;
+    ucad_view_world_to_screen(view, viewport, x, y, &sx, &sy);
+    if (sx < viewport.x || sy < viewport.y || sx > viewport.x + viewport.w || sy > viewport.y + viewport.h) {
+        return;
+    }
+    fill(frame, (float)sx - 2.0f, (float)sy - 2.0f, 5.0f, 5.0f, accent);
+}
+
+static void draw_accent_line(UcadFrame *frame, const UcadView *view, UcadViewport viewport, double x0, double y0,
+                             double x1, double y1, UcadColor accent)
+{
+    world_segment(frame, view, viewport, x0, y0, x1, y1, accent);
+    accent_grip(frame, view, viewport, x0, y0, accent);
+    accent_grip(frame, view, viewport, x1, y1, accent);
+}
+
+static void draw_selected_lines(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                                const UcadDrawing *drawing)
+{
+    if (!frame || !view || !drawing) {
+        return;
+    }
+    UcadColor accent = hex(0x007ACC);
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || entity->block_owned || layer_not_drawn(drawing, entity->layer)) {
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_LINE) {
+            double x0 = 0.0;
+            double y0 = 0.0;
+            double x1 = 0.0;
+            double y1 = 0.0;
+            if (!ucad_line_world(entity, &x0, &y0, &x1, &y1)) {
+                continue;
+            }
+            draw_accent_line(frame, view, viewport, x0, y0, x1, y1, accent);
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_CIRCLE) {
+            double cx = 0.0;
+            double cy = 0.0;
+            double radius = 0.0;
+            if (!ucad_circle_world(entity, &cx, &cy, &radius)) {
+                continue;
+            }
+            accent_grip(frame, view, viewport, cx, cy, accent);
+            accent_grip(frame, view, viewport, cx + radius, cy, accent);
+            accent_grip(frame, view, viewport, cx - radius, cy, accent);
+            accent_grip(frame, view, viewport, cx, cy + radius, accent);
+            accent_grip(frame, view, viewport, cx, cy - radius, accent);
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_ARC) {
+            double cx = 0.0;
+            double cy = 0.0;
+            double radius = 0.0;
+            double a0 = 0.0;
+            double a1 = 0.0;
+            if (!ucad_arc_world(entity, &cx, &cy, &radius, &a0, &a1)) {
+                continue;
+            }
+            double mid = (a0 + a1) * 0.5;
+            accent_grip(frame, view, viewport, cx, cy, accent);
+            accent_grip(frame, view, viewport, cx + radius * cos(a0), cy + radius * sin(a0), accent);
+            accent_grip(frame, view, viewport, cx + radius * cos(a1), cy + radius * sin(a1), accent);
+            accent_grip(frame, view, viewport, cx + radius * cos(mid), cy + radius * sin(mid), accent);
+            continue;
+        }
+        if (entity->kind != UCAD_ENT_POLY) {
+            continue;
+        }
+        int which = 0;
+        int arc = 0;
+        int any = 0;
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        double last_x = 0.0;
+        double last_y = 0.0;
+        while (ucad_poly_segment(drawing, i, which, &arc, &x0, &y0, &x1, &y1, &cx, &cy, &radius, &a0, &a1)) {
+            if (arc) {
+                const int steps = 16;
+                double px = x0;
+                double py = y0;
+                for (int step = 1; step <= steps; step++) {
+                    double t = a0 + (a1 - a0) * ((double)step / (double)steps);
+                    double qx = step == steps ? x1 : cx + radius * cos(t);
+                    double qy = step == steps ? y1 : cy + radius * sin(t);
+                    world_segment(frame, view, viewport, px, py, qx, qy, accent);
+                    px = qx;
+                    py = qy;
+                }
+            } else {
+                world_segment(frame, view, viewport, x0, y0, x1, y1, accent);
+            }
+            accent_grip(frame, view, viewport, x0, y0, accent);
+            last_x = x1;
+            last_y = y1;
+            any = 1;
+            which++;
+        }
+        if (any) {
+            accent_grip(frame, view, viewport, last_x, last_y, accent);
+        }
+    }
+}
+
+/* The first FILLET line uses the selection accent until the second object is chosen.
+   Color and the selection set stay as they are, including through a radius prompt. */
+static void draw_fillet_first(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                              const UcadDrawing *drawing, const UcadShell *shell)
+{
+    if (!frame || !view || !drawing || !shell || shell->pick_line < 0) {
+        return;
+    }
+    int waiting = shell->pick_phase == UCAD_PICK_FILLET_SECOND ||
+                  (shell->pick_phase == UCAD_PICK_FILLET_RADIUS && shell->fillet_back == UCAD_PICK_FILLET_SECOND);
+    if (!waiting || shell->pick_line >= drawing->ent_count) {
+        return;
+    }
+    const UcadEntity *entity = &drawing->entities[shell->pick_line];
+    if (entity->selected || entity->kind != UCAD_ENT_LINE || entity->block_owned ||
+        layer_not_drawn(drawing, entity->layer)) {
+        return;
+    }
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+    if (!ucad_line_world(entity, &x0, &y0, &x1, &y1)) {
+        return;
+    }
+    draw_accent_line(frame, view, viewport, x0, y0, x1, y1, hex(0x007ACC));
+}
+
+static void screen_dashed(UcadFrame *frame, UcadViewport viewport, float x0, float y0, float x1, float y1,
+                          UcadColor color)
+{
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float len = hypotf(dx, dy);
+    if (!(len > 0.0f)) {
+        return;
+    }
+    float ux = dx / len;
+    float uy = dy / len;
+    float pos = 0.0f;
+    int on = 1;
+    while (pos < len) {
+        float next = pos + (on ? 6.0f : 4.0f);
+        if (next > len) {
+            next = len;
+        }
+        if (on) {
+            screen_stroke(frame, viewport, x0 + ux * pos, y0 + uy * pos, x0 + ux * next, y0 + uy * next, color);
+        }
+        on = !on;
+        pos = next;
+    }
+}
+
+static void draw_select_box(UcadFrame *frame, UcadViewport viewport, const UcadShell *shell)
+{
+    if (!frame || !shell || !shell->sel_dragging) {
+        return;
+    }
+    float left = shell->sel_x0 < shell->sel_x1 ? shell->sel_x0 : shell->sel_x1;
+    float right = shell->sel_x0 < shell->sel_x1 ? shell->sel_x1 : shell->sel_x0;
+    float top = shell->sel_y0 < shell->sel_y1 ? shell->sel_y0 : shell->sel_y1;
+    float bottom = shell->sel_y0 < shell->sel_y1 ? shell->sel_y1 : shell->sel_y0;
+    int crossing = shell->sel_x1 < shell->sel_x0;
+    UcadColor color = crossing ? hex(0x6FCF97) : hex(0x007ACC);
+    if (crossing) {
+        screen_dashed(frame, viewport, left, top, right, top, color);
+        screen_dashed(frame, viewport, right, top, right, bottom, color);
+        screen_dashed(frame, viewport, right, bottom, left, bottom, color);
+        screen_dashed(frame, viewport, left, bottom, left, top, color);
+        return;
+    }
+    screen_stroke(frame, viewport, left, top, right, top, color);
+    screen_stroke(frame, viewport, right, top, right, bottom, color);
+    screen_stroke(frame, viewport, right, bottom, left, bottom, color);
+    screen_stroke(frame, viewport, left, bottom, left, top, color);
 }
 
 static void screen_stroke(UcadFrame *frame, UcadViewport viewport, float x0, float y0, float x1, float y1,
@@ -1520,11 +2035,19 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
         world_segment(frame, view, layout->viewport, 0.0, 6.0, 0.0, 0.0, paper);
         world_segment(frame, view, layout->viewport, 0.0, 0.0, 10.0, 6.0, hex(0x569CD6));
     }
+    if (drawing && shell) {
+        draw_selected_lines(frame, view, layout->viewport, drawing);
+        draw_fillet_first(frame, view, layout->viewport, drawing, shell);
+    }
     if (drawing && shell && shell->label_entity >= 0) {
         draw_label_box(frame, view, layout->viewport, drawing, shell->label_entity);
     }
+    if (shell && shell->sel_dragging) {
+        draw_select_box(frame, layout->viewport, shell);
+    }
     if (shell && cursor_inside &&
-        (shell->draw_mode == UCAD_DRAW_LINE || shell->draw_mode == UCAD_DRAW_RECT)) {
+        (shell->draw_mode == UCAD_DRAW_LINE || shell->draw_mode == UCAD_DRAW_RECT ||
+         shell->draw_mode == UCAD_DRAW_CIRCLE)) {
         double aim_x = cursor_wx;
         double aim_y = cursor_wy;
         UcadSnap snap;
@@ -1535,7 +2058,9 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
             aim_y = snap.y;
         }
         UcadViewport viewport = layout->viewport;
-        if (shell->draw_points >= 1) {
+        if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
+            preview_circle(frame, view, viewport, drawing, shell, aim_x, aim_y, hex(0xFFFFFF));
+        } else if (shell->draw_points >= 1) {
             UcadColor preview = hex(0xFFFFFF);
             if (shell->draw_mode == UCAD_DRAW_LINE) {
                 world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, preview);
@@ -1547,6 +2072,30 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
                 world_segment(frame, view, viewport, shell->draw_x0, aim_y, shell->draw_x0, shell->draw_y0,
                               preview);
             }
+        }
+        if (snap.use && (snap.marker || snap.grid)) {
+            draw_osnap_marker(frame, view, viewport, snap);
+        }
+    }
+    if (shell && drawing && cursor_inside &&
+        (shell->pick_phase == UCAD_PICK_MOVE_BASE || shell->pick_phase == UCAD_PICK_MOVE_SECOND ||
+         shell->pick_phase == UCAD_PICK_MOVE_DISP || shell->pick_phase == UCAD_PICK_COPY_BASE ||
+         shell->pick_phase == UCAD_PICK_COPY_SECOND || shell->pick_phase == UCAD_PICK_COPY_DISP ||
+         shell->pick_phase == UCAD_PICK_MIRROR_FIRST || shell->pick_phase == UCAD_PICK_MIRROR_SECOND)) {
+        int second = shell->pick_phase == UCAD_PICK_MOVE_SECOND || shell->pick_phase == UCAD_PICK_COPY_SECOND ||
+                     shell->pick_phase == UCAD_PICK_MIRROR_SECOND;
+        double aim_x = cursor_wx;
+        double aim_y = cursor_wy;
+        UcadSnap snap;
+        ucad_snap_resolve(drawing, shell, view->pixels_per_unit, shell->pick_x, shell->pick_y, second, cursor_wx,
+                          cursor_wy, &snap);
+        if (snap.use) {
+            aim_x = snap.x;
+            aim_y = snap.y;
+        }
+        UcadViewport viewport = layout->viewport;
+        if (second) {
+            world_segment(frame, view, viewport, shell->pick_x, shell->pick_y, aim_x, aim_y, hex(0xFFFFFF));
         }
         if (snap.use && (snap.marker || snap.grid)) {
             draw_osnap_marker(frame, view, viewport, snap);
