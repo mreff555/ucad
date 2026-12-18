@@ -496,6 +496,7 @@ static void draw_dropdowns(UcadFrame *frame, const UcadLayout *layout, const Uca
 static void stroke_round_rect(UcadFrame *frame, float x, float y, float w, float h, float radius,
                               UcadColor color);
 static void fill_dot(UcadFrame *frame, float cx, float cy, float radius, UcadColor color);
+static void ui_line(UcadFrame *frame, float x0, float y0, float x1, float y1, UcadColor color);
 
 static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
                        const UcadTuning *tune, const UcadView *view, const UcadDrawing *drawing,
@@ -640,16 +641,21 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     float sy = layout->status.y + (layout->status.h - text_h) * 0.5f;
     text(frame, layout->status.x + 10.0f * scale, sy, text_scale, text_fg, shell->status);
 
-    char right[160];
-    double percent = 100.0 * view->pixels_per_unit / (UCAD_REFERENCE_LOGICAL_PX * (double)scale);
-    if (cursor_inside) {
-        snprintf(right, sizeof right, "x %.4g   y %.4g   %.4g%%   %s   %.0f fps",
-                 cursor_wx, cursor_wy, percent, backend ? backend : "", fps);
-    } else {
-        snprintf(right, sizeof right, "%.4g%%   %s   %.0f fps", percent, backend ? backend : "", fps);
+    UcadOsnapIcon osnap_icon;
+    if (ucad_osnap_icon(layout, view, shell, scale, cursor_inside, cursor_wx, cursor_wy, backend, fps,
+                        &osnap_icon)) {
+        text(frame, osnap_icon.text_x, sy, osnap_icon.text_scale, text_fg, osnap_icon.prefix);
+        text(frame, osnap_icon.suffix_x, sy, osnap_icon.text_scale, text_fg, osnap_icon.suffix);
+        UcadColor yellow = hex(0xF0E040);
+        ui_line(frame, osnap_icon.ax, osnap_icon.ay, osnap_icon.bx, osnap_icon.by, yellow);
+        ui_line(frame, osnap_icon.bx, osnap_icon.by, osnap_icon.cx, osnap_icon.cy, yellow);
+        ui_line(frame, osnap_icon.cx, osnap_icon.cy, osnap_icon.ax, osnap_icon.ay, yellow);
+        if (osnap_icon.crossed) {
+            UcadColor cross = hex(0xCCCCCC);
+            ui_line(frame, osnap_icon.bx, osnap_icon.ay, osnap_icon.cx, osnap_icon.by, cross);
+            ui_line(frame, osnap_icon.cx, osnap_icon.ay, osnap_icon.bx, osnap_icon.by, cross);
+        }
     }
-    float rw = ucad_text_width(right, text_scale);
-    text(frame, layout->status.x + layout->status.w - rw - 12.0f * scale, sy, text_scale, text_fg, right);
 
     if (cursor_inside && !(drawing && ucad_drawing_model_count(drawing) > 0)) {
         double sx, syw;
@@ -1683,6 +1689,76 @@ static void draw_settings_card(UcadFrame *frame, const UcadCardGeom *card, const
     }
 }
 
+static const char *osnap_row_label(int kind)
+{
+    switch (kind) {
+    case UCAD_OSNAP_ROW_GRID:
+        return "Grid snap";
+    case UCAD_OSNAP_ROW_END:
+        return "Endpoint";
+    case UCAD_OSNAP_ROW_MID:
+        return "Midpoint";
+    case UCAD_OSNAP_ROW_CEN:
+        return "Center";
+    case UCAD_OSNAP_ROW_GCE:
+        return "Geometric center";
+    case UCAD_OSNAP_ROW_NOD:
+        return "Node";
+    case UCAD_OSNAP_ROW_QUA:
+        return "Quadrant";
+    case UCAD_OSNAP_ROW_INT:
+        return "Intersection";
+    case UCAD_OSNAP_ROW_PER:
+        return "Perpendicular";
+    case UCAD_OSNAP_ROW_TAN:
+        return "Tangent";
+    case UCAD_OSNAP_ROW_NEA:
+        return "Nearest";
+    case UCAD_OSNAP_ROW_PAR:
+        return "Parallel";
+    default:
+        return "";
+    }
+}
+
+static void draw_osnap_card(UcadFrame *frame, const UcadCardGeom *card, const UcadShell *shell, float scale,
+                            float view_top, float view_bot)
+{
+    if (!frame || !card || !shell) {
+        return;
+    }
+    UcadUnitsBoxes boxes;
+    ucad_osnap_boxes(scale, card->x, &boxes);
+    UcadColor title_color = hex(0x9CDCFF);
+    UcadColor name_color = hex(0xCCCCCC);
+    int count = ucad_osnap_row_count();
+    for (int r = 0; r < count; r++) {
+        float ry = card->y + boxes.pad + (float)r * boxes.row_h;
+        if (ry + boxes.text_h <= view_top || ry >= view_bot) {
+            continue;
+        }
+        float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - boxes.pad;
+        int kind = ucad_osnap_row_kind(r);
+        if (r == 0) {
+            text_box_bold(frame, card->x + boxes.pad, ry, boxes.text_scale, title_color, "Object Snaps",
+                          card->x + 2.0f, view_top, right, view_bot);
+            continue;
+        }
+        char label[40];
+        snprintf(label, sizeof label, "%s: ", osnap_row_label(kind));
+        text_box(frame, card->x + boxes.pad, ry, boxes.text_scale, name_color, label, card->x + 2.0f, view_top,
+                 boxes.box_x, view_bot);
+        float box_y = ry + boxes.text_h - boxes.value_h - 2.0f * scale;
+        if (box_y < ry) {
+            box_y = ry;
+        }
+        UcadSwitchGeom sw;
+        ucad_switch_geom(boxes.box_x, box_y, boxes.box_w, boxes.box_h, scale, ucad_osnap_switch_on(shell, kind),
+                         &sw);
+        draw_switch(frame, &sw);
+    }
+}
+
 static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
                        const UcadDrawing *drawing, float text_scale, float text_h)
 {
@@ -1741,6 +1817,10 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         }
         if (card->kind == UCAD_CARD_SETTINGS) {
             draw_settings_card(frame, card, shell, scale, view_top, view_bot);
+            continue;
+        }
+        if (card->kind == UCAD_CARD_OSNAP) {
+            draw_osnap_card(frame, card, shell, scale, view_top, view_bot);
             continue;
         }
         if (card->kind != UCAD_CARD_STYLE || !shell) {
@@ -2125,8 +2205,15 @@ static void draw_osnap_marker(UcadFrame *frame, const UcadView *view, UcadViewpo
         float dx[3] = {0.0f, -arm, arm};
         float dy[3] = {-arm, 3.0f, 3.0f};
         marker_poly(frame, viewport, cx, cy, dx, dy, 3, color);
-    } else if (snap.marker == UCAD_OSNAP_CEN) {
+    } else if (snap.marker == UCAD_OSNAP_CEN || snap.marker == UCAD_OSNAP_GCE) {
         marker_loop(frame, viewport, cx, cy, arm, color);
+    } else if (snap.marker == UCAD_OSNAP_TAN) {
+        float rad = arm * 0.7f;
+        marker_loop(frame, viewport, cx, cy, rad, color);
+        screen_stroke(frame, viewport, cx - rad, cy - rad, cx + rad, cy - rad, color);
+    } else if (snap.marker == UCAD_OSNAP_PAR) {
+        screen_stroke(frame, viewport, cx - arm, cy - 2.0f, cx + arm, cy - 2.0f, color);
+        screen_stroke(frame, viewport, cx - arm, cy + 2.0f, cx + arm, cy + 2.0f, color);
     } else if (snap.marker == UCAD_OSNAP_NOD) {
         marker_loop(frame, viewport, cx, cy, arm, color);
         screen_stroke(frame, viewport, cx - arm, cy, cx + arm, cy, color);

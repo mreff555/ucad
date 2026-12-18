@@ -2949,7 +2949,9 @@ static void test_snap(void)
         shell.draw_points = 0;
         ucad_frame_reset(&frame);
         ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 1.2, -0.2, 1, 60.0, "test", &drawing);
-        expect(frame.line_count == base_lines + 2 && count_marker(&frame) == 2,
+        /* The status triangle is three yellow lines in both builds. Osnap off
+           adds two gray strokes, and the grid plus is two more yellow lines. */
+        expect(frame.line_count == base_lines + 4 && count_marker(&frame) == 5,
                "grid snap marks the first point");
 
         expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "marker line");
@@ -2972,10 +2974,271 @@ static void test_snap(void)
         screen_point(&view, layout.viewport, 0.4, 0.3, &rx, &ry);
         expect(has_segment(&frame, ax, ay, bx, by), "the rubber-band aims at the snapped point");
         expect(!has_segment(&frame, ax, ay, rx, ry), "the rubber-band leaves the raw cursor");
-        expect(count_marker(&frame) == 4, "endpoint marker is a square");
+        expect(count_marker(&frame) == 7, "endpoint marker is a square");
         ucad_frame_free(&frame);
         ucad_jobs_destroy(jobs);
     }
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(!drawing.modified, "a fresh drawing is unchanged before osnap");
+    submit_text(&shell, &view, &tune, &drawing, "os");
+    expect(strcmp(shell.status, "Osnap end,mid,cen") == 0 && shell.card_count == 1 &&
+               shell.cards[0] == UCAD_CARD_OSNAP && !drawing.modified,
+           "os runs osnap and opens the card");
+    submit_text(&shell, &view, &tune, &drawing, "osnap +qua");
+    expect(strcmp(shell.status, "Osnap end,mid,cen,qua") == 0 &&
+               shell.osnap_modes == (UCAD_OSNAP_END | UCAD_OSNAP_MID | UCAD_OSNAP_CEN | UCAD_OSNAP_QUA) &&
+               ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_QUA) &&
+               ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_MID),
+           "osnap +qua adds quadrant");
+    submit_text(&shell, &view, &tune, &drawing, "osnap -mid");
+    expect(strcmp(shell.status, "Osnap end,cen,qua") == 0 &&
+               !ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_MID) &&
+               ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_END) && shell.card_count == 1,
+           "osnap -mid updates the open card");
+    int kept_modes = shell.osnap_modes;
+    submit_text(&shell, &view, &tune, &drawing, "osnap end,+qua");
+    expect(strcmp(shell.status, "Unknown osnap mode: +qua") == 0 && shell.osnap_modes == kept_modes &&
+               shell.osnap_on,
+           "a signed name mixed with a mode is rejected");
+    submit_text(&shell, &view, &tune, &drawing, "osnap +foo");
+    expect(strcmp(shell.status, "Unknown osnap mode: +foo") == 0 && shell.osnap_modes == kept_modes,
+           "an unknown signed mode keeps the raw token");
+    shell.osnap_modes = UCAD_OSNAP_END;
+    shell.osnap_on = 1;
+    submit_text(&shell, &view, &tune, &drawing, "osnap -end");
+    expect(strcmp(shell.status, "Osnap off") == 0 && !shell.osnap_on && shell.osnap_modes == UCAD_OSNAP_END &&
+               !ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_END),
+           "the last mode turns object snap off and stays remembered");
+    submit_text(&shell, &view, &tune, &drawing, "osnap on");
+    expect(strcmp(shell.status, "Osnap end") == 0 && shell.osnap_on &&
+               ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_END),
+           "osnap on restores the remembered mode");
+    submit_text(&shell, &view, &tune, &drawing, "osnap off");
+    submit_text(&shell, &view, &tune, &drawing, "osnap -end");
+    expect(!shell.osnap_on && shell.osnap_modes == 0, "removing a mode while off clears the memory");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "geometric center rectangle");
+    shell.osnap_on = 1;
+    shell.osnap_modes = UCAD_OSNAP_GCE;
+    shell.grid_on = 0;
+    expect_snap(&drawing, &shell, 5.2, 2.1, 0, 0.0, 0.0, 1, UCAD_OSNAP_GCE, 0, 5.0, 2.0,
+                "geometric center of a closed rectangle");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "geometric center line");
+    expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, 0, 0, 0.2, 0.1, "a line has no geometric center");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 5.0), "geometric center circle");
+    expect_snap(&drawing, &shell, 0.2, 0.1, 0, 0.0, 0.0, 1, 0, 0, 0.2, 0.1, "a circle has no geometric center");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 5.0), "tangent circle");
+    shell.osnap_modes = UCAD_OSNAP_TAN;
+    double radius = 5.0;
+    double vx = 20.0;
+    double vy = 0.0;
+    double d2 = vx * vx + vy * vy;
+    double r2 = radius * radius;
+    double root = sqrt(d2 - r2);
+    double tx = (r2 * vx + radius * root * (-vy)) / d2;
+    double ty = (r2 * vy + radius * root * vx) / d2;
+    expect_snap(&drawing, &shell, 1.25, 4.84, 1, 20.0, 0.0, 1, UCAD_OSNAP_TAN, 0, tx, ty,
+                "tangent from an external point");
+    expect_snap(&drawing, &shell, 30.0, 0.2, 1, 1.0, 0.0, 1, 0, 0, 30.0, 0.2,
+                "a point inside a circle has no tangent");
+    expect_snap(&drawing, &shell, tx, ty + 0.1, 0, 0.0, 0.0, 1, 0, 0, tx, ty + 0.1,
+                "tangent needs a previous point");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 10.0, 10.0, 10.0), "parallel line");
+    shell.osnap_modes = UCAD_OSNAP_PAR;
+    shell.osnap_on = 1;
+    shell.osnap_par = 0;
+    ucad_osnap_track(&shell, &drawing, 10.0, 0.0, 0.0, 1, 5.0, 10.0);
+    expect(shell.osnap_par && near(fabs(shell.osnap_par_x), 1.0) && near(shell.osnap_par_y, 0.0),
+           "parallel acquires the line direction");
+    expect_snap(&drawing, &shell, 5.0, 0.2, 1, 0.0, 0.0, 1, UCAD_OSNAP_PAR, 0, 5.0, 0.0,
+                "parallel snaps onto the acquired direction");
+    shell.osnap_on = 0;
+    shell.grid_on = 1;
+    UcadLayout icon_layout;
+    ucad_layout_build(&icon_layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+    UcadOsnapIcon crossed;
+    expect(ucad_osnap_icon(&icon_layout, &view, &shell, 1.0f, 0, 0.0, 0.0, "test", 60.0, &crossed) &&
+               crossed.crossed,
+           "grid snap leaves the status mark crossed while object snap is off");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_view_init(&view, 16.0);
+    ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+    UcadFrame icon_frame;
+    memset(&icon_frame, 0, sizeof icon_frame);
+    UcadJobs *icon_jobs = ucad_jobs_create(0);
+    expect(icon_jobs != NULL, "osnap icon job pool");
+    if (icon_jobs) {
+        ucad_scene_build(&icon_frame, icon_jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test",
+                         &drawing);
+        UcadOsnapIcon icon;
+        expect(ucad_osnap_icon(&layout, &view, &shell, layout.scale, 0, 0.0, 0.0, "test", 60.0, &icon) &&
+                   !icon.crossed && icon.text_x < icon.ax && icon.ax < icon.suffix_x,
+               "the status triangle sits between the zoom percent and the backend");
+        expect(has_segment(&icon_frame, icon.ax, icon.ay, icon.bx, icon.by) &&
+                   has_segment(&icon_frame, icon.bx, icon.by, icon.cx, icon.cy) &&
+                   has_segment(&icon_frame, icon.cx, icon.cy, icon.ax, icon.ay),
+               "the status triangle is yellow");
+        int gray = 0;
+        for (int i = 0; i < icon_frame.line_count; i++) {
+            if (same_rgb(icon_frame.lines[i].color, 0xCCCCCC)) {
+                gray++;
+            }
+        }
+        expect(gray == 0, "one running mode clears the status X");
+        float hx = icon.x + icon.w * 0.5f;
+        float hy = icon.y + icon.h * 0.5f;
+        expect(ucad_status_osnap_click(&shell, &layout, &view, layout.scale, 0, 0.0, 0.0, "test", 60.0, hx, hy) &&
+                   shell.card_count == 1 && shell.cards[0] == UCAD_CARD_OSNAP,
+               "the status triangle opens Object Snaps");
+        expect(!ucad_status_osnap_click(&shell, &layout, &view, layout.scale, 0, 0.0, 0.0, "test", 60.0,
+                                        layout.status.x + 1.0f, layout.status.y + 1.0f) &&
+                   shell.card_count == 1,
+               "a click away from the triangle leaves the card");
+        ucad_layout_build(&layout, 1000.0f, 800.0f, 1.0f, 0,
+                          ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+        ucad_panel_reveal(&shell, &layout, &drawing);
+        ucad_frame_reset(&icon_frame);
+        ucad_scene_build(&icon_frame, icon_jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test",
+                         &drawing);
+        int on_tracks = 0;
+        for (int i = 0; i < icon_frame.rect_count; i++) {
+            if (same_rgb(icon_frame.rects[i].color, 0x3A3A3A) && icon_frame.rects[i].w > 4.0f) {
+                on_tracks++;
+            }
+        }
+        expect(on_tracks == 3, "endpoint, midpoint, and center switches start on");
+        submit_text(&shell, &view, &tune, &drawing, "osnap -mid");
+        expect(!ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_MID) &&
+                   ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_END) && shell.card_count == 1,
+               "the open card follows osnap -mid");
+        ucad_frame_reset(&icon_frame);
+        ucad_scene_build(&icon_frame, icon_jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test",
+                         &drawing);
+        on_tracks = 0;
+        for (int i = 0; i < icon_frame.rect_count; i++) {
+            if (same_rgb(icon_frame.rects[i].color, 0x3A3A3A) && icon_frame.rects[i].w > 4.0f) {
+                on_tracks++;
+            }
+        }
+        expect(on_tracks == 2, "the midpoint switch draws off after osnap -mid");
+        shell.osnap_on = 0;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        ucad_frame_reset(&icon_frame);
+        ucad_scene_build(&icon_frame, icon_jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test",
+                         &drawing);
+        expect(ucad_osnap_icon(&layout, &view, &shell, layout.scale, 0, 0.0, 0.0, "test", 60.0, &icon) &&
+                   icon.crossed && has_segment(&icon_frame, icon.bx, icon.ay, icon.cx, icon.by) &&
+                   has_segment(&icon_frame, icon.cx, icon.ay, icon.bx, icon.by),
+               "osnap off draws an X over the triangle");
+        ucad_frame_free(&icon_frame);
+        ucad_jobs_destroy(icon_jobs);
+    }
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    UcadLayout hit_layout;
+    ucad_shell_show_osnap(&shell);
+    ucad_layout_build(&hit_layout, 1000.0f, 800.0f, 1.0f, 0,
+                      ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    UcadPanelGeom geom;
+    ucad_panel_geometry(&shell, &hit_layout, &drawing, &geom);
+    UcadUnitsBoxes boxes;
+    ucad_osnap_boxes(1.0f, geom.ncard > 0 ? geom.cards[0].x : 0.0f, &boxes);
+    expect(geom.ncard == 1 && geom.cards[0].kind == UCAD_CARD_OSNAP, "the Object Snaps card is in the column");
+    expect(ucad_osnap_row_count() == 13 && ucad_osnap_row_kind(1) == UCAD_OSNAP_ROW_GRID,
+           "grid snap is the first switch");
+    expect(!ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_GRID) && near(shell.grid_spacing, 1.0),
+           "grid snap starts off");
+    float grid_y = geom.cards[0].y + boxes.pad + boxes.row_h + boxes.row_h * 0.5f;
+    UcadPanelHit grid_hit;
+    expect(ucad_panel_hit(&shell, &hit_layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, grid_y, &grid_hit) &&
+               grid_hit.action == UCAD_PANEL_OSNAP && grid_hit.part == UCAD_OSNAP_ROW_GRID,
+           "the grid snap label is part of the switch row");
+    ucad_osnap_click(&shell, &grid_hit);
+    expect(shell.grid_on && ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_GRID) && near(shell.grid_spacing, 1.0) &&
+               !drawing.modified,
+           "clicking grid snap turns the grid on");
+    submit_text(&shell, &view, &tune, &drawing, "snap 0.5");
+    expect(strcmp(shell.status, "Snap 0.5") == 0 && ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_GRID) &&
+               near(shell.grid_spacing, 0.5),
+           "snap spacing updates the open card");
+    submit_text(&shell, &view, &tune, &drawing, "snap off");
+    expect(strcmp(shell.status, "Snap off") == 0 && !ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_GRID) &&
+               near(shell.grid_spacing, 0.5) && shell.card_count == 1,
+           "snap off updates the open card and keeps the spacing");
+    float mid_y = geom.cards[0].y + boxes.pad + 3.0f * boxes.row_h + boxes.row_h * 0.5f;
+    UcadPanelHit row_hit;
+    expect(ucad_panel_hit(&shell, &hit_layout, &drawing, geom.cards[0].x + boxes.pad + 4.0f, mid_y, &row_hit) &&
+               row_hit.action == UCAD_PANEL_OSNAP && row_hit.part == UCAD_OSNAP_ROW_MID,
+           "the midpoint label is part of the switch row");
+    ucad_osnap_click(&shell, &row_hit);
+    expect(!ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_MID) &&
+               ucad_osnap_switch_on(&shell, UCAD_OSNAP_ROW_END) &&
+               (shell.osnap_modes & UCAD_OSNAP_MID) == 0,
+           "clicking the row removes midpoint");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "tan");
+    expect(strcmp(shell.status, "Tangent to") == 0 && shell.osnap_override == UCAD_OSNAP_TAN &&
+               shell.draw_mode == UCAD_DRAW_LINE && shell.card_count == 0,
+           "tan is a one-shot during line");
+    int line_modes = shell.osnap_modes;
+    submit_text(&shell, &view, &tune, &drawing, "osnap +foo");
+    expect(strcmp(shell.status, "Unknown osnap mode: +foo") == 0 && shell.draw_mode == UCAD_DRAW_LINE &&
+               shell.osnap_override == UCAD_OSNAP_TAN && shell.osnap_modes == line_modes && shell.card_count == 0,
+           "an unknown osnap during line keeps the command");
+    submit_text(&shell, &view, &tune, &drawing, "osnap +qua");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && shell.osnap_override == UCAD_OSNAP_TAN &&
+               strcmp(shell.status, "Tangent to") == 0 && (shell.osnap_modes & UCAD_OSNAP_QUA) &&
+               shell.card_count == 1 && shell.cards[0] == UCAD_CARD_OSNAP,
+           "osnap during line returns to the point prompt");
+    submit_text(&shell, &view, &tune, &drawing, "os");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && shell.osnap_override == UCAD_OSNAP_TAN &&
+               strcmp(shell.status, "Tangent to") == 0 && shell.card_count == 1,
+           "os during line stays on the point prompt");
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_shell_show_units(&shell);
+    ucad_shell_show_hatch(&shell);
+    ucad_shell_show_osnap(&shell);
+    expect(shell.card_count == 4, "a fifth card still waits");
+    int saw_osnap = 0;
+    for (int i = 0; i < shell.card_count; i++) {
+        if (shell.cards[i] == UCAD_CARD_OSNAP) {
+            saw_osnap = 1;
+        }
+    }
+    expect(!saw_osnap, "osnap does not replace a card that is already open");
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "gce") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list the new snap names");
     ucad_drawing_free(&drawing);
 }
 

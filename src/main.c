@@ -13,6 +13,34 @@ static int cursor_inside(const UcadLayout *layout, double x, double y)
            y < layout->viewport.y + layout->viewport.h;
 }
 
+/* A draw command, or a move, copy, mirror, or break point, can acquire parallel. */
+static int snap_point_pending(const UcadShell *shell, double *from_x, double *from_y, int *have_from)
+{
+    if (!shell || !from_x || !from_y || !have_from) {
+        return 0;
+    }
+    if (shell->draw_mode != UCAD_DRAW_NONE) {
+        *from_x = shell->draw_x;
+        *from_y = shell->draw_y;
+        *have_from = shell->draw_points > 0;
+        return 1;
+    }
+    int phase = shell->pick_phase;
+    int point = phase == UCAD_PICK_BREAK_FIRST || phase == UCAD_PICK_BREAK_SECOND ||
+                phase == UCAD_PICK_MOVE_BASE || phase == UCAD_PICK_MOVE_SECOND ||
+                phase == UCAD_PICK_MOVE_DISP || phase == UCAD_PICK_COPY_BASE ||
+                phase == UCAD_PICK_COPY_SECOND || phase == UCAD_PICK_COPY_DISP ||
+                phase == UCAD_PICK_MIRROR_FIRST || phase == UCAD_PICK_MIRROR_SECOND;
+    if (!point) {
+        return 0;
+    }
+    *from_x = shell->pick_x;
+    *from_y = shell->pick_y;
+    *have_from = phase == UCAD_PICK_BREAK_SECOND || phase == UCAD_PICK_MOVE_SECOND ||
+                 phase == UCAD_PICK_COPY_SECOND || phase == UCAD_PICK_MIRROR_SECOND;
+    return 1;
+}
+
 static float panel_px(const UcadShell *shell, const UcadDrawing *drawing, float width, float height,
                       float scale)
 {
@@ -58,7 +86,7 @@ static void select_tab(UcadShell *shell, UcadDocs *docs, int index)
         shell->pick_line = -1;
         shell->sel_down = 0;
         shell->sel_dragging = 0;
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->command_open = 0;
         shell->command_len = 0;
         shell->caret = 0;
@@ -68,7 +96,7 @@ static void select_tab(UcadShell *shell, UcadDocs *docs, int index)
     } else if (shell->draw_mode != UCAD_DRAW_NONE) {
         shell->draw_mode = UCAD_DRAW_NONE;
         shell->draw_points = 0;
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->command_open = 0;
         shell->command_len = 0;
         shell->caret = 0;
@@ -226,6 +254,7 @@ int main(int argc, char **argv)
                         bind_doc(&docs, &drawing, &view);
                     } else if (ucad_panel_hit(&shell, &layout, drawing, px, py, &panel_hit)) {
                         if (panel_hit.action != UCAD_PANEL_UNITS && panel_hit.action != UCAD_PANEL_SETTINGS &&
+                            panel_hit.action != UCAD_PANEL_OSNAP &&
                             (shell.units_menu || shell.units_edit)) {
                             UcadPanelHit dismiss;
                             memset(&dismiss, 0, sizeof dismiss);
@@ -235,6 +264,7 @@ int main(int argc, char **argv)
                             ucad_units_click(&shell, drawing, &dismiss);
                         }
                         if (panel_hit.action != UCAD_PANEL_HATCH && panel_hit.action != UCAD_PANEL_SETTINGS &&
+                            panel_hit.action != UCAD_PANEL_OSNAP &&
                             (shell.hatch_menu || shell.hatch_edit)) {
                             UcadPanelHit dismiss;
                             memset(&dismiss, 0, sizeof dismiss);
@@ -262,6 +292,8 @@ int main(int argc, char **argv)
                             ucad_hatch_click(&shell, drawing, &panel_hit);
                         } else if (panel_hit.action == UCAD_PANEL_SETTINGS) {
                             ucad_settings_click(&shell, &panel_hit);
+                        } else if (panel_hit.action == UCAD_PANEL_OSNAP) {
+                            ucad_osnap_click(&shell, &panel_hit);
                         }
                     } else if (shell.palette_on || shell.layer_edit || shell.units_menu || shell.units_edit ||
                                shell.hatch_menu || shell.hatch_edit) {
@@ -301,6 +333,8 @@ int main(int argc, char **argv)
                         ucad_view_screen_to_world(view, layout.viewport, cursor_x, cursor_y, &world_x,
                                                   &world_y);
                         UcadSnap snap;
+                        ucad_osnap_track(&shell, drawing, view->pixels_per_unit, shell.draw_x, shell.draw_y,
+                                         shell.draw_points > 0, world_x, world_y);
                         ucad_snap_resolve(drawing, &shell, view->pixels_per_unit, shell.draw_x,
                                           shell.draw_y, shell.draw_points > 0, world_x, world_y, &snap);
                         if (snap.use) {
@@ -329,17 +363,21 @@ int main(int argc, char **argv)
                             ucad_shell_select_press(&shell, drawing, cursor_x, cursor_y);
                         }
                     } else {
-                        int activity = ucad_shell_activity_at(&layout, px, py);
-                        if (activity >= 0) {
-                            shell.activity = activity;
-                            if (shell.draw_mode == UCAD_DRAW_NONE) {
-                                const char *names[] = {"Drawings", "Layers", "Global settings"};
-                                if (activity == 1) {
-                                    ucad_shell_show_layers(&shell, drawing);
-                                } else if (activity == 2) {
-                                    ucad_shell_show_settings(&shell);
+                        int click_inside = cursor_inside(&layout, cursor_x, cursor_y);
+                        if (!ucad_status_osnap_click(&shell, &layout, view, scale, click_inside, 0.0, 0.0,
+                                                     info.backend, fps, px, py)) {
+                            int activity = ucad_shell_activity_at(&layout, px, py);
+                            if (activity >= 0) {
+                                shell.activity = activity;
+                                if (shell.draw_mode == UCAD_DRAW_NONE) {
+                                    const char *names[] = {"Drawings", "Layers", "Global settings"};
+                                    if (activity == 1) {
+                                        ucad_shell_show_layers(&shell, drawing);
+                                    } else if (activity == 2) {
+                                        ucad_shell_show_settings(&shell);
+                                    }
+                                    snprintf(shell.status, sizeof shell.status, "%s", names[activity]);
                                 }
-                                snprintf(shell.status, sizeof shell.status, "%s", names[activity]);
                             }
                         }
                     }
@@ -448,6 +486,13 @@ int main(int argc, char **argv)
         double world_y = 0.0;
         if (inside) {
             ucad_view_screen_to_world(view, layout.viewport, cursor_x, cursor_y, &world_x, &world_y);
+            double from_x = 0.0;
+            double from_y = 0.0;
+            int have_from = 0;
+            if (snap_point_pending(&shell, &from_x, &from_y, &have_from)) {
+                ucad_osnap_track(&shell, drawing, view->pixels_per_unit, from_x, from_y, have_from, world_x,
+                                 world_y);
+            }
         }
         ucad_frame_reset(&frame);
         ucad_scene_build(&frame, jobs, view, &layout, &shell, &tune, world_x, world_y, inside, fps,

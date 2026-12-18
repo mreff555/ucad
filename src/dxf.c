@@ -12867,6 +12867,7 @@ static void emit_hatch(Walk *walk, const UcadEntity *entity, UcadColor color)
 static void snap_geometry(Walk *walk, const UcadEntity *entity);
 static void snap_consider(struct SnapIn *in, double x, double y, int mode);
 static void snap_local_segment(struct SnapIn *in, Xform xf, double x0, double y0, double x1, double y1);
+static void snap_mark_dir(struct SnapIn *in, int on);
 
 static const UcadMlineStyle *find_mstyle(const UcadDrawing *drawing, const char *name)
 {
@@ -13258,7 +13259,9 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         map_ocs(entity, entity->x, entity->y, entity->z, &ax, &ay);
         map_ocs(entity, entity->x2, entity->y2, entity->z2, &bx, &by);
         if (walk->snap) {
+            snap_mark_dir(walk->snap, 1);
             snap_local_segment(walk->snap, walk->xf, ax, ay, bx, by);
+            snap_mark_dir(walk->snap, 0);
         } else {
             stroke(walk, ax, ay, bx, by, color);
             emit_line_label(walk, entity, color);
@@ -13444,7 +13447,22 @@ struct SnapIn {
     double best_x, best_y;
     double sx0[SNAP_SEGS], sy0[SNAP_SEGS], sx1[SNAP_SEGS], sy1[SNAP_SEGS], sd2[SNAP_SEGS];
     int nseg;
+    /* Parallel acquisition. want_dir records the closest analytic segment.
+       dir_ok limits that to lines, rays, xlines, and straight polyline edges. */
+    int want_dir;
+    int dir_ok;
+    int got_dir;
+    double dir_d2;
+    double dir_x, dir_y;
 };
+
+static void snap_mark_dir(struct SnapIn *in, int on)
+{
+    if (!in) {
+        return;
+    }
+    in->dir_ok = on ? in->want_dir : 0;
+}
 
 static int mode_rank(int mode)
 {
@@ -13455,18 +13473,24 @@ static int mode_rank(int mode)
         return 1;
     case UCAD_OSNAP_CEN:
         return 2;
-    case UCAD_OSNAP_NOD:
+    case UCAD_OSNAP_GCE:
         return 3;
-    case UCAD_OSNAP_QUA:
+    case UCAD_OSNAP_NOD:
         return 4;
-    case UCAD_OSNAP_INT:
+    case UCAD_OSNAP_QUA:
         return 5;
-    case UCAD_OSNAP_PER:
+    case UCAD_OSNAP_INT:
         return 6;
-    case UCAD_OSNAP_NEA:
+    case UCAD_OSNAP_PER:
         return 7;
-    default:
+    case UCAD_OSNAP_TAN:
         return 8;
+    case UCAD_OSNAP_PAR:
+        return 9;
+    case UCAD_OSNAP_NEA:
+        return 10;
+    default:
+        return 11;
     }
 }
 
@@ -13573,12 +13597,71 @@ static void snap_keep_seg(struct SnapIn *in, double x0, double y0, double x1, do
     in->sd2[slot] = d2;
 }
 
+static void snap_keep_dir(struct SnapIn *in, double x0, double y0, double x1, double y1)
+{
+    if (!in || !in->want_dir || !in->dir_ok) {
+        return;
+    }
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len = hypot(dx, dy);
+    if (!(len > 1.0e-12)) {
+        return;
+    }
+    double qx = 0.0;
+    double qy = 0.0;
+    double d2 = seg_project(in->x, in->y, x0, y0, x1, y1, &qx, &qy);
+    if (d2 > in->aper2) {
+        return;
+    }
+    if (in->got_dir && d2 >= in->dir_d2) {
+        return;
+    }
+    in->got_dir = 1;
+    in->dir_d2 = d2;
+    in->dir_x = dx / len;
+    in->dir_y = dy / len;
+}
+
+static void snap_keep_dir_ray(struct SnapIn *in, double ox, double oy, double dx, double dy, int ray)
+{
+    if (!in || !in->want_dir) {
+        return;
+    }
+    double len = hypot(dx, dy);
+    if (!(len > 1.0e-12)) {
+        return;
+    }
+    dx /= len;
+    dy /= len;
+    double t = (in->x - ox) * dx + (in->y - oy) * dy;
+    if (ray && t < 0.0) {
+        t = 0.0;
+    }
+    double qx = ox + t * dx;
+    double qy = oy + t * dy;
+    double ex = in->x - qx;
+    double ey = in->y - qy;
+    double d2 = ex * ex + ey * ey;
+    if (d2 > in->aper2) {
+        return;
+    }
+    if (in->got_dir && d2 >= in->dir_d2) {
+        return;
+    }
+    in->got_dir = 1;
+    in->dir_d2 = d2;
+    in->dir_x = dx;
+    in->dir_y = dy;
+}
+
 static void snap_world_segment(struct SnapIn *in, double x0, double y0, double x1, double y1, int analytic)
 {
     if (!box_hits(in, x0, y0, x1, y1)) {
         return;
     }
     if (analytic) {
+        snap_keep_dir(in, x0, y0, x1, y1);
         snap_consider(in, x0, y0, UCAD_OSNAP_END);
         snap_consider(in, x1, y1, UCAD_OSNAP_END);
         snap_consider(in, (x0 + x1) * 0.5, (y0 + y1) * 0.5, UCAD_OSNAP_MID);
@@ -13673,6 +13756,107 @@ static void curve_point(double cx, double cy, double mx, double my, double nx, d
 {
     *x = cx + mx * cos(t) + nx * sin(t);
     *y = cy + my * cos(t) + ny * sin(t);
+}
+
+static int point_inside_ellipse(double cx, double cy, double mx, double my, double nx, double ny, double px,
+                               double py)
+{
+    double det = mx * ny - nx * my;
+    if (fabs(det) < 1.0e-18) {
+        return 1;
+    }
+    double vx = px - cx;
+    double vy = py - cy;
+    double a = (vx * ny - nx * vy) / det;
+    double b = (mx * vy - vx * my) / det;
+    return a * a + b * b <= 1.0 + 1.0e-8;
+}
+
+static double tangent_cross(double cx, double cy, double mx, double my, double nx, double ny, double px, double py,
+                            double t)
+{
+    double c = cos(t);
+    double s = sin(t);
+    double x = cx + mx * c + nx * s;
+    double y = cy + my * c + ny * s;
+    double tx = -mx * s + nx * c;
+    double ty = -my * s + ny * c;
+    return (x - px) * ty - (y - py) * tx;
+}
+
+static void snap_tangent_circle(struct SnapIn *in, Xform xf, Xform inv, double cx, double cy, double radius, double t0,
+                                double t1, int full)
+{
+    double lx = 0.0;
+    double ly = 0.0;
+    xform_apply(inv, in->from_x, in->from_y, &lx, &ly);
+    double vx = lx - cx;
+    double vy = ly - cy;
+    double d2 = vx * vx + vy * vy;
+    double r2 = radius * radius;
+    if (!(d2 > r2 + 1.0e-9)) {
+        return;
+    }
+    double root = sqrt(d2 - r2);
+    for (int sign = -1; sign <= 1; sign += 2) {
+        double tx = cx + (r2 * vx + (double)sign * radius * root * (-vy)) / d2;
+        double ty = cy + (r2 * vy + (double)sign * radius * root * vx) / d2;
+        double ang = atan2(ty - cy, tx - cx);
+        if (!full && !angle_on_arc(t0, t1, ang)) {
+            continue;
+        }
+        double wx = 0.0;
+        double wy = 0.0;
+        xform_apply(xf, tx, ty, &wx, &wy);
+        snap_consider(in, wx, wy, UCAD_OSNAP_TAN);
+    }
+}
+
+static void snap_tangent_ellipse(struct SnapIn *in, Xform xf, Xform inv, double cx, double cy, double mx, double my,
+                                 double nx, double ny, double t0, double t1)
+{
+    double px = 0.0;
+    double py = 0.0;
+    xform_apply(inv, in->from_x, in->from_y, &px, &py);
+    if (point_inside_ellipse(cx, cy, mx, my, nx, ny, px, py)) {
+        return;
+    }
+    int n = 48;
+    double sweep = t1 - t0;
+    double prev_t = t0;
+    double prev_f = tangent_cross(cx, cy, mx, my, nx, ny, px, py, t0);
+    for (int i = 1; i <= n; i++) {
+        double t = t0 + sweep * ((double)i / (double)n);
+        double f = tangent_cross(cx, cy, mx, my, nx, ny, px, py, t);
+        if (prev_f * f <= 0.0) {
+            double lo = prev_t;
+            double hi = t;
+            double flo = prev_f;
+            for (int k = 0; k < 24; k++) {
+                double mid = 0.5 * (lo + hi);
+                double fm = tangent_cross(cx, cy, mx, my, nx, ny, px, py, mid);
+                if (flo * fm <= 0.0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    flo = fm;
+                }
+            }
+            double root = 0.5 * (lo + hi);
+            double c = cos(root);
+            double s = sin(root);
+            double lx = cx + mx * c + nx * s;
+            double ly = cy + my * c + ny * s;
+            if (hypot(lx - px, ly - py) > 1.0e-8) {
+                double wx = 0.0;
+                double wy = 0.0;
+                xform_apply(xf, lx, ly, &wx, &wy);
+                snap_consider(in, wx, wy, UCAD_OSNAP_TAN);
+            }
+        }
+        prev_t = t;
+        prev_f = f;
+    }
 }
 
 static void snap_curve(struct SnapIn *in, Xform xf, double cx, double cy, double mx, double my, double nx, double ny,
@@ -13809,6 +13993,13 @@ static void snap_curve(struct SnapIn *in, Xform xf, double cx, double cy, double
         xform_apply(xf, lx, ly, &wx, &wy);
         snap_consider(in, wx, wy, UCAD_OSNAP_NEA);
     }
+    if (in->have_from && (in->modes & UCAD_OSNAP_TAN) && inverted) {
+        if (circle && conformal && radius > 1.0e-12) {
+            snap_tangent_circle(in, xf, inv, cx, cy, radius, t0, t1, full);
+        } else if (radius > 1.0e-12 || minor > 1.0e-12) {
+            snap_tangent_ellipse(in, xf, inv, cx, cy, mx, my, nx, ny, t0, t1);
+        }
+    }
     if (in->modes & UCAD_OSNAP_INT) {
         int n = 24;
         double prev_x = 0.0;
@@ -13828,6 +14019,133 @@ static void snap_curve(struct SnapIn *in, Xform xf, double cx, double cy, double
             prev_y = py;
         }
     }
+}
+
+struct GceAcc {
+    int started;
+    double x0, y0, px, py;
+    double area2, cx, cy;
+};
+
+static void gce_emit(struct GceAcc *acc, double x, double y)
+{
+    if (!acc || !isfinite(x) || !isfinite(y)) {
+        return;
+    }
+    if (!acc->started) {
+        acc->started = 1;
+        acc->x0 = x;
+        acc->y0 = y;
+        acc->px = x;
+        acc->py = y;
+        return;
+    }
+    double cross = acc->px * y - x * acc->py;
+    acc->area2 += cross;
+    acc->cx += (acc->px + x) * cross;
+    acc->cy += (acc->py + y) * cross;
+    acc->px = x;
+    acc->py = y;
+}
+
+static void gce_edge(struct GceAcc *acc, Xform xf, double ax, double ay, double bx, double by, double bulge)
+{
+    double ccx = 0.0;
+    double ccy = 0.0;
+    double radius = 0.0;
+    double a0 = 0.0;
+    double a1 = 0.0;
+    if (bulge_info(ax, ay, bx, by, bulge, &ccx, &ccy, &radius, &a0, &a1)) {
+        int n = 24;
+        double sweep = a1 - a0;
+        for (int i = 1; i <= n; i++) {
+            double t = a0 + sweep * ((double)i / (double)n);
+            double lx = ccx + radius * cos(t);
+            double ly = ccy + radius * sin(t);
+            double wx = 0.0;
+            double wy = 0.0;
+            xform_apply(xf, lx, ly, &wx, &wy);
+            gce_emit(acc, wx, wy);
+        }
+        return;
+    }
+    double wx = 0.0;
+    double wy = 0.0;
+    xform_apply(xf, bx, by, &wx, &wy);
+    gce_emit(acc, wx, wy);
+}
+
+static void snap_poly_gce(struct SnapIn *in, const UcadDrawing *drawing, const UcadEntity *entity, Xform xf,
+                          int uniform, double det)
+{
+    if (!in || !drawing || !entity || !(in->modes & UCAD_OSNAP_GCE)) {
+        return;
+    }
+    if ((entity->flags & UCAD_POLY_CLOSED) == 0 || entity->nvert < 3 || !poly_span_ok(drawing, entity)) {
+        return;
+    }
+    struct GceAcc acc;
+    memset(&acc, 0, sizeof acc);
+    int kept = 0;
+    int first = -1;
+    int prev = -1;
+    for (int i = 0; i < entity->nvert; i++) {
+        const UcadVertex *vert = &drawing->verts[entity->vert0 + i];
+        if (!poly_kept(entity, vert)) {
+            continue;
+        }
+        double x = vert->x;
+        double y = vert->y;
+        if (!uniform) {
+            map_ocs(entity, vert->x, vert->y, vert->z, &x, &y);
+        }
+        if (first < 0) {
+            double wx = 0.0;
+            double wy = 0.0;
+            xform_apply(xf, x, y, &wx, &wy);
+            gce_emit(&acc, wx, wy);
+            first = i;
+        }
+        if (prev >= 0) {
+            const UcadVertex *a = &drawing->verts[entity->vert0 + prev];
+            double ax = a->x;
+            double ay = a->y;
+            double bulge = a->bulge;
+            if (!uniform) {
+                map_ocs(entity, a->x, a->y, a->z, &ax, &ay);
+                if (det < 0.0) {
+                    bulge = -bulge;
+                }
+            }
+            gce_edge(&acc, xf, ax, ay, x, y, bulge);
+        }
+        prev = i;
+        kept++;
+    }
+    if (kept < 3 || first < 0 || prev == first) {
+        return;
+    }
+    {
+        const UcadVertex *a = &drawing->verts[entity->vert0 + prev];
+        const UcadVertex *b = &drawing->verts[entity->vert0 + first];
+        double ax = a->x;
+        double ay = a->y;
+        double bx = b->x;
+        double by = b->y;
+        double bulge = a->bulge;
+        if (!uniform) {
+            map_ocs(entity, a->x, a->y, a->z, &ax, &ay);
+            map_ocs(entity, b->x, b->y, b->z, &bx, &by);
+            if (det < 0.0) {
+                bulge = -bulge;
+            }
+        }
+        gce_edge(&acc, xf, ax, ay, bx, by, bulge);
+    }
+    if (fabs(acc.area2) < 1.0e-12) {
+        return;
+    }
+    snap_consider(in, acc.cx / (3.0 * acc.area2), acc.cy / (3.0 * acc.area2), UCAD_OSNAP_GCE);
 }
 
 static void snap_geometry(Walk *walk, const UcadEntity *entity)
@@ -13944,7 +14262,9 @@ static void snap_geometry(Walk *walk, const UcadEntity *entity)
                 if (bulge_info(ax, ay, bx, by, bulge, &ccx, &ccy, &radius, &a0, &a1)) {
                     snap_curve(in, xf, ccx, ccy, radius, 0.0, 0.0, radius, a0, a1);
                 } else {
+                    in->dir_ok = in->want_dir;
                     snap_local_segment(in, xf, ax, ay, bx, by);
+                    in->dir_ok = 0;
                 }
             }
             prev = i;
@@ -13973,9 +14293,12 @@ static void snap_geometry(Walk *walk, const UcadEntity *entity)
             if (bulge_info(ax, ay, bx, by, bulge, &ccx, &ccy, &radius, &a0, &a1)) {
                 snap_curve(in, xf, ccx, ccy, radius, 0.0, 0.0, radius, a0, a1);
             } else {
+                in->dir_ok = in->want_dir;
                 snap_local_segment(in, xf, ax, ay, bx, by);
+                in->dir_ok = 0;
             }
         }
+        snap_poly_gce(in, drawing, entity, xf, uniform, det);
         return;
     }
     if (entity->kind == UCAD_ENT_TEXT) {
@@ -14246,6 +14569,7 @@ static void snap_geometry(Walk *walk, const UcadEntity *entity)
         }
         dirx /= len;
         diry /= len;
+        snap_keep_dir_ray(in, wx, wy, dirx, diry, ray);
         double t = (in->x - wx) * dirx + (in->y - wy) * diry;
         if (ray && t < 0.0) {
             t = 0.0;
@@ -14347,6 +14671,17 @@ void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, doubl
         walk.snap = &in;
         walk_model(&walk);
         snap_intersections(&in);
+        if ((modes & UCAD_OSNAP_PAR) && shell->osnap_par && have_from) {
+            double dx = shell->osnap_par_x;
+            double dy = shell->osnap_par_y;
+            double len = hypot(dx, dy);
+            if (len > 1.0e-12) {
+                dx /= len;
+                dy /= len;
+                double t = (x - from_x) * dx + (y - from_y) * dy;
+                snap_consider(&in, from_x + t * dx, from_y + t * dy, UCAD_OSNAP_PAR);
+            }
+        }
         if (in.best_mode) {
             out->use = 1;
             out->marker = in.best_mode;
@@ -14360,6 +14695,59 @@ void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, doubl
         return;
     }
     snap_grid(shell, x, y, out);
+}
+
+static int osnap_active_modes(const UcadShell *shell)
+{
+    if (!shell) {
+        return 0;
+    }
+    if (shell->osnap_override == UCAD_OSNAP_NONE) {
+        return 0;
+    }
+    if (shell->osnap_override > 0) {
+        return shell->osnap_override;
+    }
+    if (shell->osnap_on) {
+        return shell->osnap_modes;
+    }
+    return 0;
+}
+
+void ucad_osnap_track(UcadShell *shell, const UcadDrawing *drawing, double pixels_per_unit, double from_x,
+                      double from_y, int have_from, double x, double y)
+{
+    (void)from_x;
+    (void)from_y;
+    (void)have_from;
+    if (!shell) {
+        return;
+    }
+    int modes = osnap_active_modes(shell);
+    if (!(modes & UCAD_OSNAP_PAR) || !drawing || !(pixels_per_unit > 0.0) || !isfinite(x) || !isfinite(y)) {
+        if (!(modes & UCAD_OSNAP_PAR)) {
+            shell->osnap_par = 0;
+        }
+        return;
+    }
+    struct SnapIn in;
+    memset(&in, 0, sizeof in);
+    in.x = x;
+    in.y = y;
+    double aper = (double)SNAP_APERTURE_PX / pixels_per_unit;
+    in.aper2 = aper * aper;
+    in.modes = UCAD_OSNAP_PAR;
+    in.want_dir = 1;
+    in.dir_d2 = 1.0e300;
+    Walk walk;
+    walk_init(&walk, drawing);
+    walk.snap = &in;
+    walk_model(&walk);
+    if (in.got_dir) {
+        shell->osnap_par = 1;
+        shell->osnap_par_x = in.dir_x;
+        shell->osnap_par_y = in.dir_y;
+    }
 }
 
 int ucad_drawing_bounds(const UcadDrawing *drawing, double *min_x, double *min_y, double *max_x,

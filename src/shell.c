@@ -733,6 +733,14 @@ static float panel_content_width(const UcadShell *shell, const UcadDrawing *draw
                 }
                 continue;
             }
+            if (shell->cards[i] == UCAD_CARD_OSNAP) {
+                UcadUnitsBoxes boxes;
+                ucad_osnap_boxes(scale, 0.0f, &boxes);
+                if (boxes.width > widest) {
+                    widest = boxes.width;
+                }
+                continue;
+            }
             if (shell->cards[i] != UCAD_CARD_STYLE) {
                 continue;
             }
@@ -821,6 +829,12 @@ static int card_rows(const UcadShell *shell, const UcadDrawing *drawing, int kin
         memset(rows, 0, sizeof *rows);
         rows->weight_row = -1;
         rows->count = ucad_settings_row_count(shell ? shell->settings_open : 0);
+        return rows->count;
+    }
+    if (kind == UCAD_CARD_OSNAP) {
+        memset(rows, 0, sizeof *rows);
+        rows->weight_row = -1;
+        rows->count = ucad_osnap_row_count();
         return rows->count;
     }
     if (kind == UCAD_CARD_LAYERS) {
@@ -1632,6 +1646,28 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
                                 hit->part = kind;
                                 hit->value = ucad_slider_value_at(&slider, x);
                             }
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
+        if (card->kind == UCAD_CARD_OSNAP && shell) {
+            float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
+            UcadUnitsBoxes boxes;
+            ucad_osnap_boxes(scale, card->x, &boxes);
+            if (boxes.row_h > 0.0f && y >= card->y + boxes.pad && x >= card->x && x < card->x + card->w) {
+                int index = (int)((y - (card->y + boxes.pad)) / boxes.row_h);
+                int count = ucad_osnap_row_count();
+                if (index >= 0 && index < count) {
+                    float ry = card->y + boxes.pad + (float)index * boxes.row_h;
+                    if (ry + boxes.row_h > view_top && ry < view_bot) {
+                        int kind = ucad_osnap_row_kind(index);
+                        hit->action = UCAD_PANEL_OSNAP;
+                        hit->card = i;
+                        hit->row = index;
+                        if (kind != 0) {
+                            hit->part = kind;
                         }
                         return 1;
                     }
@@ -3126,11 +3162,12 @@ static void format_osnap(const UcadShell *shell, char *out, size_t out_n)
         snprintf(out, out_n, "off");
         return;
     }
-    static const int bits[] = {UCAD_OSNAP_END, UCAD_OSNAP_MID, UCAD_OSNAP_CEN, UCAD_OSNAP_NOD,
-                               UCAD_OSNAP_QUA, UCAD_OSNAP_INT, UCAD_OSNAP_PER, UCAD_OSNAP_NEA};
-    static const char *names[] = {"end", "mid", "cen", "nod", "qua", "int", "per", "nea"};
+    static const int bits[] = {UCAD_OSNAP_END, UCAD_OSNAP_MID, UCAD_OSNAP_CEN, UCAD_OSNAP_GCE,
+                               UCAD_OSNAP_NOD, UCAD_OSNAP_QUA, UCAD_OSNAP_INT, UCAD_OSNAP_PER,
+                               UCAD_OSNAP_TAN, UCAD_OSNAP_PAR, UCAD_OSNAP_NEA};
+    static const char *names[] = {"end", "mid", "cen", "gce", "nod", "qua", "int", "per", "tan", "par", "nea"};
     int first = 1;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 11; i++) {
         if (!(shell->osnap_modes & bits[i])) {
             continue;
         }
@@ -3425,7 +3462,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
             shell->pick_line = -1;
             shell->sel_down = 0;
             shell->sel_dragging = 0;
-            shell->osnap_override = 0;
+            ucad_osnap_drop_point(shell);
             shell->history_browse = -1;
             snprintf(shell->status, sizeof shell->status, "*Cancel*");
             return UCAD_SHELL_HANDLED;
@@ -3458,7 +3495,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         shell->command[0] = 0;
         shell->draw_mode = UCAD_DRAW_NONE;
         shell->draw_points = 0;
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->history_browse = -1;
         snprintf(shell->status, sizeof shell->status, "%s", cancel ? "*Cancel*" : "Ready");
         return UCAD_SHELL_HANDLED;
@@ -3677,7 +3714,7 @@ static void begin_draw(UcadShell *shell, const UcadDrawing *drawing, int mode)
     shell->draw_mode = mode;
     shell->draw_points = 0;
     shell->circle_kind = UCAD_CIRCLE_CENTER;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     shell->draw_anchor = drawing->ent_count;
     shell->saved_have_last = shell->have_last;
     shell->saved_last_x = shell->last_x;
@@ -3697,7 +3734,7 @@ static void end_draw(UcadShell *shell, const char *status)
 {
     shell->draw_mode = UCAD_DRAW_NONE;
     shell->draw_points = 0;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     shell->command_open = 0;
     shell->command_len = 0;
     shell->caret = 0;
@@ -3724,6 +3761,12 @@ static const char *osnap_prompt(int mode)
         return "Perpendicular to";
     case UCAD_OSNAP_NEA:
         return "Nearest to";
+    case UCAD_OSNAP_GCE:
+        return "Geometric center of";
+    case UCAD_OSNAP_TAN:
+        return "Tangent to";
+    case UCAD_OSNAP_PAR:
+        return "Parallel to";
     default:
         return NULL;
     }
@@ -3754,6 +3797,15 @@ static int osnap_keyword(const char *token)
     }
     if (same_word(token, "nea") || same_word(token, "nearest")) {
         return UCAD_OSNAP_NEA;
+    }
+    if (same_word(token, "gce") || same_word(token, "geometric")) {
+        return UCAD_OSNAP_GCE;
+    }
+    if (same_word(token, "tan") || same_word(token, "tangent")) {
+        return UCAD_OSNAP_TAN;
+    }
+    if (same_word(token, "par") || same_word(token, "parallel")) {
+        return UCAD_OSNAP_PAR;
     }
     if (same_word(token, "non") || same_word(token, "none")) {
         return UCAD_OSNAP_NONE;
@@ -4147,7 +4199,7 @@ static int handle_draw_token(UcadShell *shell, UcadDrawing *drawing, const char 
         reopen_draw(shell, "Point or option keyword required.");
         return 0;
     }
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
         return accept_circle_point(shell, drawing, x, y, 0.0);
     }
@@ -4188,8 +4240,171 @@ static void finish_blank_draw(UcadShell *shell, UcadDrawing *drawing)
     end_draw(shell, "Ready");
 }
 
+static void settle_parallel(UcadShell *shell)
+{
+    int modes = 0;
+    if (shell->osnap_override == UCAD_OSNAP_NONE) {
+        modes = 0;
+    } else if (shell->osnap_override > 0) {
+        modes = shell->osnap_override;
+    } else if (shell->osnap_on) {
+        modes = shell->osnap_modes;
+    }
+    if ((modes & UCAD_OSNAP_PAR) == 0) {
+        shell->osnap_par = 0;
+    }
+}
+
+/* 1 when the modes changed or the command only reported them. 0 on an unknown name. */
+static int apply_osnap_args(UcadShell *shell, int argc, char **argv)
+{
+    if (argc <= 1) {
+        return 1;
+    }
+    int turn = -1;
+    int clear = 0;
+    int saw_mode = 0;
+    int saw_signed = 0;
+    int replace = 0;
+    int op_sign[64];
+    int op_bit[64];
+    int nops = 0;
+    char signed_text[32];
+    signed_text[0] = 0;
+    for (int i = 1; i < argc; i++) {
+        char token[64];
+        snprintf(token, sizeof token, "%s", argv[i]);
+        char *cursor = token;
+        while (*cursor) {
+            char part[32];
+            int n = 0;
+            while (*cursor && *cursor != ',' && n + 1 < (int)sizeof part) {
+                part[n++] = (char)tolower((unsigned char)*cursor);
+                cursor++;
+            }
+            part[n] = 0;
+            if (*cursor == ',') {
+                cursor++;
+            }
+            if (!part[0]) {
+                continue;
+            }
+            if (strcmp(part, "on") == 0) {
+                turn = 1;
+                continue;
+            }
+            if (strcmp(part, "off") == 0) {
+                turn = 0;
+                continue;
+            }
+            if (strcmp(part, "none") == 0 || strcmp(part, "non") == 0) {
+                clear = 1;
+                continue;
+            }
+            int sign = 0;
+            const char *name = part;
+            if (part[0] == '+' || part[0] == '-') {
+                sign = part[0] == '+' ? 1 : -1;
+                name = part + 1;
+            }
+            int bit = osnap_keyword(name);
+            if (!bit || bit == UCAD_OSNAP_NONE) {
+                snprintf(shell->status, sizeof shell->status, "Unknown osnap mode: %s", part);
+                return 0;
+            }
+            if (sign) {
+                saw_signed = 1;
+                if (!signed_text[0]) {
+                    snprintf(signed_text, sizeof signed_text, "%s", part);
+                }
+                if (nops < 64) {
+                    op_sign[nops] = sign;
+                    op_bit[nops] = bit;
+                    nops++;
+                }
+            } else {
+                saw_mode = 1;
+                replace |= bit;
+            }
+        }
+    }
+    if (saw_mode && saw_signed) {
+        snprintf(shell->status, sizeof shell->status, "Unknown osnap mode: %s", signed_text);
+        return 0;
+    }
+    if (saw_mode) {
+        shell->osnap_modes = replace;
+        shell->osnap_on = turn == 0 ? 0 : 1;
+    } else if (saw_signed) {
+        for (int i = 0; i < nops; i++) {
+            if (op_sign[i] > 0) {
+                ucad_osnap_add(shell, op_bit[i]);
+            } else {
+                ucad_osnap_remove(shell, op_bit[i]);
+            }
+        }
+    } else if (clear) {
+        shell->osnap_modes = 0;
+        shell->osnap_on = 0;
+    } else if (turn == 0) {
+        shell->osnap_on = 0;
+    } else if (turn == 1) {
+        shell->osnap_on = 1;
+    }
+    settle_parallel(shell);
+    return 1;
+}
+
+static void report_osnap(UcadShell *shell)
+{
+    char value[80];
+    format_osnap(shell, value, sizeof value);
+    snprintf(shell->status, sizeof shell->status, "Osnap %s", value);
+}
+
+static int line_is_osnap(const char *text)
+{
+    char word[64];
+    const char *next = NULL;
+    int took = take_token(text ? text : "", word, sizeof word, &next);
+    return took == 1 && (same_word(word, "osnap") || same_word(word, "os"));
+}
+
+/* 1 when this line was an osnap command. The caller keeps the current prompt. */
+static int feed_osnap_line(UcadShell *shell, const char *text)
+{
+    char buffer[512];
+    snprintf(buffer, sizeof buffer, "%s", text ? text : "");
+    char *argv[8];
+    int argc = tokenize(buffer, argv, 8);
+    if (argc <= 0) {
+        return 0;
+    }
+    for (char *p = argv[0]; *p; p++) {
+        *p = (char)tolower((unsigned char)*p);
+    }
+    if (strcmp(argv[0], "osnap") != 0 && strcmp(argv[0], "os") != 0) {
+        return 0;
+    }
+    if (!apply_osnap_args(shell, argc, argv)) {
+        return 0;
+    }
+    ucad_shell_show_osnap(shell);
+    report_osnap(shell);
+    return 1;
+}
+
 static void feed_draw(UcadShell *shell, UcadDrawing *drawing, const char *text)
 {
+    if (line_is_osnap(text)) {
+        int ok = feed_osnap_line(shell, text);
+        char kept[320];
+        snprintf(kept, sizeof kept, "%s", shell->status);
+        if (shell->draw_mode != UCAD_DRAW_NONE) {
+            reopen_draw(shell, ok ? draw_prompt(shell) : kept);
+        }
+        return;
+    }
     char token[256];
     const char *cursor = text ? text : "";
     int any = 0;
@@ -4233,7 +4448,7 @@ void ucad_shell_pick(UcadShell *shell, UcadDrawing *drawing, double x, double y,
         reopen_draw(shell, "Point or option keyword required.");
         return;
     }
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
         if (!accept_circle_point(shell, drawing, x, y, pad)) {
             return;
@@ -4281,6 +4496,15 @@ void ucad_shell_snap_miss(UcadShell *shell)
         break;
     case UCAD_OSNAP_NEA:
         name = "nearest";
+        break;
+    case UCAD_OSNAP_GCE:
+        name = "geometric center";
+        break;
+    case UCAD_OSNAP_TAN:
+        name = "tangent";
+        break;
+    case UCAD_OSNAP_PAR:
+        name = "parallel";
         break;
     default:
         break;
@@ -4731,7 +4955,7 @@ static void begin_close(UcadShell *shell, UcadDrawing *drawing, int index)
     if (shell->docs && shell->docs->active != index && shell->docs->items[index].drawing.modified) {
         shell->draw_mode = UCAD_DRAW_NONE;
         shell->draw_points = 0;
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->docs->active = index;
     }
     UcadDrawing *target = doc_at(shell, drawing, index);
@@ -5109,7 +5333,7 @@ static void end_pick(UcadShell *shell, const char *status)
     shell->pick_line = -1;
     shell->sel_down = 0;
     shell->sel_dragging = 0;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     shell->command_open = 0;
     shell->command_len = 0;
     shell->caret = 0;
@@ -5777,7 +6001,7 @@ static int accept_break_point(UcadShell *shell, UcadDrawing *drawing, double x, 
         shell->pick_x = x;
         shell->pick_y = y;
         remember_point(shell, x, y);
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase = UCAD_PICK_BREAK_SECOND;
         reopen_pick(shell, pick_prompt(shell));
         return 1;
@@ -5813,7 +6037,7 @@ static int accept_move_point(UcadShell *shell, UcadDrawing *drawing, double x, d
         shell->pick_x = x;
         shell->pick_y = y;
         remember_point(shell, x, y);
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase = UCAD_PICK_MOVE_SECOND;
         reopen_pick(shell, pick_prompt(shell));
         return 1;
@@ -5838,7 +6062,7 @@ static void finish_move_select(UcadShell *shell, UcadDrawing *drawing)
         return;
     }
     shell->pick_phase = UCAD_PICK_MOVE_BASE;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     reopen_pick(shell, pick_prompt(shell));
 }
 
@@ -5851,7 +6075,7 @@ static void start_move(UcadShell *shell, UcadDrawing *drawing, const char *argum
         return;
     }
     shell->pick_line = -1;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     if (ucad_selection_model_count(drawing) > 0) {
         shell->pick_phase = UCAD_PICK_MOVE_BASE;
         reopen_pick(shell, pick_prompt(shell));
@@ -5940,7 +6164,7 @@ static int accept_copy_point(UcadShell *shell, UcadDrawing *drawing, double x, d
         shell->pick_x = x;
         shell->pick_y = y;
         remember_point(shell, x, y);
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase = UCAD_PICK_COPY_SECOND;
         reopen_pick(shell, pick_prompt(shell));
         return 1;
@@ -5963,7 +6187,7 @@ static void finish_copy_select(UcadShell *shell, UcadDrawing *drawing)
         return;
     }
     shell->pick_phase = UCAD_PICK_COPY_BASE;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     reopen_pick(shell, pick_prompt(shell));
 }
 
@@ -5975,7 +6199,7 @@ static void start_copy(UcadShell *shell, UcadDrawing *drawing, const char *argum
     }
     clear_copy_undo(shell);
     shell->pick_line = -1;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     if (ucad_selection_model_count(drawing) > 0) {
         shell->pick_phase = UCAD_PICK_COPY_BASE;
         reopen_pick(shell, pick_prompt(shell));
@@ -5994,7 +6218,7 @@ static int accept_mirror_point(UcadShell *shell, UcadDrawing *drawing, double x,
         shell->pick_x = x;
         shell->pick_y = y;
         remember_point(shell, x, y);
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase = UCAD_PICK_MIRROR_SECOND;
         reopen_pick(shell, pick_prompt(shell));
         return 1;
@@ -6039,7 +6263,7 @@ static void finish_mirror_select(UcadShell *shell, UcadDrawing *drawing)
         return;
     }
     shell->pick_phase = UCAD_PICK_MIRROR_FIRST;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     reopen_pick(shell, pick_prompt(shell));
 }
 
@@ -6050,7 +6274,7 @@ static void start_mirror(UcadShell *shell, UcadDrawing *drawing, const char *arg
         return;
     }
     shell->pick_line = -1;
-    shell->osnap_override = 0;
+    ucad_osnap_drop_point(shell);
     if (ucad_selection_model_count(drawing) > 0) {
         shell->pick_phase = UCAD_PICK_MIRROR_FIRST;
         reopen_pick(shell, pick_prompt(shell));
@@ -6217,7 +6441,7 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
     }
     if ((shell->pick_phase == UCAD_PICK_MOVE_BASE || shell->pick_phase == UCAD_PICK_COPY_BASE) &&
         (same_word(token, "d") || same_word(token, "displacement"))) {
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase =
             shell->pick_phase == UCAD_PICK_COPY_BASE ? UCAD_PICK_COPY_DISP : UCAD_PICK_MOVE_DISP;
         reopen_pick(shell, pick_prompt(shell));
@@ -6247,7 +6471,7 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
         return 0;
     }
     if (shell->pick_phase == UCAD_PICK_BREAK_SECOND && (same_word(token, "f") || same_word(token, "first"))) {
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase = UCAD_PICK_BREAK_FIRST;
         reopen_pick(shell, pick_prompt(shell));
         return 1;
@@ -6300,6 +6524,15 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
 {
     if (!drawing) {
         end_pick(shell, "No drawing");
+        return;
+    }
+    if (line_is_osnap(text)) {
+        int ok = feed_osnap_line(shell, text);
+        char kept[320];
+        snprintf(kept, sizeof kept, "%s", shell->status);
+        if (shell->pick_phase != UCAD_PICK_NONE) {
+            reopen_pick(shell, ok ? pick_prompt(shell) : kept);
+        }
         return;
     }
     if (fillet_phase(shell)) {
@@ -6364,7 +6597,7 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
         } else if (hatch_objs) {
             finish_hatch_select(shell, drawing);
         } else if (shell->pick_phase == UCAD_PICK_MOVE_BASE) {
-            shell->osnap_override = 0;
+            ucad_osnap_drop_point(shell);
             shell->pick_phase = UCAD_PICK_MOVE_DISP;
             reopen_pick(shell, pick_prompt(shell));
         } else if (shell->pick_phase == UCAD_PICK_MOVE_SECOND) {
@@ -6376,7 +6609,7 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
         } else if (mirroring) {
             finish_mirror_select(shell, drawing);
         } else if (shell->pick_phase == UCAD_PICK_COPY_BASE) {
-            shell->osnap_override = 0;
+            ucad_osnap_drop_point(shell);
             shell->pick_phase = UCAD_PICK_COPY_DISP;
             reopen_pick(shell, pick_prompt(shell));
         } else if (shell->pick_phase == UCAD_PICK_COPY_SECOND) {
@@ -6491,6 +6724,8 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         double wy = 0.0;
         ucad_view_screen_to_world(view, viewport, x1, y1, &wx, &wy);
         UcadSnap snap;
+        ucad_osnap_track(shell, drawing, view->pixels_per_unit, shell->pick_x, shell->pick_y,
+                         shell->pick_phase == UCAD_PICK_BREAK_SECOND, wx, wy);
         ucad_snap_resolve(drawing, shell, view->pixels_per_unit, shell->pick_x, shell->pick_y,
                           shell->pick_phase == UCAD_PICK_BREAK_SECOND, wx, wy, &snap);
         if (!snap.use) {
@@ -6510,6 +6745,7 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         int second = shell->pick_phase == UCAD_PICK_MOVE_SECOND || shell->pick_phase == UCAD_PICK_COPY_SECOND ||
                      shell->pick_phase == UCAD_PICK_MIRROR_SECOND;
         UcadSnap snap;
+        ucad_osnap_track(shell, drawing, view->pixels_per_unit, shell->pick_x, shell->pick_y, second, wx, wy);
         ucad_snap_resolve(drawing, shell, view->pixels_per_unit, shell->pick_x, shell->pick_y, second, wx, wy,
                           &snap);
         if (!snap.use) {
@@ -6555,13 +6791,14 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         ucad_line_select_click(drawing, wx, wy, select_pad(view), 0, 0);
         shell->pick_line = hit;
         UcadSnap snap;
+        ucad_osnap_track(shell, drawing, view->pixels_per_unit, wx, wy, 0, wx, wy);
         ucad_snap_resolve(drawing, shell, view->pixels_per_unit, wx, wy, 0, wx, wy, &snap);
         double bx = snap.use ? snap.x : wx;
         double by = snap.use ? snap.y : wy;
         shell->pick_x = bx;
         shell->pick_y = by;
         remember_point(shell, bx, by);
-        shell->osnap_override = 0;
+        ucad_osnap_drop_point(shell);
         shell->pick_phase = UCAD_PICK_BREAK_SECOND;
         reopen_pick(shell, pick_prompt(shell));
         return;
@@ -6904,62 +7141,12 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
         snprintf(shell->status, sizeof shell->status, "Snap %s", value);
         return;
     }
-    if (strcmp(argv[0], "osnap") == 0) {
-        if (argc > 1) {
-            int modes = 0;
-            int saw_mode = 0;
-            int turn = -1;
-            int clear = 0;
-            for (int i = 1; i < argc; i++) {
-                char token[64];
-                snprintf(token, sizeof token, "%s", argv[i]);
-                char *cursor = token;
-                while (*cursor) {
-                    char part[32];
-                    int n = 0;
-                    while (*cursor && *cursor != ',' && n + 1 < (int)sizeof part) {
-                        part[n++] = (char)tolower((unsigned char)*cursor);
-                        cursor++;
-                    }
-                    part[n] = 0;
-                    if (*cursor == ',') {
-                        cursor++;
-                    }
-                    if (!part[0]) {
-                        continue;
-                    }
-                    if (strcmp(part, "on") == 0) {
-                        turn = 1;
-                    } else if (strcmp(part, "off") == 0) {
-                        turn = 0;
-                    } else if (strcmp(part, "none") == 0 || strcmp(part, "non") == 0) {
-                        clear = 1;
-                    } else {
-                        int bit = osnap_keyword(part);
-                        if (!bit || bit == UCAD_OSNAP_NONE) {
-                            snprintf(shell->status, sizeof shell->status, "Unknown osnap mode: %s", part);
-                            return;
-                        }
-                        modes |= bit;
-                        saw_mode = 1;
-                    }
-                }
-            }
-            if (saw_mode) {
-                shell->osnap_modes = modes;
-                shell->osnap_on = turn == 0 ? 0 : 1;
-            } else if (clear) {
-                shell->osnap_modes = 0;
-                shell->osnap_on = 0;
-            } else if (turn == 0) {
-                shell->osnap_on = 0;
-            } else if (turn == 1) {
-                shell->osnap_on = 1;
-            }
+    if (strcmp(argv[0], "osnap") == 0 || strcmp(argv[0], "os") == 0) {
+        if (!apply_osnap_args(shell, argc, argv)) {
+            return;
         }
-        char value[80];
-        format_osnap(shell, value, sizeof value);
-        snprintf(shell->status, sizeof shell->status, "Osnap %s", value);
+        ucad_shell_show_osnap(shell);
+        report_osnap(shell);
         return;
     }
     if (strcmp(argv[0], "new") == 0) {

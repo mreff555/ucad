@@ -257,7 +257,10 @@ enum {
     UCAD_OSNAP_INT = 1 << 5,
     UCAD_OSNAP_PER = 1 << 6,
     UCAD_OSNAP_NEA = 1 << 7,
-    UCAD_OSNAP_NONE = 1 << 8
+    UCAD_OSNAP_NONE = 1 << 8,
+    UCAD_OSNAP_GCE = 1 << 9,
+    UCAD_OSNAP_TAN = 1 << 10,
+    UCAD_OSNAP_PAR = 1 << 11
 };
 
 typedef struct UcadDocs UcadDocs;
@@ -288,6 +291,10 @@ typedef struct UcadShell {
     int osnap_on;
     int osnap_modes;
     int osnap_override;
+    /* Parallel acquisition. osnap_par is 1 when a unit direction is stored.
+       It sticks until the point is accepted, Escape, or the command ends. */
+    int osnap_par;
+    double osnap_par_x, osnap_par_y;
     int grid_on;
     double grid_spacing;
     /* Right-hand column. A drag sticks until the column closes. */
@@ -393,7 +400,8 @@ enum {
     UCAD_CARD_LAYERS = 2,
     UCAD_CARD_UNITS = 3,
     UCAD_CARD_HATCH = 4,
-    UCAD_CARD_SETTINGS = 5
+    UCAD_CARD_SETTINGS = 5,
+    UCAD_CARD_OSNAP = 6
 };
 
 enum {
@@ -405,7 +413,8 @@ enum {
     UCAD_PANEL_LAYER = 5,
     UCAD_PANEL_UNITS = 6,
     UCAD_PANEL_HATCH = 7,
-    UCAD_PANEL_SETTINGS = 8
+    UCAD_PANEL_SETTINGS = 8,
+    UCAD_PANEL_OSNAP = 9
 };
 
 enum {
@@ -463,6 +472,21 @@ enum {
 enum { UCAD_HATCH_OPEN_APPEAR = 1, UCAD_HATCH_OPEN_BEHAVE = 2 };
 
 enum { UCAD_SETTINGS_APPEAR = 1, UCAD_SETTINGS_GRID = 2, UCAD_SETTINGS_MENU = 3 };
+
+enum {
+    UCAD_OSNAP_ROW_END = 1,
+    UCAD_OSNAP_ROW_MID = 2,
+    UCAD_OSNAP_ROW_CEN = 3,
+    UCAD_OSNAP_ROW_GCE = 4,
+    UCAD_OSNAP_ROW_NOD = 5,
+    UCAD_OSNAP_ROW_QUA = 6,
+    UCAD_OSNAP_ROW_INT = 7,
+    UCAD_OSNAP_ROW_PER = 8,
+    UCAD_OSNAP_ROW_TAN = 9,
+    UCAD_OSNAP_ROW_NEA = 10,
+    UCAD_OSNAP_ROW_PAR = 11,
+    UCAD_OSNAP_ROW_GRID = 12
+};
 
 enum { UCAD_SETTINGS_OPEN_APPEAR = 1 };
 
@@ -644,6 +668,38 @@ void ucad_slider_geom(float box_x, float box_y, float box_w, float box_h, float 
 int ucad_slider_value_at(const UcadSliderGeom *slider, float x);
 void ucad_settings_click(UcadShell *shell, const UcadPanelHit *hit);
 void ucad_settings_drag(UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing, float x);
+void ucad_shell_show_osnap(UcadShell *shell);
+void ucad_osnap_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+int ucad_osnap_row_count(void);
+int ucad_osnap_row_kind(int row);
+int ucad_osnap_row_bit(int kind);
+/* 1 when object snap is on and this row's mode is in the mask. */
+int ucad_osnap_switch_on(const UcadShell *shell, int kind);
+void ucad_osnap_add(UcadShell *shell, int bit);
+void ucad_osnap_remove(UcadShell *shell, int bit);
+/* Clears the one-shot override and a parallel direction after a point or a cancel. */
+void ucad_osnap_drop_point(UcadShell *shell);
+void ucad_osnap_click(UcadShell *shell, const UcadPanelHit *hit);
+/* Status-bar triangle between the zoom percent and the backend. crossed is 1
+   when no object-snap mode is active. The hit pad is the status-bar height. */
+typedef struct UcadOsnapIcon {
+    float x, y, w, h;
+    float ax, ay;
+    float bx, by;
+    float cx, cy;
+    float text_x, text_y, text_scale;
+    float suffix_x;
+    char prefix[96];
+    char suffix[64];
+    int crossed;
+} UcadOsnapIcon;
+int ucad_osnap_icon(const UcadLayout *layout, const UcadView *view, const UcadShell *shell, float scale,
+                    int cursor_inside, double cursor_x, double cursor_y, const char *backend, double fps,
+                    UcadOsnapIcon *out);
+/* 1 when the point is on the icon. That opens the Object Snaps card. */
+int ucad_status_osnap_click(UcadShell *shell, const UcadLayout *layout, const UcadView *view, float scale,
+                            int cursor_inside, double cursor_x, double cursor_y, const char *backend, double fps,
+                            float x, float y);
 void ucad_layer_label(const char *name, char *out, size_t out_n);
 int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s);
 int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y);
@@ -1115,6 +1171,10 @@ void ucad_switch_geom(float box_x, float box_y, float box_w, float box_h, float 
                       UcadSwitchGeom *out);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
                        double from_x, double from_y, int have_from, double x, double y, UcadSnap *out);
+/* Remember the closest straight segment inside the aperture while parallel is active.
+   Leaving the segment does not clear the direction. */
+void ucad_osnap_track(UcadShell *shell, const UcadDrawing *drawing, double pixels_per_unit, double from_x,
+                      double from_y, int have_from, double x, double y);
 
 void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float scale,
                        UcadDrawing *drawing, float view_w, float view_h);
