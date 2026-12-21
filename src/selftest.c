@@ -302,6 +302,16 @@ static void test_shell(void)
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
     expect(strcmp(ghost, "ine <x,y>: ") == 0, "l completes to line");
     ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tyle") == 0, "ls completes to lstyle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_text(&shell, 't');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ype <Continuous>: ") == 0, "lt completes to ltype");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     ucad_shell_text(&shell, 'r');
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
     expect(strcmp(ghost, "ect <x,y>: ") == 0, "r completes to rect");
@@ -900,11 +910,11 @@ static void test_dxf(void)
     int plain = 0;
     for (int i = 0; i < mtext.ent_count; i++) {
         if (mtext.entities[i].kind == UCAD_ENT_TEXT &&
-            strcmp(mtext.strings + mtext.entities[i].text0, "Hello there") == 0) {
+            strcmp(mtext.strings + mtext.entities[i].text0, "Hello\nthere") == 0) {
             plain = 1;
         }
     }
-    expect(plain, "mtext joins group 3 and group 1 and turns \\\\P into a space");
+    expect(plain, "mtext joins group 3 and group 1 and stores \\\\P as a paragraph break");
     ucad_drawing_free(&mtext);
 
     FILE *bom = fopen("/tmp/ucad-bom.dxf", "wb");
@@ -1446,7 +1456,8 @@ static void test_dxf(void)
     expect(styled.lwdisplay == 1, "lineweight display follows the header");
     memset(&hatch_frame, 0, sizeof hatch_frame);
     ucad_drawing_draw(&hatch_frame, &draw_view, draw_vp, &styled);
-    expect(hatch_frame.line_count == 1 && hatch_frame.tri_count == 2, "0.5 mm becomes triangles and the hairline stays a line");
+    expect(hatch_frame.line_count == 1 && hatch_frame.tri_count == 26,
+           "0.5 mm is a quad plus two round caps, and the hairline stays a line");
     float thick = 0.0f;
     for (int i = 0; i < hatch_frame.tri_count; i++) {
         const UcadTri *tri = &hatch_frame.tris[i];
@@ -3799,7 +3810,7 @@ static void test_layers(void)
     expect(ucad_layer_set_lineweight(&loaded, walls, 50) == 1, "the loaded layer can take a lineweight");
     memset(&stroke, 0, sizeof stroke);
     ucad_drawing_draw(&stroke, &stroke_view, stroke_vp, &loaded);
-    expect(stroke.line_count == 0 && stroke.tri_count == 2, "the layer lineweight is drawn when display is on");
+    expect(stroke.line_count == 0 && stroke.tri_count == 26, "the layer lineweight is drawn when display is on");
     ucad_frame_free(&stroke);
     ucad_drawing_free(&loaded);
     ucad_drawing_free(&drawing);
@@ -7204,6 +7215,465 @@ static void test_mirror(void)
     ucad_drawing_free(&drawing);
 }
 
+static void test_rotate(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 10.0);
+    UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "rotate line");
+    expect(ucad_line_label_set(&drawing, 0, "A", 0.5, 1.0, 1.0), "a label on the line to rotate");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 1.0, 2.0, 1.0), "unselected rotate neighbor");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && drawing.modified == 1 &&
+               line_marked(&drawing, 0.0, 0.0, 0.0, 4.0, 1) && has_line(&drawing, 0.0, 1.0, 2.0, 1.0) &&
+               near(drawing.entities[0].u4, 1.0),
+           "a line turns 90 degrees about an end and the label side stays");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 3.0, 1.0, 2.0), "rotate circle");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(drawing.entities[0].x, -1.0) &&
+               near(drawing.entities[0].y, 3.0) && near(drawing.entities[0].u0, 2.0),
+           "a circle center turns and the radius stays");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *arc = add_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc != NULL, "rotate arc");
+        if (arc) {
+            arc->x = 1.0;
+            arc->y = 0.0;
+            arc->u0 = 2.0;
+            arc->u1 = 0.0;
+            arc->u2 = 90.0;
+            arc->selected = 1;
+            expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(arc->x, 0.0) && near(arc->y, 1.0) &&
+                       near(arc->u0, 2.0) && near(arc->u1, 90.0) && near(arc->u2, 180.0),
+                   "an arc adds the angle to both ends");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_text(&drawing, 2.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0, 0, -1, 0, 0.0, "Hi"), "rotate text");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(drawing.entities[0].x, 0.0) &&
+               near(drawing.entities[0].y, 2.0) && near(drawing.entities[0].x2, 0.0) &&
+               near(drawing.entities[0].y2, 2.0) && near(drawing.entities[0].u1, 90.0),
+           "text turns 90 degrees about the origin");
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(drawing.entities[0].x, -2.0) &&
+               near(drawing.entities[0].y, 0.0) && near(drawing.entities[0].u1, 180.0),
+           "another 90 degrees leaves the text upside down");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 4.0, 2.0), "rotate rectangle");
+    drawing.verts[drawing.entities[0].vert0].bulge = 1.0;
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1, "a rectangle rotates");
+    {
+        const UcadVertex *vert = &drawing.verts[drawing.entities[0].vert0];
+        expect(drawing.entities[0].nvert == 4 && near(vert[0].x, 0.0) && near(vert[0].y, 0.0) &&
+                   near(vert[1].x, 0.0) && near(vert[1].y, 4.0) && near(vert[2].x, -2.0) && near(vert[2].y, 4.0) &&
+                   near(vert[3].x, -2.0) && near(vert[3].y, 0.0) && near(vert[0].bulge, 1.0),
+               "the rectangle corners turn and the bulge stays");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *ellipse = add_kind(&drawing, UCAD_ENT_ELLIPSE);
+        expect(ellipse != NULL, "rotate ellipse");
+        if (ellipse) {
+            ellipse->x = 2.0;
+            ellipse->y = 0.0;
+            ellipse->x2 = 3.0;
+            ellipse->y2 = 0.0;
+            ellipse->u1 = 0.4;
+            ellipse->u2 = 1.2;
+            ellipse->selected = 1;
+            expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(ellipse->x, 0.0) &&
+                       near(ellipse->y, 2.0) && near(ellipse->x2, 0.0) && near(ellipse->y2, 3.0) &&
+                       near(ellipse->u1, 0.4) && near(ellipse->u2, 1.2),
+                   "an ellipse turns its axis and keeps its parameters");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *insert = add_kind(&drawing, UCAD_ENT_INSERT);
+        expect(insert != NULL, "rotate insert");
+        if (insert) {
+            insert->x = 2.0;
+            insert->y = 0.0;
+            insert->u0 = 2.0;
+            insert->u2 = 10.0;
+            insert->selected = 1;
+            expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(insert->x, 0.0) &&
+                       near(insert->y, 2.0) && near(insert->u0, 2.0) && near(insert->u2, 100.0),
+                   "an insert turns and keeps its scale");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadEntity *xline = add_kind(&drawing, UCAD_ENT_XLINE);
+        expect(xline != NULL, "rotate xline");
+        if (xline) {
+            xline->x = 2.0;
+            xline->y = 0.0;
+            xline->x2 = 1.0;
+            xline->y2 = 0.0;
+            xline->selected = 1;
+            expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(xline->x, 0.0) &&
+                       near(xline->y, 2.0) && near(xline->x2, 0.0) && near(xline->y2, 1.0),
+                   "an xline base and direction both turn");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "zero rotate line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 0.0, 0) == 1 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "angle 0 leaves the drawing unchanged");
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 360.0, 0) == 1 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "360 degrees is a no-op");
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, -360.0, 0) == 1 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "-360 degrees is a no-op");
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 0.0, 1) == 1 && drawing.modified == 1 &&
+               count_kind(&drawing, UCAD_ENT_LINE) == 2 && line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1) &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 0),
+           "copy mode at angle 0 still adds a coincident copy");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "copy rotate line");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 1) == 1 && count_kind(&drawing, UCAD_ENT_LINE) == 2 &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1) && line_marked(&drawing, 0.0, 0.0, 0.0, 4.0, 0),
+           "copy mode keeps the original and turns the copy");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "block-owned rotate line");
+    drawing.entities[0].block_owned = 1;
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 0 && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "a block-owned line stays where it is");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 1.0, 0.0, 4.0, 0.0), "extruded rotate line");
+    drawing.entities[0].nz = -1.0;
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1, "an extruded line rotates");
+    {
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        int got = ucad_line_world(&drawing.entities[0], &x0, &y0, &x1, &y1);
+        int forward = near(x0, 0.0) && near(y0, -1.0) && near(x1, 0.0) && near(y1, -4.0);
+        int back = near(x0, 0.0) && near(y0, -4.0) && near(x1, 0.0) && near(y1, -1.0);
+        expect(got && (forward || back), "an extruded line rotates in world space");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 4.0, 2.0), "hatch rotate rectangle");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "hatch");
+    {
+        int hatch_i = -1;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            if (drawing.entities[i].kind == UCAD_ENT_HATCH) {
+                hatch_i = i;
+            }
+        }
+        expect(strcmp(shell.status, "Hatch") == 0 && hatch_i >= 0 && drawing.entities[hatch_i].extra1 >= 1,
+               "the rectangle hatches before it rotates");
+        if (hatch_i >= 0 && drawing.entities[hatch_i].extra1 >= 1) {
+            double before = drawing.patterns[drawing.entities[hatch_i].extra0].angle;
+            drawing.entities[hatch_i].selected = 1;
+            expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1, "a hatch rotates");
+            double after = drawing.patterns[drawing.entities[hatch_i].extra0].angle;
+            expect(near(cos(after), -sin(before)) && near(sin(after), cos(before)),
+                   "a hatch pattern turns with the hatch");
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "prompt rotate line");
+    submit_text(&shell, &view, &tune, &drawing, "rotate");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_ROTATE,
+           "rotate asks for objects");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    expect(strcmp(shell.status, "Select objects:") == 0 && shell.pick_phase == UCAD_PICK_ROTATE &&
+               shell.rotate_copy == 0,
+           "c during selection is not copy");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Nothing selected.") == 0 && shell.pick_phase == UCAD_PICK_NONE,
+           "enter with nothing selected ends rotate");
+
+    submit_text(&shell, &view, &tune, &drawing, "rotate");
+    submit_text(&shell, &view, &tune, &drawing, "2,0");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Specify base point:") == 0 && shell.pick_phase == UCAD_PICK_ROTATE_BASE &&
+               drawing.entities[0].selected,
+           "a typed point selects the line");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "enter at the base point ends rotate");
+
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0");
+    expect(strcmp(shell.status, "Specify rotation angle or [Copy/Reference]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_ROTATE_ANGLE,
+           "a base point asks for an angle");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Rotate") == 0 && drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "enter at the angle is 0");
+
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 90");
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 0.0, 0.0, 0.0, 4.0),
+           "rotate 90 turns the line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "negative rotate line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 -90");
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 0.0, 0.0, 0.0, -4.0),
+           "a negative angle turns clockwise");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "relative rotate line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 1,1 @0,1");
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 2.0, 0.0, 2.0, 4.0),
+           "a point gives the angle from the base");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "coincident rotate line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 0,0");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && shell.pick_phase == UCAD_PICK_ROTATE_ANGLE &&
+               drawing.modified == 0,
+           "a point on the base stays on the angle prompt");
+
+    submit_text(&shell, &view, &tune, &drawing, "r");
+    expect(strcmp(shell.status, "Specify the reference angle <0>:") == 0 && shell.pick_phase == UCAD_PICK_ROTATE_REF,
+           "r during the angle is reference");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               shell.pick_phase == UCAD_PICK_ROTATE_REF && shell.rotate_copy == 0,
+           "c during reference is not copy");
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    expect(shell.pick_phase == UCAD_PICK_ROTATE_REF2, "a reference point asks for the second");
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && shell.pick_phase == UCAD_PICK_ROTATE_REF2,
+           "coincident reference points stay");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE && drawing.modified == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "enter on the reference's second point ends rotate");
+
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 r 45 135");
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 0.0, 0.0, 0.0, 4.0),
+           "a reference number and a new angle subtract");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "two-point reference line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 r 2,0 2,2 90");
+    expect(strcmp(shell.status, "Rotate") == 0 && drawing.modified == 0 && has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "a two-point reference is the angle of that segment");
+
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 r 0 p 1,0 1,1");
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 0.0, 0.0, 0.0, 4.0),
+           "points give the new angle from their own segment");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "reference enter line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 r 90");
+    expect(strcmp(shell.status, "Specify the new angle or [Points] <0>:") == 0 &&
+               shell.pick_phase == UCAD_PICK_ROTATE_NEW,
+           "a reference number asks for the new angle");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 0.0, 0.0, 0.0, -4.0),
+           "enter at the new angle uses 0");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "copy command line");
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 c");
+    expect(shell.rotate_copy == 1 && shell.pick_phase == UCAD_PICK_ROTATE_ANGLE &&
+               strcmp(shell.status, "Specify rotation angle or [Copy/Reference]:") == 0,
+           "c keeps the originals and stays on the angle prompt");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE && shell.rotate_copy == 0 &&
+               drawing.modified == 0 && count_kind(&drawing, UCAD_ENT_LINE) == 1,
+           "escape cancels rotate and clears copy mode");
+
+    drawing.entities[0].selected = 1;
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 c");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Rotate") == 0 && drawing.modified == 1 && count_kind(&drawing, UCAD_ENT_LINE) == 2 &&
+               line_marked(&drawing, 0.0, 0.0, 4.0, 0.0, 1),
+           "copy mode at enter still duplicates");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "click rotate line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "rotate");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_ROTATE_ANGLE, "a click sets the base point");
+    click_world(&shell, &drawing, &view, viewport, 0.0, 1.0, 0);
+    expect(strcmp(shell.status, "Rotate") == 0 && has_line(&drawing, 0.0, 0.0, 0.0, 4.0),
+           "a second click is the angle from the base");
+
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "rotate");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "rotate during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 'r');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ect <x,y>: ") == 0, "r still completes to rect");
+    }
+    ucad_shell_text(&shell, 'e');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ct <x,y>: ") == 0, "re still completes to rect");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'r');
+    ucad_shell_text(&shell, 'o');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "tate") == 0, "ro completes to rotate");
+    }
+    ucad_shell_text(&shell, 't');
+    ucad_shell_text(&shell, 'a');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "te") == 0, "rota completes to rotate");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    snprintf(shell.command, sizeof shell.command, "help");
+    shell.command_len = (int)strlen(shell.command);
+    shell.caret = shell.command_len;
+    shell.command_open = 1;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strstr(shell.status, "rotate") == NULL && strstr(shell.status, "rect") != NULL &&
+               strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list rotate");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "rubber-band rotate line");
+    drawing.entities[0].selected = 1;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    shell.pick_phase = UCAD_PICK_ROTATE_BASE;
+    shell.pick_x = 0.0;
+    shell.pick_y = 0.0;
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        float x1 = 0.0f;
+        float y1 = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "rotate preview job pool");
+        if (jobs) {
+            ucad_view_init(&view, 16.0);
+            view.center_x = 2.0;
+            view.center_y = 0.0;
+            view.target_center_x = 2.0;
+            view.target_center_y = 0.0;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 1.0, 1, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 0.0, 0.0, &x0, &y0);
+            screen_point(&view, layout.viewport, 4.0, 1.0, &x1, &y1);
+            expect(!has_segment(&frame, x0, y0, x1, y1), "the base point has no rubber-band");
+            ucad_frame_reset(&frame);
+            shell.pick_phase = UCAD_PICK_ROTATE_ANGLE;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 4.0, 1.0, 1, 60.0, "test", &drawing);
+            expect(has_segment(&frame, x0, y0, x1, y1), "the angle rubber-band runs from the base to the cursor");
+            ucad_frame_reset(&frame);
+            shell.pick_phase = UCAD_PICK_ROTATE_REF2;
+            shell.circle_x = 1.0;
+            shell.circle_y = 0.0;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 1.0, 2.0, 1, 60.0, "test", &drawing);
+            screen_point(&view, layout.viewport, 1.0, 0.0, &x0, &y0);
+            screen_point(&view, layout.viewport, 1.0, 2.0, &x1, &y1);
+            expect(has_segment(&frame, x0, y0, x1, y1),
+                   "the reference rubber-band runs from the first reference point");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    ucad_drawing_free(&drawing);
+}
+
 static int has_open_chain(const UcadDrawing *drawing, const double *xs, const double *ys, int n)
 {
     for (int i = 0; i < drawing->ent_count; i++) {
@@ -9483,6 +9953,1156 @@ static void test_settings(void)
     ucad_drawing_free(&drawing);
 }
 
+static const UcadEntity *nth_text(const UcadDrawing *drawing, int nth)
+{
+    if (!drawing) {
+        return NULL;
+    }
+    int seen = 0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        if (drawing->entities[i].kind != UCAD_ENT_TEXT || drawing->entities[i].block_owned) {
+            continue;
+        }
+        if (seen == nth) {
+            return &drawing->entities[i];
+        }
+        seen++;
+    }
+    return NULL;
+}
+
+static const char *nth_text_string(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (!drawing || !entity || !drawing->strings || entity->text0 < 0) {
+        return "";
+    }
+    return drawing->strings + entity->text0;
+}
+
+static int text_card_open(const UcadShell *shell)
+{
+    if (!shell) {
+        return 0;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_TEXT) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void commit_text_field(UcadShell *shell, UcadDrawing *drawing, int part, const char *text)
+{
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.part = part;
+    ucad_text_click(shell, drawing, &hit);
+    snprintf(shell->text_text, sizeof shell->text_text, "%s", text ? text : "");
+    shell->text_len = (int)strlen(shell->text_text);
+    shell->text_caret = shell->text_len;
+    ucad_text_input(shell, drawing, UCAD_KEY_RETURN, 0, 0);
+}
+
+static void pick_text_choice(UcadShell *shell, UcadDrawing *drawing, int part, int value)
+{
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.part = part;
+    ucad_text_click(shell, drawing, &hit);
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_TEXT_CHOICE;
+    hit.value = value;
+    ucad_text_click(shell, drawing, &hit);
+}
+
+static void test_text(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(drawing.text_style == -1 && near(drawing.text_height, 1.0) && near(drawing.text_rotation, 0.0) &&
+               drawing.text_align_h == 0 && drawing.text_align_v == 0 && near(drawing.text_width, 0.0) &&
+               !drawing.modified,
+           "a new drawing starts with standard text defaults");
+    expect((shell.text_open & UCAD_TEXT_OPEN_APPEAR) && (shell.text_open & UCAD_TEXT_OPEN_MULTI),
+           "text sections start open");
+    expect(ucad_text_row_count(UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI) == 8, "both text sections show eight rows");
+    expect(ucad_text_row_count(0) == 3, "folded text shows the title and two sections");
+    expect(ucad_text_row_kind(UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI, 2) == UCAD_TEXT_STYLE &&
+               ucad_text_row_kind(UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI, 3) == UCAD_TEXT_HEIGHT &&
+               ucad_text_row_kind(UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI, 5) == UCAD_TEXT_JUST &&
+               ucad_text_row_kind(UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI, 7) == UCAD_TEXT_WIDTH,
+           "text rows follow style, height, justification, and width");
+    expect(!ucad_text_set_height(&drawing, 0.0) && !ucad_text_set_height(&drawing, -1.0) &&
+               ucad_text_set_height(&drawing, 2.5) && near(drawing.text_height, 2.5) && !drawing.modified,
+           "height must be positive and does not mark the drawing");
+    expect(!ucad_text_set_width(&drawing, -0.1) && ucad_text_set_width(&drawing, 4.0) && near(drawing.text_width, 4.0) &&
+               ucad_text_set_rotation(&drawing, -15.0) && near(drawing.text_rotation, -15.0) &&
+               ucad_text_set_just(&drawing, 1, 0) && drawing.text_align_h == 1 && drawing.text_align_v == 0 &&
+               !ucad_text_set_just(&drawing, 3, 0) && !drawing.modified,
+           "width, rotation, and justification stay off the modified flag");
+    ucad_text_reset(&drawing);
+    expect(drawing.text_style == -1 && near(drawing.text_height, 1.0) && near(drawing.text_width, 0.0) &&
+               !drawing.modified,
+           "resetting text defaults leaves the drawing unmarked");
+    expect(ucad_text_choice_count(&drawing, UCAD_TEXT_MENU_STYLE) == 1 &&
+               ucad_text_choice_count(&drawing, UCAD_TEXT_MENU_JUST) == 9,
+           "an empty style table still offers standard and nine justifications");
+    char choice[32];
+    ucad_text_choice_text(&drawing, UCAD_TEXT_MENU_STYLE, 0, choice, sizeof choice);
+    expect(strcmp(choice, "STANDARD") == 0 && ucad_text_set_style(&drawing, 0) && drawing.text_style == -1,
+           "the only style choice on an empty table is standard");
+
+    UcadStyle *fixed = (UcadStyle *)calloc(1, sizeof *fixed);
+    expect(fixed != NULL, "fixed style storage");
+    if (fixed) {
+        snprintf(fixed->name, sizeof fixed->name, "FIXED");
+        fixed->height = 2.5;
+        fixed->width = 1.0;
+        drawing.styles = fixed;
+        drawing.style_count = 1;
+        drawing.style_cap = 1;
+        expect(ucad_text_set_style(&drawing, 0) && drawing.text_style == 0 && ucad_text_height_fixed(&drawing) &&
+                   near(ucad_text_place_height(&drawing), 2.5) && !drawing.modified,
+               "a style with a fixed height supplies the placed height");
+        UcadPanelHit height_hit;
+        memset(&height_hit, 0, sizeof height_hit);
+        height_hit.part = UCAD_TEXT_HEIGHT;
+        ucad_text_click(&shell, &drawing, &height_hit);
+        expect(strcmp(shell.status, "Style height is fixed") == 0 && shell.text_edit == 0 &&
+                   near(drawing.text_height, 1.0),
+               "a click on height reports that the style height is fixed");
+        submit_text(&shell, &view, &tune, &drawing, "text 0,0 Tall");
+        submit_text(&shell, &view, &tune, &drawing, "");
+        const UcadEntity *tall = nth_text(&drawing, 0);
+        expect(tall && near(tall->u0, 2.5) && strcmp(nth_text_string(&drawing, tall), "Tall") == 0 &&
+                   drawing.modified,
+               "placed text uses the fixed style height");
+    }
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text");
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_TEXT && shell.text_phase == UCAD_TEXT_PHASE_START &&
+               strcmp(shell.status, "Specify start point of text or [Justify/Align/Fit]:") == 0,
+           "text opens the card and asks for a start point");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.text_phase == 0 && count_kind(&drawing, UCAD_ENT_TEXT) == 0 &&
+               !drawing.modified,
+           "a blank line before any text ends ready");
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "text 0,0 First");
+    const UcadEntity *first = nth_text(&drawing, 0);
+    expect(first && near(first->x, 0.0) && near(first->y, 0.0) && first->align_h == 0 && first->align_v == 0 &&
+               (first->flags & UCAD_TEXT_MTEXT) == 0 && strcmp(nth_text_string(&drawing, first), "First") == 0 &&
+               shell.text_phase == UCAD_TEXT_PHASE_LINE && strcmp(shell.status, "Enter text:") == 0,
+           "one line places a single text entity and stays in the command");
+    submit_text(&shell, &view, &tune, &drawing, "Second");
+    const UcadEntity *second = nth_text(&drawing, 1);
+    expect(second && near(second->x, 0.0) && near(second->y, -5.0 / 3.0) &&
+               strcmp(nth_text_string(&drawing, second), "Second") == 0 && count_kind(&drawing, UCAD_ENT_TEXT) == 2,
+           "the next line steps down by height times 5/3");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Text") == 0 && shell.text_phase == 0 && drawing.modified,
+           "a blank line ends text after a line was placed");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_text_set_rotation(&drawing, 90.0);
+    submit_text(&shell, &view, &tune, &drawing, "text 0,0 A");
+    submit_text(&shell, &view, &tune, &drawing, "B");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    second = nth_text(&drawing, 1);
+    expect(second && near(second->x, 5.0 / 3.0) && near(second->y, 0.0) && near(second->u1, 90.0),
+           "a 90 degree rotation steps the next line along +X");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text 0,0 Hello there");
+    first = nth_text(&drawing, 0);
+    expect(first && strcmp(nth_text_string(&drawing, first), "Hello there") == 0, "spaces stay inside the text line");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text 0,0");
+    submit_text(&shell, &view, &tune, &drawing, "osnap");
+    first = nth_text(&drawing, 0);
+    expect(first && strcmp(nth_text_string(&drawing, first), "osnap") == 0 &&
+               shell.text_phase == UCAD_TEXT_PHASE_LINE && strcmp(shell.status, "Enter text:") == 0 &&
+               shell.card_count == 1 && shell.cards[0] == UCAD_CARD_TEXT,
+           "osnap typed as text is the string, not the snap command");
+    submit_text(&shell, &view, &tune, &drawing, "");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text j mc");
+    expect(shell.text_phase == UCAD_TEXT_PHASE_START && drawing.text_align_h == 1 && drawing.text_align_v == 2 &&
+               shell.text_fit == 0 && !drawing.modified &&
+               strcmp(shell.status, "Specify start point of text or [Justify/Align/Fit]:") == 0,
+           "justify middle center updates the drawing and returns to the start point");
+    submit_text(&shell, &view, &tune, &drawing, "3,4 Hi");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    first = nth_text(&drawing, 0);
+    expect(first && near(first->x, 3.0) && near(first->y, 4.0) && near(first->x2, 3.0) && near(first->y2, 4.0) &&
+               first->align_h == 1 && first->align_v == 2 && strcmp(nth_text_string(&drawing, first), "Hi") == 0,
+           "a non-left justification stores the picked point as the alignment point");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text j foo");
+    expect(strcmp(shell.status, "Unknown justification") == 0 && shell.text_phase == UCAD_TEXT_PHASE_JUST &&
+               drawing.text_align_h == 0 && drawing.text_align_v == 0,
+           "an unknown justification stays on that prompt");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.text_phase == 0, "escape cancels text");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text a 0,0 10,0 One");
+    submit_text(&shell, &view, &tune, &drawing, "Two");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    first = nth_text(&drawing, 0);
+    second = nth_text(&drawing, 1);
+    expect(first && second && first->align_h == 3 && first->align_v == 0 && near(first->x, 0.0) &&
+               near(first->y, 0.0) && near(first->x2, 10.0) && near(first->y2, 0.0) && near(second->x, 0.0) &&
+               near(second->y, -5.0 / 3.0) && near(second->x2, 10.0) && near(second->y2, -5.0 / 3.0) &&
+               drawing.text_align_h == 0 && drawing.text_align_v == 0 && strcmp(shell.status, "Text") == 0,
+           "aligned text uses the two endpoints and does not change the card justification");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text a 1,1 1,1");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && shell.text_phase == UCAD_TEXT_PHASE_SECOND,
+           "coincident align points stay on the second prompt");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "text f 0,0 6,0 Fit");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    first = nth_text(&drawing, 0);
+    expect(first && first->align_h == 5 && first->align_v == 0 && near(first->x2, 6.0) &&
+               strcmp(nth_text_string(&drawing, first), "Fit") == 0 && strcmp(shell.status, "Text") == 0,
+           "fit text uses the two baseline endpoints");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_text_set_width(&drawing, 4.5) && !drawing.modified, "mtext width is a drawing default");
+    submit_text(&shell, &view, &tune, &drawing, "mtext 1,2");
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_TEXT && shell.text_phase == UCAD_TEXT_PHASE_BODY &&
+               strcmp(shell.status, "Enter text:") == 0,
+           "mtext asks for lines after the insertion point");
+    submit_text(&shell, &view, &tune, &drawing, "Hello");
+    submit_text(&shell, &view, &tune, &drawing, "there");
+    expect(count_kind(&drawing, UCAD_ENT_TEXT) == 0 && shell.text_phase == UCAD_TEXT_PHASE_BODY,
+           "mtext holds the lines until a blank enter");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    first = nth_text(&drawing, 0);
+    expect(count_kind(&drawing, UCAD_ENT_TEXT) == 1 && first && (first->flags & UCAD_TEXT_MTEXT) &&
+               near(first->x, 1.0) && near(first->y, 2.0) && near(first->u0, 1.0) && near(first->u2, 4.5) &&
+               strcmp(nth_text_string(&drawing, first), "Hello\nthere") == 0 && strcmp(shell.status, "Text") == 0,
+           "mtext places one entity with a newline and the card width");
+    double minx = 0.0;
+    double miny = 0.0;
+    double maxx = 0.0;
+    double maxy = 0.0;
+    expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy) && miny < 2.0 - 1.0,
+           "a second mtext line extends below the first baseline");
+
+    char error[128];
+    int unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-text-out.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "save mtext");
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-text-out.dxf", error, sizeof error), "reload mtext");
+    first = nth_text(&loaded, 0);
+    expect(count_kind(&loaded, UCAD_ENT_TEXT) == 1 && first && (first->flags & UCAD_TEXT_MTEXT) &&
+               near(first->u2, 4.5) && strcmp(nth_text_string(&loaded, first), "Hello\nthere") == 0,
+           "mtext round-trips the paragraph break and group 41 width");
+    ucad_drawing_free(&loaded);
+    remove("/tmp/ucad-text-out.dxf");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "mtext 0,0");
+    submit_text(&shell, &view, &tune, &drawing, "A");
+    submit_text(&shell, &view, &tune, &drawing, "A");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy) && miny < -1.0,
+           "two mtext lines of height 1 reach below -1");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    double aa_w = (double)ucad_text_width("AA", 1.0f) / 8.0;
+    double full_w = (double)ucad_text_width("AA AA", 1.0f) / 8.0;
+    double wrap_w = aa_w > 0.0 && full_w > aa_w ? (aa_w + full_w) * 0.5 : 2.0;
+    expect(ucad_text_set_width(&drawing, wrap_w), "wrap width");
+    submit_text(&shell, &view, &tune, &drawing, "mtext 0,0 AA AA");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(ucad_drawing_bounds(&drawing, &minx, &miny, &maxx, &maxy) && miny < -1.0,
+           "mtext wraps AA AA inside the card width");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "text");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && shell.text_phase == 0 && shell.card_count == 0 &&
+               strcmp(shell.status, "Point or option keyword required.") == 0,
+           "text during line stays a point keyword");
+    submit_text(&shell, &view, &tune, &drawing, "mtext");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && shell.text_phase == 0 &&
+               strcmp(shell.status, "Point or option keyword required.") == 0,
+           "mtext during line stays a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, NULL, "text");
+    expect(strcmp(shell.status, "No drawing") == 0 && shell.text_phase == 0, "text without a drawing reports that");
+
+    ucad_shell_init(&shell);
+    ucad_shell_text(&shell, 't');
+    ucad_shell_text(&shell, 'e');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "xt") == 0, "te completes to text");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'm');
+    ucad_shell_text(&shell, 't');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "ext") == 0, "mt completes to mtext");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 't');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
+        expect(strcmp(ghost, "rackpad <pan>: ") == 0, "t still completes to trackpad");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "mtext") == NULL && strlen(shell.status) + 1 < sizeof shell.status,
+           "help does not list mtext");
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_shell_show_units(&shell);
+    ucad_shell_show_hatch(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "text");
+    expect(shell.card_count == 4 && shell.text_phase == UCAD_TEXT_PHASE_START, "a fifth card waits until the column has room");
+    int saw_text = 0;
+    for (int i = 0; i < shell.card_count; i++) {
+        if (shell.cards[i] == UCAD_CARD_TEXT) {
+            saw_text = 1;
+        }
+    }
+    expect(!saw_text, "text does not replace a card that is already open");
+
+    UcadPanelHit edit_hit;
+    memset(&edit_hit, 0, sizeof edit_hit);
+    edit_hit.part = UCAD_TEXT_WIDTH;
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_text_click(&shell, &drawing, &edit_hit);
+    expect(shell.text_edit == UCAD_TEXT_WIDTH, "a width click opens the number field");
+    shell.text_len = 0;
+    shell.text_caret = 0;
+    shell.text_text[0] = 0;
+    ucad_text_input(&shell, &drawing, 0, '2', 1);
+    ucad_text_input(&shell, &drawing, UCAD_KEY_RETURN, 0, 0);
+    expect(near(drawing.text_width, 2.0) && shell.text_edit == 0 && !drawing.modified &&
+               strcmp(shell.status, "Ready") == 0,
+           "committing width stores it and does not mark the drawing");
+    edit_hit.part = UCAD_TEXT_HEIGHT;
+    ucad_text_click(&shell, &drawing, &edit_hit);
+    snprintf(shell.text_text, sizeof shell.text_text, "0");
+    shell.text_len = 1;
+    shell.text_caret = 1;
+    ucad_text_input(&shell, &drawing, UCAD_KEY_RETURN, 0, 0);
+    expect(strcmp(shell.status, "Height must be positive") == 0 && shell.text_edit == UCAD_TEXT_HEIGHT &&
+               near(drawing.text_height, 1.0),
+           "a zero height stays in the field");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    double hi_w = (double)ucad_text_width("Hi", 1.0f) / 8.0;
+    expect(hi_w > 0.4 && ucad_drawing_add_text(&drawing, 0.0, 0.0, 3.0, 4.0, 1.0, 0.0, 0, 0, -1, 0, 0.0, "Hi"),
+           "add selectable text");
+    drawing.entities[0].color = 5;
+    expect(ucad_entity_at(&drawing, hi_w * 0.5, 0.5, 0.0) == 0, "a click inside the text box hits");
+    expect(ucad_entity_at(&drawing, hi_w * 0.5, -0.25, 0.0) < 0, "a click below the baseline misses");
+    expect(ucad_entity_at(&drawing, hi_w * 0.5, -0.05, 0.1) == 0, "the selection pad reaches just below the baseline");
+    drawing.entities[0].u1 = 90.0;
+    expect(ucad_entity_at(&drawing, -0.5, 0.2, 0.0) == 0, "rotated text hits the mapped interior");
+    expect(ucad_entity_at(&drawing, hi_w * 0.5, 0.5, 0.0) < 0, "rotated text misses the unrotated interior");
+    drawing.entities[0].u1 = 0.0;
+    ucad_lines_select_box(&drawing, -0.2, -0.2, hi_w + 0.2, 1.2, 0, 0);
+    expect(drawing.entities[0].selected, "a window keeps text wholly inside it");
+    ucad_selection_clear(&drawing);
+    ucad_lines_select_box(&drawing, 0.05, 0.05, hi_w - 0.05, 0.95, 0, 0);
+    expect(!drawing.entities[0].selected, "a window inside the letters misses the text");
+    ucad_lines_select_box(&drawing, hi_w - 0.05, 0.95, 0.05, 0.05, 1, 0);
+    expect(drawing.entities[0].selected, "a crossing box inside the letters selects the text");
+    ucad_selection_clear(&drawing);
+    ucad_lines_select_box(&drawing, 20.0, 20.0, 22.0, 22.0, 1, 0);
+    expect(!drawing.entities[0].selected && ucad_entity_at(&drawing, 20.0, 20.0, 0.0) < 0,
+           "a far box and a far click miss the text");
+    ucad_layer_set_off(&drawing, 0, 1);
+    expect(ucad_entity_at(&drawing, hi_w * 0.5, 0.5, 0.0) < 0, "text on a hidden layer is not selected");
+    ucad_layer_set_off(&drawing, 0, 0);
+    drawing.entities[0].block_owned = 1;
+    expect(ucad_entity_at(&drawing, hi_w * 0.5, 0.5, 0.0) < 0, "block-owned text is not selected");
+    drawing.entities[0].block_owned = 0;
+    shell.osnap_on = 1;
+    shell.grid_on = 0;
+    shell.osnap_modes = UCAD_OSNAP_END | UCAD_OSNAP_MID | UCAD_OSNAP_CEN | UCAD_OSNAP_NOD | UCAD_OSNAP_QUA |
+                        UCAD_OSNAP_INT | UCAD_OSNAP_PER | UCAD_OSNAP_NEA | UCAD_OSNAP_GCE | UCAD_OSNAP_TAN |
+                        UCAD_OSNAP_PAR;
+    {
+        UcadSnap snap;
+        ucad_snap_resolve(&drawing, &shell, 16.0, 0.0, 0.0, 0, hi_w * 0.5, 0.5, &snap);
+        expect(snap.use && snap.marker == 0 && near(snap.x, hi_w * 0.5) && near(snap.y, 0.5),
+               "text is not an object-snap target");
+    }
+    shell.osnap_on = 0;
+    expect(ucad_entity_select_click(&drawing, hi_w * 0.5, 0.5, 0.0, 0, 1) == 1 && drawing.entities[0].selected &&
+               drawing.entities[0].color == 5 && drawing.entities[0].truecolor == -1,
+           "a click selects the text and leaves its color");
+    {
+        double ax = 0.0;
+        double ay = 0.0;
+        expect(ucad_text_anchor(&drawing, &drawing.entities[0], &ax, &ay) && near(ax, 0.0) && near(ay, 0.0),
+               "a left text grip sits on the insertion point");
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "text highlight job pool");
+        if (jobs) {
+            float gx = 0.0f;
+            float gy = 0.0f;
+            int accent_glyphs = 0;
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            for (int i = 0; i < frame.glyph_count; i++) {
+                if (same_rgb(frame.glyphs[i].color, 0x007ACC)) {
+                    accent_glyphs++;
+                }
+            }
+            screen_point(&view, layout.viewport, 0.0, 0.0, &gx, &gy);
+            expect(accent_glyphs > 0 && accent_grip_at(&frame, gx, gy) && drawing.entities[0].color == 5,
+                   "selected text is drawn in accent blue with a grip");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+    expect(ucad_entities_move(&drawing, 4.0, 1.0) == 1 && near(drawing.entities[0].x, 4.0) &&
+               near(drawing.entities[0].y, 1.0) && near(drawing.entities[0].x2, 7.0) &&
+               near(drawing.entities[0].y2, 5.0) && drawing.entities[0].color == 5,
+           "move shifts the text insertion point and the alignment point");
+    expect(ucad_entities_erase(&drawing) == 1 && drawing.entities[0].kind == UCAD_ENT_NONE,
+           "erase removes the selected text");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_text(&drawing, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 0, -1, 1, 0.0, "Hello\nthere"),
+           "add selectable mtext");
+    {
+        double there_w = (double)ucad_text_width("there", 1.0f) / 8.0;
+        double hello_w = (double)ucad_text_width("Hello", 1.0f) / 8.0;
+        double wide = hello_w > there_w ? hello_w : there_w;
+        expect(there_w > 0.2 && ucad_entity_at(&drawing, there_w * 0.5, -5.0 / 3.0 + 0.5, 0.0) == 0,
+               "a click on the second mtext line hits");
+        ucad_lines_select_box(&drawing, -0.2, -5.0 / 3.0 - 0.2, wide + 0.2, 1.2, 0, 0);
+        expect(drawing.entities[0].selected, "a window keeps both mtext lines");
+        ucad_selection_clear(&drawing);
+        ucad_lines_select_box(&drawing, -0.2, -0.2, wide + 0.2, 1.2, 0, 0);
+        expect(!drawing.entities[0].selected, "a window around the first line misses the second");
+        ucad_lines_select_box(&drawing, wide + 0.2, -0.5, -0.2, -2.0, 1, 0);
+        expect(drawing.entities[0].selected, "a crossing box meets the second mtext line");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_text(&drawing, 5.0, 5.0, 0.0, 0.0, 1.0, 0.0, 1, 2, -1, 0, 0.0, "Hi"),
+           "add middle text");
+    {
+        double ax = 0.0;
+        double ay = 0.0;
+        expect(ucad_entity_at(&drawing, -hi_w * 0.25, 0.0, 0.0) == 0, "middle text hits left of its alignment point");
+        expect(ucad_text_anchor(&drawing, &drawing.entities[0], &ax, &ay) && near(ax, 0.0) && near(ay, 0.0),
+               "middle text puts the grip on the alignment point");
+    }
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_text(&drawing, 0.0, 0.0, 6.0, 0.0, 1.0, 0.0, 5, 0, -1, 0, 0.0, "Fit"), "add fit text");
+    {
+        double ax = 0.0;
+        double ay = 0.0;
+        expect(ucad_entity_at(&drawing, 3.0, 0.5, 0.0) == 0 && ucad_entity_at(&drawing, 7.0, 0.5, 0.0) < 0,
+               "fit text hits along the baseline between its endpoints");
+        expect(ucad_text_anchor(&drawing, &drawing.entities[0], &ax, &ay) && near(ax, 0.0) && near(ay, 0.0),
+               "fit text puts the grip on the first endpoint");
+    }
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadViewport viewport = {0.0f, 0.0f, 200.0f, 100.0f};
+        double hello_w = (double)ucad_text_width("Hello", 1.0f) / 8.0;
+        submit_text(&shell, &view, &tune, &drawing, "text 0,0 Hello");
+        submit_text(&shell, &view, &tune, &drawing, "");
+        expect(shell.text_phase == 0 && count_kind(&drawing, UCAD_ENT_TEXT) == 1, "the text command ends after a blank line");
+        click_world(&shell, &drawing, &view, viewport, hello_w * 0.5, 0.5, 0);
+        expect(drawing.entities[0].selected && drawing.entities[0].color == 256, "a click on the letters selects the text");
+        click_world(&shell, &drawing, &view, viewport, 30.0, 30.0, 0);
+        expect(!drawing.entities[0].selected, "a click off the letters clears the text");
+        click_world(&shell, &drawing, &view, viewport, hello_w * 0.5, 0.5, 0);
+        submit_text(&shell, &view, &tune, &drawing, "move");
+        submit_text(&shell, &view, &tune, &drawing, "0,0");
+        submit_text(&shell, &view, &tune, &drawing, "4,1");
+        expect(strcmp(shell.status, "Move") == 0 && near(drawing.entities[0].x, 4.0) && near(drawing.entities[0].y, 1.0) &&
+                   near(drawing.entities[0].x2, 4.0) && near(drawing.entities[0].y2, 1.0) &&
+                   drawing.entities[0].color == 256,
+               "move shifts the placed text");
+    }
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    {
+        UcadViewport viewport = {0.0f, 0.0f, 400.0f, 300.0f};
+        double hi_w = (double)ucad_text_width("Hi", 1.0f) / 8.0;
+        double hello_w = (double)ucad_text_width("Hello", 1.0f) / 8.0;
+        char shown[32];
+        expect(hi_w > 0.4 && hello_w > 0.4 && ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) &&
+                   ucad_drawing_add_text(&drawing, 0.0, 5.0, 0.0, 5.0, 1.0, 0.0, 0, 0, -1, 0, 0.0, "Hi"),
+               "add a line and text for the card");
+        click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+        expect(drawing.entities[0].selected && !drawing.entities[1].selected && !text_card_open(&shell),
+               "highlighting a line does not open the text card");
+        click_world(&shell, &drawing, &view, viewport, hi_w * 0.5, 5.5, 0);
+        ucad_text_value_text(&drawing, UCAD_TEXT_HEIGHT, shown, sizeof shown);
+        expect(drawing.entities[1].selected && text_card_open(&shell) && shell.panel_open && strcmp(shown, "1") == 0,
+               "highlighting text opens the text card on that height");
+        ucad_text_value_text(&drawing, UCAD_TEXT_ROT, shown, sizeof shown);
+        expect(strcmp(shown, "0") == 0, "the card shows the highlighted rotation");
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_HEIGHT, "");
+        expect(strcmp(shell.status, "Enter a number") == 0 && shell.text_edit == UCAD_TEXT_HEIGHT,
+               "an empty height stays in the field");
+        ucad_text_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+        commit_text_field(&shell, &drawing, UCAD_TEXT_HEIGHT, "0");
+        expect(strcmp(shell.status, "Height must be positive") == 0 && shell.text_edit == UCAD_TEXT_HEIGHT &&
+                   near(drawing.entities[1].u0, 1.0),
+               "a zero height does not change the highlighted text");
+        ucad_text_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+        commit_text_field(&shell, &drawing, UCAD_TEXT_HEIGHT, "3");
+        expect(near(drawing.entities[1].u0, 3.0) && near(drawing.text_height, 1.0) && drawing.modified &&
+                   shell.text_edit == 0 && strcmp(shell.status, "Ready") == 0 &&
+                   drawing.entities[1].color == 256 && drawing.entities[1].truecolor == -1 &&
+                   strcmp(nth_text_string(&drawing, &drawing.entities[1]), "Hi") == 0 &&
+                   near(drawing.entities[1].x, 0.0) && near(drawing.entities[1].y, 5.0),
+               "enter writes the height onto the highlighted text");
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_HEIGHT, "3");
+        expect(!drawing.modified && near(drawing.entities[1].u0, 3.0), "the same height leaves the drawing unmarked");
+        click_world(&shell, &drawing, &view, viewport, 40.0, 40.0, 0);
+        ucad_text_value_text(&drawing, UCAD_TEXT_HEIGHT, shown, sizeof shown);
+        expect(!drawing.entities[1].selected && text_card_open(&shell) && strcmp(shown, "1") == 0,
+               "a click off the text keeps the card and shows the next-text height");
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_HEIGHT, "4");
+        expect(near(drawing.text_height, 4.0) && near(drawing.entities[1].u0, 3.0) && !drawing.modified,
+               "with no text highlighted, enter updates the default only");
+        expect(ucad_drawing_add_text(&drawing, 20.0, 5.0, 20.0, 5.0, 8.0, 0.0, 0, 0, -1, 0, 0.0, "Yo"),
+               "add a second text");
+        ucad_selection_clear(&drawing);
+        drag_world(&shell, &drawing, &view, viewport, -2.0, 4.0, 80.0, 20.0, 0);
+        ucad_text_value_text(&drawing, UCAD_TEXT_HEIGHT, shown, sizeof shown);
+        expect(drawing.entities[1].selected && drawing.entities[2].selected && text_card_open(&shell) &&
+                   strcmp(shown, "*VARIES*") == 0,
+               "a window of unlike text opens the card and shows varies");
+        {
+            UcadPanelHit hit;
+            memset(&hit, 0, sizeof hit);
+            hit.part = UCAD_TEXT_HEIGHT;
+            ucad_text_click(&shell, &drawing, &hit);
+            expect(shell.text_edit == UCAD_TEXT_HEIGHT && shell.text_len == 0, "a varied height starts empty");
+        }
+        commit_text_field(&shell, &drawing, UCAD_TEXT_HEIGHT, "5");
+        ucad_text_value_text(&drawing, UCAD_TEXT_HEIGHT, shown, sizeof shown);
+        expect(near(drawing.entities[1].u0, 5.0) && near(drawing.entities[2].u0, 5.0) && near(drawing.text_height, 4.0) &&
+                   drawing.modified && strcmp(shown, "5") == 0,
+               "enter writes one height onto every highlighted text");
+        ucad_selection_clear(&drawing);
+        click_world(&shell, &drawing, &view, viewport, hi_w * 0.5, 7.0, 0);
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_ROT, "90");
+        expect(near(drawing.entities[1].u1, 90.0) && near(drawing.entities[2].u1, 0.0) && near(drawing.text_rotation, 0.0) &&
+                   near(drawing.entities[1].x, 0.0) && near(drawing.entities[1].y, 5.0) && drawing.modified,
+               "enter writes the rotation onto the highlighted text only");
+        expect(ucad_drawing_add_text(&drawing, 0.0, -5.0, 0.0, -5.0, 1.0, 0.0, 0, 0, -1, 1, 0.0, "Hello"),
+               "add mtext");
+        ucad_selection_clear(&drawing);
+        click_world(&shell, &drawing, &view, viewport, hello_w * 0.5, -4.5, 0);
+        ucad_text_value_text(&drawing, UCAD_TEXT_WIDTH, shown, sizeof shown);
+        expect(drawing.entities[3].selected && (drawing.entities[3].flags & UCAD_TEXT_MTEXT) && strcmp(shown, "0") == 0,
+               "highlighted mtext shows its width");
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_WIDTH, "-1");
+        expect(strcmp(shell.status, "Width must be 0 or greater") == 0 && near(drawing.entities[3].u2, 0.0),
+               "a negative width stays in the field");
+        ucad_text_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+        commit_text_field(&shell, &drawing, UCAD_TEXT_WIDTH, "6");
+        expect(near(drawing.entities[3].u2, 6.0) && near(drawing.text_width, 0.0) && drawing.modified &&
+                   strcmp(nth_text_string(&drawing, &drawing.entities[3]), "Hello") == 0,
+               "enter writes the width onto the highlighted mtext");
+        ucad_selection_clear(&drawing);
+        click_world(&shell, &drawing, &view, viewport, -1.0, 6.0, 0);
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_WIDTH, "2");
+        expect(near(drawing.text_width, 2.0) && near(drawing.entities[1].u2, 0.0) && near(drawing.entities[3].u2, 6.0) &&
+                   !drawing.modified,
+               "width on single-line text updates the next mtext default");
+        ucad_selection_clear(&drawing);
+        drag_world(&shell, &drawing, &view, viewport, -10.0, -10.0, 12.0, 40.0, 0);
+        commit_text_field(&shell, &drawing, UCAD_TEXT_WIDTH, "8");
+        expect(drawing.entities[1].selected && drawing.entities[3].selected && near(drawing.entities[3].u2, 8.0) &&
+                   near(drawing.entities[1].u2, 0.0) && near(drawing.text_width, 2.0) && drawing.modified,
+               "enter writes width onto highlighted mtext and leaves single-line text");
+        UcadStyle *styles = calloc(2, sizeof *styles);
+        expect(styles != NULL, "style table for highlighted text");
+        if (styles) {
+            snprintf(styles[0].name, sizeof styles[0].name, "NOTES");
+            snprintf(styles[1].name, sizeof styles[1].name, "FIXED");
+            styles[1].height = 2.5;
+            drawing.styles = styles;
+            drawing.style_count = 2;
+            drawing.style_cap = 2;
+            ucad_selection_clear(&drawing);
+            click_world(&shell, &drawing, &view, viewport, -1.0, 6.0, 0);
+            drawing.entities[1].style = 1;
+            drawing.modified = 0;
+            ucad_text_value_text(&drawing, UCAD_TEXT_STYLE, shown, sizeof shown);
+            expect(strcmp(shown, "FIXED") == 0 && ucad_text_height_fixed(&drawing) && drawing.text_style == -1,
+                   "a highlighted fixed style supplies the height row");
+            {
+                UcadPanelHit hit;
+                memset(&hit, 0, sizeof hit);
+                hit.part = UCAD_TEXT_HEIGHT;
+                ucad_text_click(&shell, &drawing, &hit);
+            }
+            expect(strcmp(shell.status, "Style height is fixed") == 0 && shell.text_edit == 0 &&
+                       near(drawing.entities[1].u0, 5.0) && !drawing.modified,
+                   "height on highlighted fixed-style text does not open");
+            pick_text_choice(&shell, &drawing, UCAD_TEXT_STYLE, 0);
+            ucad_text_value_text(&drawing, UCAD_TEXT_STYLE, shown, sizeof shown);
+            expect(drawing.entities[1].style == 0 && near(drawing.entities[1].u0, 5.0) && drawing.text_style == -1 &&
+                       drawing.modified && strcmp(shown, "NOTES") == 0 && shell.text_menu == 0,
+                   "a style choice updates the highlighted text");
+            drawing.modified = 0;
+            pick_text_choice(&shell, &drawing, UCAD_TEXT_STYLE, 1);
+            expect(drawing.entities[1].style == 1 && near(drawing.entities[1].u0, 2.5) && drawing.modified &&
+                       drawing.entities[2].style == -1,
+                   "a fixed style writes its height onto the highlighted text");
+            drawing.modified = 0;
+            pick_text_choice(&shell, &drawing, UCAD_TEXT_JUST, 7);
+            ucad_text_value_text(&drawing, UCAD_TEXT_JUST, shown, sizeof shown);
+            expect(drawing.entities[1].align_h == 1 && drawing.entities[1].align_v == 0 && drawing.text_align_h == 0 &&
+                       drawing.text_align_v == 0 && drawing.entities[2].align_h == 0 && drawing.modified &&
+                       strcmp(shown, "Center") == 0 && near(drawing.entities[1].x, 0.0),
+                   "a justification choice updates the highlighted text");
+        }
+        expect(ucad_drawing_add_text(&drawing, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 5, 0, -1, 0, 0.0, "Fit"), "add fit text");
+        ucad_selection_clear(&drawing);
+        click_world(&shell, &drawing, &view, viewport, 2.0, 0.5, 0);
+        ucad_text_value_text(&drawing, UCAD_TEXT_ROT, shown, sizeof shown);
+        expect(drawing.entities[4].selected && !drawing.entities[1].selected && strcmp(shown, "0") == 0,
+               "fit text shows the baseline angle");
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_ROT, "90");
+        expect(near(drawing.entities[4].x, 0.0) && near(drawing.entities[4].y, 0.0) && near(drawing.entities[4].x2, 0.0) &&
+                   near(drawing.entities[4].y2, 4.0) && near(drawing.entities[4].u1, 90.0) &&
+                   near(drawing.entities[2].u1, 0.0) && drawing.modified,
+               "enter turns highlighted fit text about its first endpoint");
+        drawing.modified = 0;
+        commit_text_field(&shell, &drawing, UCAD_TEXT_ROT, "90");
+        expect(!drawing.modified && near(drawing.entities[4].y2, 4.0), "the same fit angle leaves the drawing unmarked");
+
+        ucad_selection_clear(&drawing);
+        ucad_shell_init(&shell);
+        submit_text(&shell, &view, &tune, &drawing, "move");
+        expect(strcmp(shell.status, "Select objects:") == 0 && !text_card_open(&shell),
+               "move starts without the text card");
+        {
+            double yo_w = (double)ucad_text_width("Yo", 1.0f) / 8.0 * 5.0;
+            char point[64];
+            snprintf(point, sizeof point, "%.4f,%.4f", 20.0 + yo_w * 0.5, 7.5);
+            submit_text(&shell, &view, &tune, &drawing, point);
+        }
+        expect(drawing.entities[2].selected && !drawing.entities[1].selected && text_card_open(&shell) &&
+                   strcmp(shell.status, "Select objects:") == 0,
+               "a typed select of text opens the text card and stays in the command");
+        ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+        expect(shell.pick_phase == UCAD_PICK_NONE && text_card_open(&shell) && strcmp(shell.status, "*Cancel*") == 0,
+               "cancel leaves the text card open");
+
+        ucad_shell_init(&shell);
+        ucad_shell_show_style(&shell);
+        ucad_shell_show_layers(&shell, &drawing);
+        ucad_shell_show_units(&shell);
+        ucad_shell_show_hatch(&shell);
+        ucad_selection_clear(&drawing);
+        click_world(&shell, &drawing, &view, viewport, 20.0 + 0.2, 7.5, 0);
+        expect(shell.card_count == 4 && !text_card_open(&shell) && drawing.entities[2].selected,
+               "highlighting text does not replace a card when the column is full");
+    }
+
+    ucad_drawing_free(&drawing);
+}
+
+static int line_card_open(const UcadShell *shell)
+{
+    if (!shell) {
+        return 0;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_LINE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void commit_line_field(UcadShell *shell, UcadDrawing *drawing, const char *text)
+{
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_LINE_LTSCALE;
+    ucad_line_click(shell, drawing, &hit);
+    snprintf(shell->line_text, sizeof shell->line_text, "%s", text ? text : "");
+    shell->line_len = (int)strlen(shell->line_text);
+    shell->line_caret = shell->line_len;
+    ucad_line_input(shell, drawing, UCAD_KEY_RETURN, 0, 0);
+}
+
+static void pick_line_choice(UcadShell *shell, UcadDrawing *drawing, int part, int value)
+{
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.part = part;
+    ucad_line_click(shell, drawing, &hit);
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_LINE_CHOICE;
+    hit.value = value;
+    ucad_line_click(shell, drawing, &hit);
+}
+
+static int pattern_matches(const UcadDrawing *drawing, const char *name, const double *dash, int ndash)
+{
+    int at = ucad_ltype_find(drawing, name);
+    if (!drawing || at < 0 || !drawing->ltypes || !drawing->scalars || drawing->ltypes[at].ndash != ndash) {
+        return 0;
+    }
+    int base = drawing->ltypes[at].dash0;
+    for (int i = 0; i < ndash; i++) {
+        if (base + i < 0 || base + i >= drawing->scalar_count || !near(drawing->scalars[base + i], dash[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_line_style(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    const double hidden_pat[2] = {0.25, -0.125};
+    const double center_pat[4] = {1.25, -0.25, 0.25, -0.25};
+    const double phantom_pat[6] = {1.25, -0.25, 0.25, -0.25, 0.25, -0.25};
+    const double dashed_pat[2] = {0.5, -0.25};
+    const double mypat[2] = {1.0, -0.5};
+    char shown[64];
+
+    expect(drawing.line_color == 256 && drawing.line_ltype == -1 && drawing.line_weight == -1 &&
+               near(drawing.line_ltscale, 1.0) && ucad_line_row_count(shell.line_open) == 7,
+           "a new drawing starts bylayer with both line sections open");
+    {
+        static const char *want[] = {"ByLayer", "ByBlock", "Continuous", "Dashed",
+                                     "Dotted",  "Hidden",  "Center",      "Phantom"};
+        int labels_ok = ucad_line_choice_count(&drawing, UCAD_LINE_MENU_LTYPE) == 8;
+        for (int i = 0; i < 8; i++) {
+            ucad_line_choice_text(&drawing, UCAD_LINE_MENU_LTYPE, i, shown, sizeof shown);
+            if (strcmp(shown, want[i]) != 0) {
+                labels_ok = 0;
+            }
+        }
+        expect(labels_ok, "the linetype list offers the standard patterns");
+    }
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && drawing.entities[0].color == 256 &&
+               drawing.entities[0].truecolor == -1 && drawing.entities[0].ltype == -1 &&
+               drawing.entities[0].weight == -1 && near(drawing.entities[0].ltscale, 1.0),
+           "a new line copies the bylayer stroke");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "lstyle");
+    expect(strcmp(shell.status, "Line") == 0 && line_card_open(&shell) && !drawing.modified,
+           "lstyle opens the line card without marking the drawing");
+    submit_text(&shell, &view, &tune, &drawing, "ls");
+    expect(strcmp(shell.status, "Unknown command: ls") == 0, "ls is completion only");
+    submit_text(&shell, &view, &tune, &drawing, "lt");
+    expect(strcmp(shell.status, "Unknown command: lt") == 0, "lt is completion only");
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "lstyle") == NULL && strstr(shell.status, "ltype <name>") != NULL,
+           "help lists ltype and omits lstyle");
+
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "lstyle hidden 1,-1");
+    expect(strcmp(shell.status, "Linetype hidden already exists") == 0 && ucad_ltype_find(&drawing, "HIDDEN") < 0 &&
+               drawing.line_ltype == -1 && !drawing.modified,
+           "a reserved name cannot be redefined before it exists");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle center");
+    expect(strcmp(shell.status, "Linetype Center") == 0 && pattern_matches(&drawing, "CENTER", center_pat, 4) &&
+               drawing.line_ltype == ucad_ltype_find(&drawing, "CENTER") && !drawing.modified,
+           "lstyle center creates the pattern and makes it current");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle hidden");
+    expect(strcmp(shell.status, "Linetype Hidden") == 0 && pattern_matches(&drawing, "HIDDEN", hidden_pat, 2),
+           "lstyle hidden creates the hidden pattern");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle phantom");
+    expect(strcmp(shell.status, "Linetype Phantom") == 0 && pattern_matches(&drawing, "PHANTOM", phantom_pat, 6),
+           "lstyle phantom creates the phantom pattern");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle mypat 1,-0.5");
+    expect(strcmp(shell.status, "Linetype mypat") == 0 && pattern_matches(&drawing, "mypat", mypat, 2) &&
+               drawing.line_ltype == ucad_ltype_find(&drawing, "mypat") && !drawing.modified,
+           "lstyle name dashes defines a pattern and makes it current");
+    ucad_line_choice_text(&drawing, UCAD_LINE_MENU_LTYPE, 8, shown, sizeof shown);
+    expect(ucad_line_choice_count(&drawing, UCAD_LINE_MENU_LTYPE) == 9 && strcmp(shown, "mypat") == 0,
+           "a custom pattern is listed after the standard linetypes");
+    drawing.line_ltype = -1;
+    submit_text(&shell, &view, &tune, &drawing, "lstyle mypat 2,-1");
+    expect(strcmp(shell.status, "Linetype mypat already exists") == 0 && pattern_matches(&drawing, "mypat", mypat, 2) &&
+               drawing.line_ltype == -1,
+           "defining an existing name keeps the pattern");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle nope");
+    expect(strcmp(shell.status, "Unknown linetype nope") == 0, "an unknown linetype is reported");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle foo");
+    expect(strcmp(shell.status, "Unknown linetype foo") == 0, "a name without dashes is unknown");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle foo 1,x");
+    expect(strcmp(shell.status, "Linetype pattern required") == 0 && ucad_ltype_find(&drawing, "foo") < 0,
+           "a bad pattern is rejected");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle bylayer");
+    expect(strcmp(shell.status, "Linetype ByLayer") == 0 && drawing.line_ltype == -1, "lstyle bylayer clears the pattern");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle continuous");
+    expect(strcmp(shell.status, "Linetype Continuous") == 0 && drawing.line_ltype == -3, "lstyle continuous stores -3");
+    submit_text(&shell, &view, &tune, &drawing, "ltype dashed");
+    expect(strcmp(shell.status, "Linetype Dashed") == 0 && pattern_matches(&drawing, "DASHED", dashed_pat, 2) &&
+               drawing.entities[0].ltype == -1 && drawing.modified,
+           "ltype still sets the current layer");
+    drawing.modified = 0;
+    drawing.line_color = 1;
+    drawing.line_ltype = -3;
+    drawing.line_weight = 25;
+    drawing.line_ltscale = 2.0;
+    expect(ucad_drawing_add_point(&drawing, 1.0, 1.0) && drawing.entities[1].kind == UCAD_ENT_POINT &&
+               drawing.entities[1].color == 1 && drawing.entities[1].ltype == -3 && drawing.entities[1].weight == 25 &&
+               near(drawing.entities[1].ltscale, 2.0),
+           "a new point copies the line card");
+    expect(ucad_drawing_add_circle(&drawing, 4.0, 4.0, 1.0) && drawing.entities[2].color == 1 &&
+               drawing.entities[2].ltype == -3,
+           "a new circle copies the line card");
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 4.0, 2.0) && drawing.entities[3].color == 1,
+           "a new rectangle copies the line card");
+    expect(ucad_drawing_add_text(&drawing, 0.0, 8.0, 0.0, 8.0, 1.0, 0.0, 0, 0, -1, 0, 0.0, "Hi") &&
+               drawing.entities[4].color == 256 && drawing.entities[4].ltype == -1 &&
+               near(drawing.entities[4].ltscale, 1.0),
+           "text stays bylayer");
+    drawing.line_color = 5;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0),
+           "two bylayer lines before a fillet");
+    int fillet_base = drawing.ent_count - 2;
+    drawing.entities[fillet_base].color = 256;
+    drawing.entities[fillet_base].ltype = -1;
+    drawing.entities[fillet_base + 1].color = 256;
+    drawing.line_color = 5;
+    expect(ucad_lines_fillet(&drawing, fillet_base, fillet_base + 1, 10.0, 0.0, 0.0, 10.0, 2.0, 1) == 1,
+           "fillet still builds an arc");
+    {
+        const UcadEntity *arc = find_kind(&drawing, UCAD_ENT_ARC);
+        expect(arc && arc->color == 256 && arc->ltype == -1 && arc->truecolor == -1,
+               "a fillet keeps the source stroke");
+    }
+    drawing.entities[3].selected = 1;
+    drawing.line_color = 3;
+    int before_explode = drawing.ent_count;
+    expect(ucad_entities_explode(&drawing) >= 1, "explode the stamped rectangle");
+    int exploded_ok = 1;
+    for (int i = before_explode; i < drawing.ent_count; i++) {
+        if (drawing.entities[i].kind == UCAD_ENT_LINE && drawing.entities[i].color != 1) {
+            exploded_ok = 0;
+        }
+    }
+    expect(exploded_ok, "exploded edges keep the rectangle stroke");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    UcadViewport viewport = {0.0f, 0.0f, 400.0f, 300.0f};
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) &&
+               ucad_drawing_add_text(&drawing, 0.0, 5.0, 0.0, 5.0, 1.0, 0.0, 0, 0, -1, 0, 0.0, "Hi"),
+           "add a line and text for the line card");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    ucad_line_value_text(&drawing, UCAD_LINE_COLOR, shown, sizeof shown);
+    expect(drawing.entities[0].selected && line_card_open(&shell) && !text_card_open(&shell) &&
+               strcmp(shown, "ByLayer") == 0,
+           "highlighting a line opens the line card");
+    drawing.entities[0].truecolor = 0x112233;
+    drawing.modified = 0;
+    pick_line_choice(&shell, &drawing, UCAD_LINE_COLOR, 2);
+    expect(drawing.entities[0].color == 1 && drawing.entities[0].truecolor == -1 && drawing.line_color == 256 &&
+               drawing.modified && shell.line_menu == 0,
+           "a color choice writes the highlighted line and clears truecolor");
+    drawing.modified = 0;
+    pick_line_choice(&shell, &drawing, UCAD_LINE_COLOR, 2);
+    expect(!drawing.modified && drawing.entities[0].color == 1, "the same color leaves the drawing unmarked");
+    pick_line_choice(&shell, &drawing, UCAD_LINE_LTYPE, 2);
+    expect(drawing.entities[0].ltype == -3 && drawing.line_ltype == -1 && drawing.modified,
+           "continuous on the highlighted line stores -3");
+    drawing.modified = 0;
+    pick_line_choice(&shell, &drawing, UCAD_LINE_LTYPE, 3);
+    expect(pattern_matches(&drawing, "DASHED", dashed_pat, 2) &&
+               drawing.entities[0].ltype == ucad_ltype_find(&drawing, "DASHED") && drawing.line_ltype == -1 &&
+               drawing.modified,
+           "dashed on the highlighted line creates the pattern");
+    int weight_choice = -1;
+    for (int i = 0; i < ucad_lineweight_standard_count(); i++) {
+        if (ucad_lineweight_standard_at(i) == 25) {
+            weight_choice = 3 + i;
+        }
+    }
+    drawing.modified = 0;
+    pick_line_choice(&shell, &drawing, UCAD_LINE_WEIGHT, weight_choice);
+    ucad_line_value_text(&drawing, UCAD_LINE_WEIGHT, shown, sizeof shown);
+    expect(weight_choice > 2 && drawing.entities[0].weight == 25 && drawing.line_weight == -1 &&
+               strcmp(shown, "0.25 mm") == 0 && drawing.modified && drawing.lwdisplay,
+           "a lineweight choice writes the highlighted line and shows lineweights");
+    int heavy = -1;
+    for (int i = 0; i < ucad_lineweight_standard_count(); i++) {
+        if (ucad_lineweight_standard_at(i) == 50) {
+            heavy = 3 + i;
+        }
+    }
+    pick_line_choice(&shell, &drawing, UCAD_LINE_WEIGHT, heavy);
+    int text_kind = drawing.entities[1].kind;
+    drawing.entities[1].kind = UCAD_ENT_NONE;
+    UcadFrame weight_frame;
+    memset(&weight_frame, 0, sizeof weight_frame);
+    ucad_drawing_draw(&weight_frame, &view, viewport, &drawing);
+    float mid_x = floorf(200.0f + 5.0f * 16.0f) + 0.5f;
+    float mid_y = floorf(150.0f) + 0.5f;
+    int stroke_blue = 0;
+    for (int i = 0; i < weight_frame.tri_count; i++) {
+        if (point_in_tri(mid_x, mid_y, &weight_frame.tris[i]) &&
+            same_rgb(weight_frame.tris[i].color, 0x007ACC)) {
+            stroke_blue = 1;
+        }
+    }
+    expect(heavy > 2 && drawing.entities[0].weight == 50 && weight_frame.tri_count >= 2 && stroke_blue &&
+               drawing.entities[0].color == 1,
+           "a selected 0.50 mm line is drawn blue across the stroke");
+    ucad_frame_free(&weight_frame);
+    drawing.entities[1].kind = text_kind;
+    {
+        UcadDrawing corner;
+        UcadFrame joint;
+        ucad_drawing_init(&corner);
+        memset(&joint, 0, sizeof joint);
+        expect(ucad_drawing_add_line(&corner, 0.0, 0.0, 4.0, 0.0) &&
+                   ucad_drawing_add_line(&corner, 4.0, 0.0, 4.0, 4.0) &&
+                   ucad_drawing_add_circle(&corner, 0.0, 6.0, 0.5),
+               "a corner and a circle for a wide stroke");
+        corner.lwdisplay = 1;
+        corner.entities[0].weight = 200;
+        corner.entities[1].weight = 200;
+        corner.entities[2].weight = 200;
+        ucad_drawing_draw(&joint, &view, viewport, &corner);
+        float half = (float)((200.0 / 100.0) * 96.0 / 25.4 * 0.5);
+        float cx = floorf(200.0f + 4.0f * 16.0f) + 0.5f;
+        float cy = floorf(150.0f) + 0.5f;
+        float inset = half * 0.55f;
+        int joined = 0;
+        int ear = 0;
+        float vx = floorf(200.0f + 0.5f * 16.0f) + 0.5f;
+        float vy = floorf(150.0f - 6.0f * 16.0f) + 0.5f;
+        int round_circle = 0;
+        int circle_past = 0;
+        for (int i = 0; i < joint.tri_count; i++) {
+            const UcadTri *tri = &joint.tris[i];
+            if (point_in_tri(cx + inset, cy + inset, tri)) {
+                joined = 1;
+            }
+            if (point_in_tri(cx + half * 1.7f, cy + half * 1.7f, tri)) {
+                ear = 1;
+            }
+            if (point_in_tri(vx + half * 0.7f, vy, tri)) {
+                round_circle = 1;
+            }
+            if (point_in_tri(vx + half * 1.6f, vy, tri)) {
+                circle_past = 1;
+            }
+        }
+        expect(joined && !ear && round_circle && !circle_past, "a wide corner and a wide circle stay continuous");
+        ucad_frame_free(&joint);
+        ucad_drawing_free(&corner);
+    }
+    drawing.modified = 0;
+    commit_line_field(&shell, &drawing, "");
+    expect(strcmp(shell.status, "Enter a number") == 0 && shell.line_edit == UCAD_LINE_LTSCALE,
+           "an empty linetype scale stays in the field");
+    ucad_line_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+    commit_line_field(&shell, &drawing, "0");
+    expect(strcmp(shell.status, "Linetype scale must be positive") == 0 && shell.line_edit == UCAD_LINE_LTSCALE &&
+               near(drawing.entities[0].ltscale, 1.0),
+           "a zero linetype scale does not change the line");
+    ucad_line_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+    commit_line_field(&shell, &drawing, "-1");
+    expect(strcmp(shell.status, "Linetype scale must be positive") == 0 && near(drawing.entities[0].ltscale, 1.0),
+           "a negative linetype scale does not change the line");
+    ucad_line_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+    commit_line_field(&shell, &drawing, "2");
+    expect(near(drawing.entities[0].ltscale, 2.0) && near(drawing.line_ltscale, 1.0) && drawing.modified &&
+               shell.line_edit == 0 && strcmp(shell.status, "Ready") == 0 && drawing.entities[1].color == 256,
+           "enter writes the highlighted linetype scale");
+    drawing.modified = 0;
+    commit_line_field(&shell, &drawing, "2");
+    expect(!drawing.modified, "the same linetype scale leaves the drawing unmarked");
+    click_world(&shell, &drawing, &view, viewport, 40.0, 40.0, 0);
+    ucad_line_value_text(&drawing, UCAD_LINE_COLOR, shown, sizeof shown);
+    expect(!drawing.entities[0].selected && line_card_open(&shell) && strcmp(shown, "ByLayer") == 0,
+           "clearing the selection leaves the line card on the defaults");
+    drawing.modified = 0;
+    pick_line_choice(&shell, &drawing, UCAD_LINE_COLOR, 4);
+    expect(drawing.line_color == 3 && !drawing.modified && drawing.entities[0].color == 1,
+           "with nothing highlighted the color is the next stroke");
+    expect(ucad_drawing_add_line(&drawing, 20.0, 0.0, 30.0, 0.0) && drawing.entities[2].color == 3 &&
+               drawing.entities[0].color == 1,
+           "the next line uses the line card color");
+
+    ucad_selection_clear(&drawing);
+    drawing.entities[0].ltype = -1;
+    drawing.entities[2].ltype = -3;
+    drawing.entities[0].ltscale = 1.0;
+    drawing.entities[2].ltscale = 4.0;
+    drawing.entities[0].selected = 1;
+    drawing.entities[2].selected = 1;
+    ucad_line_value_text(&drawing, UCAD_LINE_LTYPE, shown, sizeof shown);
+    expect(strcmp(shown, "*VARIES*") == 0 && ucad_line_choice_selected(&drawing, UCAD_LINE_MENU_LTYPE) == -1,
+           "different linetypes read *VARIES*");
+    ucad_line_value_text(&drawing, UCAD_LINE_LTSCALE, shown, sizeof shown);
+    expect(strcmp(shown, "*VARIES*") == 0, "different linetype scales read *VARIES*");
+    {
+        UcadPanelHit hit;
+        memset(&hit, 0, sizeof hit);
+        hit.part = UCAD_LINE_LTSCALE;
+        ucad_line_click(&shell, &drawing, &hit);
+    }
+    expect(shell.line_len == 0, "a varying linetype scale starts the field empty");
+    ucad_line_input(&shell, &drawing, UCAD_KEY_ESCAPE, 0, 0);
+    drawing.modified = 0;
+    commit_line_field(&shell, &drawing, "3");
+    expect(near(drawing.entities[0].ltscale, 3.0) && near(drawing.entities[2].ltscale, 3.0) &&
+               near(drawing.line_ltscale, 1.0) && drawing.modified && drawing.entities[1].ltscale == 1.0,
+           "enter writes every highlighted stroke and leaves text alone");
+
+    ucad_shell_init(&shell);
+    ucad_selection_clear(&drawing);
+    drag_world(&shell, &drawing, &view, viewport, -2.0, -1.0, 16.0, 12.0, 0);
+    expect(drawing.entities[0].selected && drawing.entities[1].selected && line_card_open(&shell) &&
+               text_card_open(&shell),
+           "a window of a line and text opens both cards");
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_shell_show_units(&shell);
+    ucad_shell_show_hatch(&shell);
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    expect(shell.card_count == 4 && !line_card_open(&shell) && drawing.entities[0].selected,
+           "highlighting a line does not replace a card when the column is full");
+
+    ucad_shell_init(&shell);
+    ucad_selection_clear(&drawing);
+    drawing.entities[0].kind = UCAD_ENT_ELLIPSE;
+    drawing.entities[0].selected = 1;
+    ucad_line_reveal_selection(&shell, &drawing);
+    expect(line_card_open(&shell), "a selected ellipse opens the line card");
+    ucad_shell_init(&shell);
+    ucad_selection_clear(&drawing);
+    drawing.entities[0].kind = UCAD_ENT_LINE;
+    drawing.entities[0].block_owned = 1;
+    drawing.entities[0].selected = 1;
+    ucad_line_reveal_selection(&shell, &drawing);
+    expect(!line_card_open(&shell), "block-owned geometry does not open the line card");
+    drawing.entities[0].block_owned = 0;
+    drawing.entities[0].selected = 0;
+    if (drawing.entities[1].kind == UCAD_ENT_TEXT) {
+        drawing.entities[1].selected = 1;
+    }
+    ucad_line_reveal_selection(&shell, &drawing);
+    expect(!line_card_open(&shell), "highlighted text does not open the line card by itself");
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "lstyle");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.draw_mode == UCAD_DRAW_LINE,
+           "during line, lstyle is a point keyword");
+
+    ucad_drawing_free(&drawing);
+    ucad_shell_init(&shell);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -9504,6 +11124,8 @@ int ucad_self_test(void)
     test_units();
     test_hatch();
     test_settings();
+    test_text();
+    test_line_style();
     test_circles();
     test_select();
     test_circle_select();
@@ -9511,6 +11133,7 @@ int ucad_self_test(void)
     test_move();
     test_copy();
     test_mirror();
+    test_rotate();
     test_erase();
     test_trim();
     if (!ucad_gpu_self_test()) {

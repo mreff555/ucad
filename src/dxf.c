@@ -66,6 +66,8 @@ typedef struct Scratch {
     int align_h;
     int align_v;
     int mtext_att;
+    int have_mtext_w;
+    double mtext_w;
     int vert_open;
     int vflags;
     double x, y, x2, y2;
@@ -309,6 +311,8 @@ void ucad_drawing_init(UcadDrawing *drawing)
     drawing->lunits = 2;
     drawing->luprec = 4;
     ucad_hatch_reset(drawing);
+    ucad_text_reset(drawing);
+    ucad_line_reset(drawing);
 }
 
 static int units_set_int(UcadDrawing *drawing, int *field, int value, int lo, int hi)
@@ -830,6 +834,32 @@ static UcadEntity *new_model_entity(UcadDrawing *drawing)
     return entity;
 }
 
+/* The next line, point, rectangle, or circle copies the Line card.
+   Derived geometry keeps the source look after new_model_entity. */
+static void stamp_line_style(const UcadDrawing *drawing, UcadEntity *entity)
+{
+    int color = 256;
+    int ltype = -1;
+    int weight = -1;
+    double scale = 1.0;
+    if (drawing) {
+        if (drawing->line_color == 0 || drawing->line_color == 256 ||
+            (drawing->line_color >= 1 && drawing->line_color <= 255)) {
+            color = drawing->line_color;
+        }
+        ltype = drawing->line_ltype;
+        weight = drawing->line_weight;
+        if (isfinite(drawing->line_ltscale) && drawing->line_ltscale > 0.0) {
+            scale = drawing->line_ltscale;
+        }
+    }
+    entity->color = color;
+    entity->truecolor = -1;
+    entity->ltype = ltype;
+    entity->weight = weight;
+    entity->ltscale = scale;
+}
+
 static int push_vert(UcadDrawing *drawing, double x, double y)
 {
     if (!grow_to((void **)&drawing->verts, &drawing->vert_cap, drawing->vert_count + 1, DXF_MAX_VERTS,
@@ -858,6 +888,7 @@ int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1,
     entity->y = y0;
     entity->x2 = x1;
     entity->y2 = y1;
+    stamp_line_style(drawing, entity);
     drawing->modified = 1;
     return 1;
 }
@@ -871,6 +902,7 @@ int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y)
     entity->kind = UCAD_ENT_POINT;
     entity->x = x;
     entity->y = y;
+    stamp_line_style(drawing, entity);
     drawing->modified = 1;
     return 1;
 }
@@ -895,6 +927,46 @@ int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1,
     entity->flags = UCAD_POLY_CLOSED;
     entity->vert0 = base;
     entity->nvert = 4;
+    stamp_line_style(drawing, entity);
+    drawing->modified = 1;
+    return 1;
+}
+
+static int intern_text(UcadDrawing *drawing, const char *text);
+
+int ucad_drawing_add_text(UcadDrawing *drawing, double x, double y, double x2, double y2, double height,
+                          double rotation, int align_h, int align_v, int style, int mtext, double width,
+                          const char *string)
+{
+    if (!drawing || !(height > 0.0) || !isfinite(height) || !isfinite(x) || !isfinite(y) || !isfinite(x2) ||
+        !isfinite(y2) || !isfinite(rotation)) {
+        return 0;
+    }
+    if (mtext && (!isfinite(width) || width < 0.0)) {
+        width = 0.0;
+    }
+    UcadEntity *entity = new_model_entity(drawing);
+    if (!entity) {
+        return 0;
+    }
+    int at = intern_text(drawing, string ? string : "");
+    if (at < 0) {
+        drawing->ent_count--;
+        return 0;
+    }
+    entity->kind = UCAD_ENT_TEXT;
+    entity->x = x;
+    entity->y = y;
+    entity->x2 = x2;
+    entity->y2 = y2;
+    entity->u0 = height;
+    entity->u1 = rotation;
+    entity->u2 = mtext ? width : 0.0;
+    entity->align_h = align_h;
+    entity->align_v = align_v;
+    entity->style = style;
+    entity->text0 = at;
+    entity->flags = mtext ? UCAD_TEXT_MTEXT : 0;
     drawing->modified = 1;
     return 1;
 }
@@ -912,6 +984,7 @@ int ucad_drawing_add_circle(UcadDrawing *drawing, double x, double y, double rad
     entity->x = x;
     entity->y = y;
     entity->u0 = radius;
+    stamp_line_style(drawing, entity);
     drawing->modified = 1;
     return 1;
 }
@@ -1898,6 +1971,19 @@ static int ensure_ltype(UcadDrawing *drawing, const char *name, const double *da
     return drawing->ltype_count++;
 }
 
+int ucad_ltype_find(const UcadDrawing *drawing, const char *name)
+{
+    return find_ltype(drawing, name);
+}
+
+int ucad_ltype_ensure(UcadDrawing *drawing, const char *name, const double *dash, int ndash)
+{
+    if (!drawing || !name || !name[0] || ndash < 0 || (ndash > 0 && !dash)) {
+        return -1;
+    }
+    return ensure_ltype(drawing, name, dash, ndash);
+}
+
 static int ltype_alias(const char *name)
 {
     if (!name || !name[0]) {
@@ -1926,6 +2012,19 @@ static int layer_is_continuous(const UcadLayer *layer)
 
 static const int k_lineweights[] = {0,   5,   9,   13,  15,  18,  20,  25,  30,  35,  40,  50,
                                     53,  60,  70,  80,  90,  100, 106, 120, 140, 158, 200, 211};
+
+int ucad_lineweight_standard_count(void)
+{
+    return (int)(sizeof k_lineweights / sizeof k_lineweights[0]);
+}
+
+int ucad_lineweight_standard_at(int index)
+{
+    if (index < 0 || index >= ucad_lineweight_standard_count()) {
+        return -9999;
+    }
+    return k_lineweights[index];
+}
 
 static int lineweight_known(int hundredths)
 {
@@ -2514,7 +2613,11 @@ static void mtext_append(char *dst, int *len, int cap, const char *src)
             }
             unsigned char next = (unsigned char)src[i + 1];
             i += 2;
-            if (next == 'P' || next == 'p' || next == '~') {
+            if (next == 'P' || next == 'p') {
+                dst[(*len)++] = '\n';
+                continue;
+            }
+            if (next == '~') {
                 dst[(*len)++] = ' ';
                 continue;
             }
@@ -2699,6 +2802,11 @@ static int take_group(DxfIn *in, UcadDrawing *drawing, Scratch *scratch, int kin
         return 1;
     }
     if (code == 41) {
+        if (kind == READ_MTEXT) {
+            scratch->mtext_w = num(in->value);
+            scratch->have_mtext_w = 1;
+            return 1;
+        }
         scratch->u1 = num(in->value);
         scratch->sx = scratch->u1;
         scratch->have_sx = 1;
@@ -2898,6 +3006,10 @@ static int commit_entity(DxfIn *in, UcadDrawing *drawing, Scratch *scratch, int 
         if (kind == READ_MTEXT) {
             mtext_alignment(scratch->mtext_att, &entity->align_h, &entity->align_v);
             entity->flags = UCAD_TEXT_MTEXT;
+            entity->u2 = 0.0;
+            if (scratch->have_mtext_w && isfinite(scratch->mtext_w) && scratch->mtext_w > 0.0) {
+                entity->u2 = scratch->mtext_w;
+            }
         } else if (kind == READ_ATTRIB) {
             entity->flags = UCAD_TEXT_ATTRIB;
         }
@@ -6415,6 +6527,38 @@ static void paint_thick(Walk *walk, float x0, float y0, float x1, float y1, floa
     ucad_frame_tri(walk->frame, b);
 }
 
+/* Twelve slices keep a point at 0.7 of the radius inside the polygon. */
+static void paint_disc(Walk *walk, float x, float y, float radius, UcadColor color)
+{
+    const int slices = 12;
+    if (!walk->frame || !(radius > 0.0f)) {
+        return;
+    }
+    for (int i = 0; i < slices; i++) {
+        float a0 = (float)((double)i * (k_pi * 2.0) / (double)slices);
+        float a1 = (float)((double)(i + 1) * (k_pi * 2.0) / (double)slices);
+        UcadTri tri;
+        tri.color = color;
+        tri.x0 = x;
+        tri.y0 = y;
+        tri.x1 = x + cosf(a0) * radius;
+        tri.y1 = y + sinf(a0) * radius;
+        tri.x2 = x + cosf(a1) * radius;
+        tri.y2 = y + sinf(a1) * radius;
+        ucad_frame_tri(walk->frame, tri);
+    }
+}
+
+/* An end on the viewport boundary is a clip, including an xline that pixel-snaps inside. */
+static int end_inside(const UcadViewport *vp, float x, float y)
+{
+    float xmin = vp->x + 0.5f;
+    float ymin = vp->y + 0.5f;
+    float xmax = vp->x + vp->w - 0.5f;
+    float ymax = vp->y + vp->h - 0.5f;
+    return x > xmin && y > ymin && x < xmax && y < ymax;
+}
+
 static void paint_world(Walk *walk, double x0, double y0, double x1, double y1, UcadColor color)
 {
     if (!walk->frame || !walk->view) {
@@ -6426,10 +6570,14 @@ static void paint_world(Walk *walk, double x0, double y0, double x1, double y1, 
     double sy1 = 0.0;
     ucad_view_world_to_screen(walk->view, walk->viewport, x0, y0, &sx0, &sy0);
     ucad_view_world_to_screen(walk->view, walk->viewport, x1, y1, &sx1, &sy1);
-    float ax = floorf((float)sx0) + 0.5f;
-    float ay = floorf((float)sy0) + 0.5f;
-    float bx = floorf((float)sx1) + 0.5f;
-    float by = floorf((float)sy1) + 0.5f;
+    float sax = floorf((float)sx0) + 0.5f;
+    float say = floorf((float)sy0) + 0.5f;
+    float sbx = floorf((float)sx1) + 0.5f;
+    float sby = floorf((float)sy1) + 0.5f;
+    float ax = sax;
+    float ay = say;
+    float bx = sbx;
+    float by = sby;
     if (!ucad_clip_line(&ax, &ay, &bx, &by, walk->viewport.x, walk->viewport.y,
                         walk->viewport.x + walk->viewport.w, walk->viewport.y + walk->viewport.h)) {
         return;
@@ -6444,7 +6592,45 @@ static void paint_world(Walk *walk, double x0, double y0, double x1, double y1, 
         ucad_frame_line(walk->frame, line);
         return;
     }
-    paint_thick(walk, ax, ay, bx, by, walk->weight_px, color);
+    /* A disc on an unclipped end is the round cap. Segments that share that
+     * vertex get a round join from the same disc. A clipped end stays square.
+     * The quad tucks into the disc so the shared edge does not crack. Extending
+     * by the full radius would leave square corners outside the disc. */
+    int cap0 = fabsf(ax - sax) < 0.01f && fabsf(ay - say) < 0.01f &&
+               end_inside(&walk->viewport, (float)sx0, (float)sy0);
+    int cap1 = fabsf(bx - sbx) < 0.01f && fabsf(by - sby) < 0.01f &&
+               end_inside(&walk->viewport, (float)sx1, (float)sy1);
+    float half = walk->weight_px * 0.5f;
+    float dx = sbx - sax;
+    float dy = sby - say;
+    float len = hypotf(dx, dy);
+    float qx0 = ax;
+    float qy0 = ay;
+    float qx1 = bx;
+    float qy1 = by;
+    if (len >= 1.0e-4f) {
+        float tuck = 0.5f;
+        if (tuck > half) {
+            tuck = half * 0.25f;
+        }
+        float ux = dx / len;
+        float uy = dy / len;
+        if (cap0) {
+            qx0 -= ux * tuck;
+            qy0 -= uy * tuck;
+        }
+        if (cap1) {
+            qx1 += ux * tuck;
+            qy1 += uy * tuck;
+        }
+    }
+    paint_thick(walk, qx0, qy0, qx1, qy1, walk->weight_px, color);
+    if (cap0) {
+        paint_disc(walk, sax, say, half, color);
+    }
+    if (cap1) {
+        paint_disc(walk, sbx, sby, half, color);
+    }
 }
 
 /* Returns 1 when *remain is the leftover length of the current element.
@@ -7108,7 +7294,7 @@ static int entity_pickable(const UcadDrawing *drawing, const UcadEntity *entity)
         return 0;
     }
     if (entity->kind != UCAD_ENT_LINE && entity->kind != UCAD_ENT_POLY && entity->kind != UCAD_ENT_CIRCLE &&
-        entity->kind != UCAD_ENT_ARC) {
+        entity->kind != UCAD_ENT_ARC && entity->kind != UCAD_ENT_TEXT) {
         return 0;
     }
     return !label_skipped(drawing, entity);
@@ -7664,6 +7850,10 @@ static double dist2_bulge(double x, double y, double x0, double y0, double x1, d
     return d0 < d1 ? d0 : d1;
 }
 
+static int text_hits_point(const UcadDrawing *drawing, const UcadEntity *entity, double wx, double wy, double pad);
+static int text_in_box(const UcadDrawing *drawing, const UcadEntity *entity, double min_x, double min_y, double max_x,
+                       double max_y, int crossing);
+
 static int entity_at(const UcadDrawing *drawing, double wx, double wy, double pad)
 {
     if (!drawing || !isfinite(wx) || !isfinite(wy)) {
@@ -7728,6 +7918,12 @@ static int entity_at(const UcadDrawing *drawing, double wx, double wy, double pa
             ex = cx + radius * cos(a1);
             ey = cy + radius * sin(a1);
             if (hypot(wx - ex, wy - ey) <= pad) {
+                found = i;
+            }
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_TEXT) {
+            if (text_hits_point(drawing, entity, wx, wy, pad)) {
                 found = i;
             }
             continue;
@@ -7936,6 +8132,8 @@ void ucad_lines_select_box(UcadDrawing *drawing, double x0, double y0, double x1
             hit = circle_in_box(entity, min_x, min_y, max_x, max_y, crossing);
         } else if (entity->kind == UCAD_ENT_ARC) {
             hit = arc_in_box(entity, min_x, min_y, max_x, max_y, crossing);
+        } else if (entity->kind == UCAD_ENT_TEXT) {
+            hit = text_in_box(drawing, entity, min_x, min_y, max_x, max_y, crossing);
         } else {
             double ax = 0.0;
             double ay = 0.0;
@@ -10562,6 +10760,313 @@ int ucad_entities_mirror(UcadDrawing *drawing, double ax, double ay, double bx, 
     return made > 0 ? made : 0;
 }
 
+/* World point, rotated counterclockwise about (bx, by). */
+static int rotate_world(double x, double y, double bx, double by, double c, double s, double *ox, double *oy)
+{
+    double dx = x - bx;
+    double dy = y - by;
+    *ox = bx + c * dx - s * dy;
+    *oy = by + s * dx + c * dy;
+    return isfinite(*ox) && isfinite(*oy);
+}
+
+/* Stored plane point, rotated about the world base. */
+static int rotate_stored(const UcadEntity *entity, double x, double y, double z, double bx, double by, double c,
+                         double s, double *ox, double *oy)
+{
+    double wx = 0.0;
+    double wy = 0.0;
+    world_xy(entity, x, y, z, &wx, &wy);
+    double rx = 0.0;
+    double ry = 0.0;
+    if (!rotate_world(wx, wy, bx, by, c, s, &rx, &ry)) {
+        return 0;
+    }
+    return world_on_plane(entity, rx, ry, z, ox, oy);
+}
+
+/* A direction. Rotating the point and the origin about the same base cancels that base. */
+static int rotate_dir(const UcadEntity *entity, double x, double y, double c, double s, double *ox, double *oy)
+{
+    double px = 0.0;
+    double py = 0.0;
+    double zx = 0.0;
+    double zy = 0.0;
+    if (!rotate_stored(entity, x, y, entity->z, 0.0, 0.0, c, s, &px, &py) ||
+        !rotate_stored(entity, 0.0, 0.0, entity->z, 0.0, 0.0, c, s, &zx, &zy)) {
+        return 0;
+    }
+    *ox = px - zx;
+    *oy = py - zy;
+    return isfinite(*ox) && isfinite(*oy);
+}
+
+static int rotate_degrees(const UcadEntity *entity, double deg, double c, double s, double *out)
+{
+    double rad = deg * (k_pi / 180.0);
+    double dx = 0.0;
+    double dy = 0.0;
+    if (!rotate_dir(entity, cos(rad), sin(rad), c, s, &dx, &dy)) {
+        return 0;
+    }
+    *out = atan2(dy, dx) * (180.0 / k_pi);
+    return 1;
+}
+
+/* Bulge stays. A world rotation keeps the plane orientation, including through a mirrored extrusion. */
+static int rotate_verts(UcadDrawing *drawing, UcadEntity *entity, double bx, double by, double c, double s)
+{
+    if (entity->nvert <= 0) {
+        return 1;
+    }
+    if (!drawing->verts || entity->vert0 < 0 || entity->vert0 + entity->nvert > drawing->vert_count) {
+        return 0;
+    }
+    for (int i = 0; i < entity->nvert; i++) {
+        UcadVertex *vert = &drawing->verts[entity->vert0 + i];
+        double x = 0.0;
+        double y = 0.0;
+        if (!rotate_stored(entity, vert->x, vert->y, vert->z, bx, by, c, s, &x, &y)) {
+            return 0;
+        }
+        vert->x = x;
+        vert->y = y;
+    }
+    return 1;
+}
+
+static int rotate_patterns(UcadDrawing *drawing, UcadEntity *entity, double bx, double by, double c, double s)
+{
+    if (entity->extra1 <= 0) {
+        return 1;
+    }
+    if (!drawing->patterns || entity->extra0 < 0 || entity->extra0 + entity->extra1 > drawing->pattern_count) {
+        return 0;
+    }
+    for (int i = 0; i < entity->extra1; i++) {
+        UcadPattern *pat = &drawing->patterns[entity->extra0 + i];
+        double base_x = 0.0;
+        double base_y = 0.0;
+        double step_x = 0.0;
+        double step_y = 0.0;
+        double dir_x = 0.0;
+        double dir_y = 0.0;
+        if (!rotate_stored(entity, pat->bx, pat->by, entity->z, bx, by, c, s, &base_x, &base_y) ||
+            !rotate_stored(entity, pat->bx + pat->ox, pat->by + pat->oy, entity->z, bx, by, c, s, &step_x,
+                           &step_y) ||
+            !rotate_dir(entity, cos(pat->angle), sin(pat->angle), c, s, &dir_x, &dir_y)) {
+            return 0;
+        }
+        pat->bx = base_x;
+        pat->by = base_y;
+        pat->ox = step_x - base_x;
+        pat->oy = step_y - base_y;
+        pat->angle = atan2(dir_y, dir_x);
+    }
+    return 1;
+}
+
+static int rotate_entity(UcadDrawing *drawing, UcadEntity *entity, double bx, double by, double c, double s)
+{
+    if (!move_capable(entity)) {
+        return 0;
+    }
+    switch (entity->kind) {
+    case UCAD_ENT_LINE: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_stored(entity, entity->x2, entity->y2, entity->z2, bx, by, c, s, &x2, &y2)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        return 1;
+    }
+    case UCAD_ENT_POINT:
+    case UCAD_ENT_CIRCLE:
+    case UCAD_ENT_INSERT:
+    case UCAD_ENT_TOLERANCE: {
+        double x = 0.0;
+        double y = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        if (entity->kind == UCAD_ENT_INSERT) {
+            double rot = 0.0;
+            if (!rotate_degrees(entity, entity->u2, c, s, &rot)) {
+                return 0;
+            }
+            entity->u2 = wrap_deg(rot);
+        }
+        if (entity->kind == UCAD_ENT_TOLERANCE) {
+            double rot = 0.0;
+            if (!rotate_degrees(entity, entity->u1, c, s, &rot)) {
+                return 0;
+            }
+            entity->u1 = wrap_deg(rot);
+        }
+        return 1;
+    }
+    case UCAD_ENT_ARC: {
+        double x = 0.0;
+        double y = 0.0;
+        double start = 0.0;
+        double end = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_degrees(entity, entity->u1, c, s, &start) ||
+            !rotate_degrees(entity, entity->u2, c, s, &end)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->u1 = wrap_deg(start);
+        entity->u2 = wrap_deg(end);
+        return 1;
+    }
+    case UCAD_ENT_ELLIPSE: {
+        double x = 0.0;
+        double y = 0.0;
+        double mx = 0.0;
+        double my = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_stored(entity, entity->x + entity->x2, entity->y + entity->y2, entity->z, bx, by, c, s, &mx,
+                           &my)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = mx - x;
+        entity->y2 = my - y;
+        return 1;
+    }
+    case UCAD_ENT_TEXT: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        double rot = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_stored(entity, entity->x2, entity->y2, entity->z, bx, by, c, s, &x2, &y2) ||
+            !rotate_degrees(entity, entity->u1, c, s, &rot)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        entity->u1 = wrap_deg(rot);
+        return 1;
+    }
+    case UCAD_ENT_XLINE:
+    case UCAD_ENT_RAY: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_dir(entity, entity->x2, entity->y2, c, s, &x2, &y2)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        return 1;
+    }
+    case UCAD_ENT_MLEADER: {
+        double x = 0.0;
+        double y = 0.0;
+        double rot = 0.0;
+        if (!rotate_verts(drawing, entity, bx, by, c, s) ||
+            !rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_degrees(entity, entity->u1, c, s, &rot)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->u1 = wrap_deg(rot);
+        return 1;
+    }
+    case UCAD_ENT_POLY:
+    case UCAD_ENT_SPLINE:
+    case UCAD_ENT_SOLID:
+    case UCAD_ENT_TRACE:
+    case UCAD_ENT_MLINE:
+    case UCAD_ENT_WIPEOUT:
+        return rotate_verts(drawing, entity, bx, by, c, s);
+    case UCAD_ENT_HATCH:
+        if (!rotate_verts(drawing, entity, bx, by, c, s)) {
+            return 0;
+        }
+        return rotate_patterns(drawing, entity, bx, by, c, s);
+    default:
+        return 0;
+    }
+}
+
+int ucad_entities_rotate(UcadDrawing *drawing, double bx, double by, double degrees, int keep_source)
+{
+    if (!drawing || !isfinite(bx) || !isfinite(by) || !isfinite(degrees)) {
+        return 0;
+    }
+    double rad = degrees * (k_pi / 180.0);
+    double c = cos(rad);
+    double s = sin(rad);
+    if (!isfinite(c) || !isfinite(s)) {
+        return 0;
+    }
+    /* 0, 360, and -360. A turn that lands on the same place is not a change. */
+    int identity = fabs(s) <= 1.0e-12 && c > 0.0;
+    if (keep_source) {
+        int before = drawing->ent_count;
+        int made = ucad_entities_copy(drawing, 0.0, 0.0, NULL, NULL);
+        if (made <= 0 || identity) {
+            return made;
+        }
+        for (int i = before; i < drawing->ent_count; i++) {
+            UcadEntity *entity = &drawing->entities[i];
+            if (entity->kind == UCAD_ENT_NONE) {
+                continue;
+            }
+            if (!rotate_entity(drawing, entity, bx, by, c, s)) {
+                for (int j = before; j < drawing->ent_count; j++) {
+                    drawing->entities[j].kind = UCAD_ENT_NONE;
+                    drawing->entities[j].selected = 0;
+                }
+                return -1;
+            }
+        }
+        return made;
+    }
+    int made = 0;
+    int limit = drawing->ent_count;
+    for (int i = 0; i < limit; i++) {
+        UcadEntity *entity = &drawing->entities[i];
+        if (!entity->selected || entity->block_owned || !move_capable(entity)) {
+            continue;
+        }
+        if (identity) {
+            made++;
+            continue;
+        }
+        if (!rotate_entity(drawing, entity, bx, by, c, s)) {
+            return -1;
+        }
+        made++;
+    }
+    if (made > 0 && !identity) {
+        drawing->modified = 1;
+    }
+    return made > 0 ? made : 0;
+}
+
 int ucad_entities_erase(UcadDrawing *drawing)
 {
     if (!drawing) {
@@ -11210,18 +11715,13 @@ static void resolve_stroke(const Walk *walk, const UcadEntity *entity, int layer
 
 static float weight_pixels(const UcadDrawing *drawing, int weight)
 {
-    if (!drawing || !drawing->lwdisplay) {
+    if (!drawing || !drawing->lwdisplay || weight <= 0) {
         return 0.0f;
     }
-    if (weight == 0) {
-        return 0.0f;
-    }
-    int value = weight;
-    if (value < 0) {
-        value = 25;
-    }
-    double pixels = ((double)value / 100.0) * 96.0 / 25.4;
-    if (pixels < 1.25) {
+    /* 0.20 mm is about 0.76 px at 96 dpi. Thinner stored widths stay a hairline.
+     * A negative weight is ByLayer's default and stays a hairline too. */
+    double pixels = ((double)weight / 100.0) * 96.0 / 25.4;
+    if (pixels < 0.75) {
         return 0.0f;
     }
     return (float)pixels;
@@ -11511,8 +12011,273 @@ static void emit_poly_mixed(Walk *walk, const UcadEntity *entity, UcadColor colo
     }
 }
 
+enum { MTEXT_LINE_CAP = 128 };
+
+typedef struct MtextRun {
+    const char *text;
+    int len;
+    double width;
+    double x;
+    double y;
+} MtextRun;
+
+static double mtext_span(const char *text, int len, double height, double factor)
+{
+    double natural = (double)ucad_text_width_span(text, len, 1.0f) * height / 8.0;
+    if (!(natural > 0.0)) {
+        int chars = 0;
+        for (int i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)text[i];
+            if (ch != '\n' && ch != '\r') {
+                chars++;
+            }
+        }
+        if (chars > 0) {
+            natural = 0.6 * height * (double)chars;
+        }
+    }
+    double width = natural * factor;
+    if (!isfinite(width) || width < 0.0) {
+        width = 0.0;
+    }
+    return width;
+}
+
+static int mtext_wrap(const char *text, int len, double limit, double height, double factor, MtextRun *runs,
+                      int count, int cap)
+{
+    if (count >= cap) {
+        return count;
+    }
+    if (len <= 0) {
+        runs[count].text = text;
+        runs[count].len = 0;
+        runs[count].width = 0.0;
+        return count + 1;
+    }
+    if (!(limit > 0.0)) {
+        runs[count].text = text;
+        runs[count].len = len;
+        runs[count].width = mtext_span(text, len, height, factor);
+        return count + 1;
+    }
+    int i = 0;
+    while (i < len && count < cap) {
+        if (count == cap - 1) {
+            runs[count].text = text + i;
+            runs[count].len = len - i;
+            runs[count].width = mtext_span(text + i, len - i, height, factor);
+            return count + 1;
+        }
+        int j = i;
+        int last_break = -1;
+        while (j < len) {
+            if (text[j] == ' ') {
+                last_break = j;
+            }
+            double width = mtext_span(text + i, j - i + 1, height, factor);
+            if (width > limit && j > i) {
+                break;
+            }
+            j++;
+        }
+        if (j >= len) {
+            runs[count].text = text + i;
+            runs[count].len = len - i;
+            runs[count].width = mtext_span(text + i, len - i, height, factor);
+            return count + 1;
+        }
+        if (last_break > i) {
+            runs[count].text = text + i;
+            runs[count].len = last_break - i;
+            runs[count].width = mtext_span(text + i, last_break - i, height, factor);
+            count++;
+            i = last_break + 1;
+            continue;
+        }
+        if (j <= i) {
+            j = i + 1;
+        }
+        runs[count].text = text + i;
+        runs[count].len = j - i;
+        runs[count].width = mtext_span(text + i, j - i, height, factor);
+        count++;
+        i = j;
+    }
+    return count;
+}
+
+static void emit_mtext(Walk *walk, const UcadEntity *entity, UcadColor color)
+{
+    const char *text = entity_string(walk->drawing, entity->text0);
+    const UcadStyle *style = NULL;
+    if (walk->drawing && entity->style >= 0 && entity->style < walk->drawing->style_count) {
+        style = &walk->drawing->styles[entity->style];
+    }
+    double height = entity->u0 > 0.0 ? entity->u0 : 1.0;
+    double width_factor = 1.0;
+    double oblique = 0.0;
+    if (style) {
+        if (style->height > 0.0) {
+            height = style->height;
+        }
+        if (style->width > 0.0) {
+            width_factor = style->width;
+        }
+        oblique = style->oblique;
+    }
+    double limit = entity->u2 > 0.0 ? entity->u2 : 0.0;
+    MtextRun runs[MTEXT_LINE_CAP];
+    memset(runs, 0, sizeof runs);
+    int count = 0;
+    int start = 0;
+    int text_len = (int)strlen(text);
+    for (int i = 0; i <= text_len && count < MTEXT_LINE_CAP; i++) {
+        if (i != text_len && text[i] != '\n') {
+            continue;
+        }
+        if (count >= MTEXT_LINE_CAP - 1 && i != text_len) {
+            count = mtext_wrap(text + start, text_len - start, 0.0, height, width_factor, runs, count,
+                               MTEXT_LINE_CAP);
+            break;
+        }
+        int len = i - start;
+        if (len > 0 && text[start + len - 1] == '\r') {
+            len--;
+        }
+        count = mtext_wrap(text + start, len, limit, height, width_factor, runs, count, MTEXT_LINE_CAP);
+        start = i + 1;
+    }
+    if (count < 1) {
+        runs[0].text = text;
+        runs[0].len = 0;
+        runs[0].width = 0.0;
+        count = 1;
+    }
+    int align_h = entity->align_h;
+    if (align_h < 0 || align_h > 2) {
+        align_h = 0;
+    }
+    int align_v = entity->align_v;
+    double spacing = height * 5.0 / 3.0;
+    double first_base = 0.0;
+    if (align_v == 3) {
+        first_base = -height;
+    } else if (align_v == 2) {
+        first_base = -0.5 * height + (double)(count - 1) * spacing * 0.5;
+    } else if (align_v == 1) {
+        first_base = 0.2 * height + (double)(count - 1) * spacing;
+    }
+    double box_w = limit;
+    if (!(box_w > 0.0)) {
+        box_w = 0.0;
+        for (int i = 0; i < count; i++) {
+            if (runs[i].width > box_w) {
+                box_w = runs[i].width;
+            }
+        }
+    }
+    double box_left = 0.0;
+    if (align_h == 1) {
+        box_left = -0.5 * box_w;
+    } else if (align_h == 2) {
+        box_left = -box_w;
+    }
+    for (int i = 0; i < count; i++) {
+        double line_w = runs[i].width;
+        double lx = box_left;
+        if (align_h == 1) {
+            lx = box_left + (box_w - line_w) * 0.5;
+        } else if (align_h == 2) {
+            lx = box_left + (box_w - line_w);
+        }
+        runs[i].x = lx;
+        runs[i].y = first_base - (double)i * spacing;
+    }
+    double rot = entity->u1;
+    double radians = rot * (k_pi / 180.0);
+    double c = cos(radians);
+    double s = sin(radians);
+    double shear = tan(oblique * (k_pi / 180.0));
+    if (!isfinite(shear)) {
+        shear = 0.0;
+    }
+    double lean = shear * height;
+    double att_x = entity->x;
+    double att_y = entity->y;
+    for (int i = 0; i < count; i++) {
+        double box[4][2] = {{runs[i].x, runs[i].y},
+                            {runs[i].x + runs[i].width, runs[i].y},
+                            {runs[i].x + runs[i].width + lean, runs[i].y + height},
+                            {runs[i].x + lean, runs[i].y + height}};
+        for (int k = 0; k < 4; k++) {
+            double px = att_x + c * box[k][0] - s * box[k][1];
+            double py = att_y + s * box[k][0] + c * box[k][1];
+            double wx = 0.0;
+            double wy = 0.0;
+            xform_apply(walk->xf, px, py, &wx, &wy);
+            note(walk, wx, wy);
+        }
+    }
+    if (!walk->frame || !walk->view) {
+        return;
+    }
+    double x_axis_x = walk->xf.m00 * c + walk->xf.m01 * s;
+    double x_axis_y = walk->xf.m10 * c + walk->xf.m11 * s;
+    double y_axis_x = walk->xf.m00 * (-s) + walk->xf.m01 * c;
+    double y_axis_y = walk->xf.m10 * (-s) + walk->xf.m11 * c;
+    double x_scale = hypot(x_axis_x, x_axis_y);
+    double y_scale = hypot(y_axis_x, y_axis_y);
+    double pixel_h = height * walk->view->pixels_per_unit * y_scale;
+    if (!(pixel_h >= 2.0)) {
+        return;
+    }
+    double angle = atan2(x_axis_y, x_axis_x);
+    double x_factor = 1.0;
+    if (y_scale > 1.0e-12) {
+        x_factor = x_scale / y_scale;
+    }
+    x_factor *= width_factor;
+    for (int i = 0; i < count; i++) {
+        if (runs[i].len <= 0) {
+            continue;
+        }
+        double left_x = att_x + c * runs[i].x - s * runs[i].y;
+        double left_y = att_y + s * runs[i].x + c * runs[i].y;
+        double wx = 0.0;
+        double wy = 0.0;
+        xform_apply(walk->xf, left_x, left_y, &wx, &wy);
+        double sx = 0.0;
+        double sy = 0.0;
+        ucad_view_world_to_screen(walk->view, walk->viewport, wx, wy, &sx, &sy);
+        if (sx < walk->viewport.x || sy < walk->viewport.y || sx > walk->viewport.x + walk->viewport.w ||
+            sy > walk->viewport.y + walk->viewport.h) {
+            continue;
+        }
+        char drawn[1024];
+        int ncopy = 0;
+        for (int k = 0; k < runs[i].len && ncopy < 1023; k++) {
+            char ch = runs[i].text[k];
+            if (ch == '\n' || ch == '\r') {
+                continue;
+            }
+            drawn[ncopy++] = ch;
+        }
+        drawn[ncopy] = 0;
+        if (!drawn[0]) {
+            continue;
+        }
+        ucad_frame_text_rotated(walk->frame, (float)sx, (float)(sy - pixel_h), (float)(pixel_h / 8.0),
+                                (float)angle, (float)x_factor, (float)shear, color, drawn);
+    }
+}
+
 static void emit_text(Walk *walk, const UcadEntity *entity, UcadColor color)
 {
+    if ((entity->flags & UCAD_TEXT_MTEXT) != 0) {
+        emit_mtext(walk, entity, color);
+        return;
+    }
     const char *text = entity_string(walk->drawing, entity->text0);
     const UcadStyle *style = NULL;
     if (walk->drawing && entity->style >= 0 && entity->style < walk->drawing->style_count) {
@@ -11634,6 +12399,343 @@ static void emit_text(Walk *walk, const UcadEntity *entity, UcadColor color)
     }
     ucad_frame_text_rotated(walk->frame, (float)sx, (float)(sy - pixel_h), (float)(pixel_h / 8.0),
                             (float)angle, (float)x_factor, (float)shear, color, text);
+}
+
+/* Corners match the boxes emit_text and emit_mtext note, measured in the text plane. */
+typedef struct TextBox {
+    double c;
+    double s;
+    double ox;
+    double oy;
+    double min_x;
+    double min_y;
+    double max_x;
+    double max_y;
+    double att_x;
+    double att_y;
+} TextBox;
+
+static void text_cover(double *min_x, double *min_y, double *max_x, double *max_y, int *any, double x, double y,
+                       double width, double height, double lean)
+{
+    double xs[4] = {x, x + width, x + width + lean, x + lean};
+    double ys[4] = {y, y, y + height, y + height};
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(xs[i]) || !isfinite(ys[i])) {
+            continue;
+        }
+        if (!*any) {
+            *min_x = xs[i];
+            *max_x = xs[i];
+            *min_y = ys[i];
+            *max_y = ys[i];
+            *any = 1;
+            continue;
+        }
+        if (xs[i] < *min_x) {
+            *min_x = xs[i];
+        }
+        if (xs[i] > *max_x) {
+            *max_x = xs[i];
+        }
+        if (ys[i] < *min_y) {
+            *min_y = ys[i];
+        }
+        if (ys[i] > *max_y) {
+            *max_y = ys[i];
+        }
+    }
+}
+
+static int text_box(const UcadDrawing *drawing, const UcadEntity *entity, TextBox *box)
+{
+    if (!entity || entity->kind != UCAD_ENT_TEXT || !box) {
+        return 0;
+    }
+    memset(box, 0, sizeof *box);
+    const char *text = "";
+    if (drawing) {
+        text = entity_string(drawing, entity->text0);
+    }
+    const UcadStyle *style = NULL;
+    if (drawing && entity->style >= 0 && entity->style < drawing->style_count) {
+        style = &drawing->styles[entity->style];
+    }
+    double height = entity->u0 > 0.0 ? entity->u0 : 1.0;
+    double width_factor = 1.0;
+    double oblique = 0.0;
+    if (style) {
+        if (style->height > 0.0) {
+            height = style->height;
+        }
+        if (style->width > 0.0) {
+            width_factor = style->width;
+        }
+        oblique = style->oblique;
+    }
+    int mtext = (entity->flags & UCAD_TEXT_MTEXT) != 0;
+    double rot = entity->u1;
+    double att_x = entity->x;
+    double att_y = entity->y;
+    double ox = entity->x;
+    double oy = entity->y;
+    int any = 0;
+    double min_x = 0.0;
+    double min_y = 0.0;
+    double max_x = 0.0;
+    double max_y = 0.0;
+    double lean = 0.0;
+    if (mtext) {
+        double limit = entity->u2 > 0.0 ? entity->u2 : 0.0;
+        MtextRun runs[MTEXT_LINE_CAP];
+        memset(runs, 0, sizeof runs);
+        int count = 0;
+        int start = 0;
+        int text_len = (int)strlen(text);
+        for (int i = 0; i <= text_len && count < MTEXT_LINE_CAP; i++) {
+            if (i != text_len && text[i] != '\n') {
+                continue;
+            }
+            if (count >= MTEXT_LINE_CAP - 1 && i != text_len) {
+                count = mtext_wrap(text + start, text_len - start, 0.0, height, width_factor, runs, count,
+                                   MTEXT_LINE_CAP);
+                break;
+            }
+            int len = i - start;
+            if (len > 0 && text[start + len - 1] == '\r') {
+                len--;
+            }
+            count = mtext_wrap(text + start, len, limit, height, width_factor, runs, count, MTEXT_LINE_CAP);
+            start = i + 1;
+        }
+        if (count < 1) {
+            runs[0].text = text;
+            runs[0].len = 0;
+            runs[0].width = 0.0;
+            count = 1;
+        }
+        int align_h = entity->align_h;
+        if (align_h < 0 || align_h > 2) {
+            align_h = 0;
+        }
+        int align_v = entity->align_v;
+        double spacing = height * 5.0 / 3.0;
+        double first_base = 0.0;
+        if (align_v == 3) {
+            first_base = -height;
+        } else if (align_v == 2) {
+            first_base = -0.5 * height + (double)(count - 1) * spacing * 0.5;
+        } else if (align_v == 1) {
+            first_base = 0.2 * height + (double)(count - 1) * spacing;
+        }
+        double box_w = limit;
+        if (!(box_w > 0.0)) {
+            box_w = 0.0;
+            for (int i = 0; i < count; i++) {
+                if (runs[i].width > box_w) {
+                    box_w = runs[i].width;
+                }
+            }
+        }
+        double box_left = 0.0;
+        if (align_h == 1) {
+            box_left = -0.5 * box_w;
+        } else if (align_h == 2) {
+            box_left = -box_w;
+        }
+        double shear = tan(oblique * (k_pi / 180.0));
+        if (!isfinite(shear)) {
+            shear = 0.0;
+        }
+        lean = shear * height;
+        for (int i = 0; i < count; i++) {
+            double line_w = runs[i].width;
+            double lx = box_left;
+            if (align_h == 1) {
+                lx = box_left + (box_w - line_w) * 0.5;
+            } else if (align_h == 2) {
+                lx = box_left + (box_w - line_w);
+            }
+            double ly = first_base - (double)i * spacing;
+            text_cover(&min_x, &min_y, &max_x, &max_y, &any, lx, ly, line_w, height, lean);
+        }
+    } else {
+        double natural = (double)ucad_text_width(text, 1.0f) * height / 8.0;
+        if (!(natural > 0.0)) {
+            natural = text[0] ? 0.6 * height * (double)strlen(text) : 0.0;
+        }
+        int align_h = entity->align_h;
+        int align_v = entity->align_v;
+        double width = natural;
+        int fitted = align_h == 3 || align_h == 5;
+        if (fitted) {
+            double dx = entity->x2 - entity->x;
+            double dy = entity->y2 - entity->y;
+            double span = hypot(dx, dy);
+            if (span > 1.0e-9) {
+                rot = atan2(dy, dx) * (180.0 / k_pi);
+                if (align_h == 3 && natural > 1.0e-9) {
+                    height *= span / natural;
+                    width = span;
+                } else if (align_h == 5) {
+                    width = span;
+                }
+            }
+        } else {
+            width = natural * width_factor;
+        }
+        if (align_h == 4) {
+            align_h = 1;
+            align_v = 2;
+        }
+        double hx = 0.0;
+        double hy = 0.0;
+        if (!fitted) {
+            if (align_h == 1) {
+                hx = 0.5 * width;
+            } else if (align_h == 2) {
+                hx = width;
+            }
+            if (align_v == 1) {
+                hy = -0.2 * height;
+            } else if (align_v == 2) {
+                hy = 0.5 * height;
+            } else if (align_v == 3) {
+                hy = height;
+            }
+        }
+        int use_second = !fitted && (entity->align_h != 0 || entity->align_v != 0);
+        att_x = use_second ? entity->x2 : entity->x;
+        att_y = use_second ? entity->y2 : entity->y;
+        if (!isfinite(rot) || !isfinite(height) || !isfinite(width)) {
+            return 0;
+        }
+        double radians = rot * (k_pi / 180.0);
+        double c = cos(radians);
+        double s = sin(radians);
+        ox = att_x - (c * hx - s * hy);
+        oy = att_y - (s * hx + c * hy);
+        double shear = tan(oblique * (k_pi / 180.0));
+        if (!isfinite(shear)) {
+            shear = 0.0;
+        }
+        lean = shear * height;
+        text_cover(&min_x, &min_y, &max_x, &max_y, &any, 0.0, 0.0, width, height, lean);
+        box->c = c;
+        box->s = s;
+    }
+    if (!any || !isfinite(rot) || !isfinite(att_x) || !isfinite(att_y) || !isfinite(ox) || !isfinite(oy)) {
+        return 0;
+    }
+    if (mtext) {
+        if (!isfinite(rot)) {
+            return 0;
+        }
+        double radians = rot * (k_pi / 180.0);
+        box->c = cos(radians);
+        box->s = sin(radians);
+    }
+    if (!isfinite(box->c) || !isfinite(box->s)) {
+        return 0;
+    }
+    box->ox = ox;
+    box->oy = oy;
+    box->min_x = min_x;
+    box->min_y = min_y;
+    box->max_x = max_x;
+    box->max_y = max_y;
+    box->att_x = att_x;
+    box->att_y = att_y;
+    return 1;
+}
+
+static int text_corner_world(const UcadEntity *entity, const TextBox *box, double lx, double ly, double *wx,
+                             double *wy)
+{
+    double px = box->ox + box->c * lx - box->s * ly;
+    double py = box->oy + box->s * lx + box->c * ly;
+    world_xy(entity, px, py, entity->z, wx, wy);
+    return isfinite(*wx) && isfinite(*wy);
+}
+
+static int text_hits_point(const UcadDrawing *drawing, const UcadEntity *entity, double wx, double wy, double pad)
+{
+    TextBox box;
+    if (!text_box(drawing, entity, &box)) {
+        return 0;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    double px = 0.0;
+    double py = 0.0;
+    if (!world_on_plane(entity, wx, wy, entity->z, &px, &py)) {
+        return 0;
+    }
+    double dx = px - box.ox;
+    double dy = py - box.oy;
+    double lx = box.c * dx + box.s * dy;
+    double ly = -box.s * dx + box.c * dy;
+    return lx >= box.min_x - pad && lx <= box.max_x + pad && ly >= box.min_y - pad && ly <= box.max_y + pad;
+}
+
+static int text_in_box(const UcadDrawing *drawing, const UcadEntity *entity, double min_x, double min_y, double max_x,
+                       double max_y, int crossing)
+{
+    TextBox box;
+    if (!text_box(drawing, entity, &box)) {
+        return 0;
+    }
+    double lx[4] = {box.min_x, box.max_x, box.max_x, box.min_x};
+    double ly[4] = {box.min_y, box.min_y, box.max_y, box.max_y};
+    double wx[4];
+    double wy[4];
+    int inside = 1;
+    int touched = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!text_corner_world(entity, &box, lx[i], ly[i], &wx[i], &wy[i])) {
+            return 0;
+        }
+        if (point_in_box(wx[i], wy[i], min_x, min_y, max_x, max_y)) {
+            touched = 1;
+        } else {
+            inside = 0;
+        }
+    }
+    if (!crossing) {
+        return inside;
+    }
+    if (touched) {
+        return 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        int next = (i + 1) % 4;
+        if (segment_hits_box(wx[i], wy[i], wx[next], wy[next], min_x, min_y, max_x, max_y)) {
+            return 1;
+        }
+    }
+    double cx = (min_x + max_x) * 0.5;
+    double cy = (min_y + max_y) * 0.5;
+    double px = 0.0;
+    double py = 0.0;
+    if (!world_on_plane(entity, cx, cy, entity->z, &px, &py)) {
+        return 0;
+    }
+    double dx = px - box.ox;
+    double dy = py - box.oy;
+    double local_x = box.c * dx + box.s * dy;
+    double local_y = -box.s * dx + box.c * dy;
+    return local_x >= box.min_x && local_x <= box.max_x && local_y >= box.min_y && local_y <= box.max_y;
+}
+
+int ucad_text_anchor(const UcadDrawing *drawing, const UcadEntity *entity, double *x, double *y)
+{
+    TextBox box;
+    if (!drawing || !x || !y || !text_box(drawing, entity, &box)) {
+        return 0;
+    }
+    world_xy(entity, box.att_x, box.att_y, entity->z, x, y);
+    return isfinite(*x) && isfinite(*y);
 }
 
 static void emit_screen_line(Walk *walk, float x0, float y0, float x1, float y1, UcadColor color)
@@ -13251,6 +14353,13 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         begin_stroke(walk, entity, layer);
     }
     UcadColor color = paint(aci, truecolor);
+    UcadColor stroke_color = color;
+    if (entity->selected &&
+        (entity->kind == UCAD_ENT_LINE || entity->kind == UCAD_ENT_POLY || entity->kind == UCAD_ENT_XLINE ||
+         entity->kind == UCAD_ENT_RAY || entity->kind == UCAD_ENT_CIRCLE || entity->kind == UCAD_ENT_ARC ||
+         entity->kind == UCAD_ENT_ELLIPSE || entity->kind == UCAD_ENT_SPLINE)) {
+        stroke_color = rgb_color(0x00, 0x7A, 0xCC);
+    }
     if (entity->kind == UCAD_ENT_LINE) {
         double ax = 0.0;
         double ay = 0.0;
@@ -13263,7 +14372,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
             snap_local_segment(walk->snap, walk->xf, ax, ay, bx, by);
             snap_mark_dir(walk->snap, 0);
         } else {
-            stroke(walk, ax, ay, bx, by, color);
+            stroke(walk, ax, ay, bx, by, stroke_color);
             emit_line_label(walk, entity, color);
         }
         return;
@@ -13288,7 +14397,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
             if (walk->snap) {
                 snap_geometry(walk, entity);
             } else {
-                emit_poly_mixed(walk, entity, color);
+                emit_poly_mixed(walk, entity, stroke_color);
             }
             return;
         }
@@ -13296,7 +14405,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         if (walk->snap) {
             snap_geometry(walk, entity);
         } else {
-            emit_poly(walk, entity, color);
+            emit_poly(walk, entity, stroke_color);
         }
         walk->xf = saved_poly;
         return;
@@ -13305,7 +14414,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         if (walk->snap) {
             snap_geometry(walk, entity);
         } else {
-            emit_infinite(walk, entity, entity->kind == UCAD_ENT_RAY, color);
+            emit_infinite(walk, entity, entity->kind == UCAD_ENT_RAY, stroke_color);
         }
         return;
     }
@@ -13354,10 +14463,6 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
     }
     if (entity->kind == UCAD_ENT_CIRCLE) {
         double radius = entity->u0;
-        UcadColor stroke_color = color;
-        if (entity->selected) {
-            stroke_color = rgb_color(0x00, 0x7A, 0xCC);
-        }
         if (!(radius > 0.0)) {
             stroke(walk, entity->x, entity->y, entity->x, entity->y, stroke_color);
             walk->xf = saved_ocs;
@@ -13366,10 +14471,6 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         tess_curve(walk, entity->x, entity->y, radius, 0.0, 0.0, radius, 0.0, k_pi * 2.0, stroke_color);
     } else if (entity->kind == UCAD_ENT_ARC) {
         double radius = entity->u0;
-        UcadColor stroke_color = color;
-        if (entity->selected) {
-            stroke_color = rgb_color(0x00, 0x7A, 0xCC);
-        }
         if (!(radius > 0.0)) {
             stroke(walk, entity->x, entity->y, entity->x, entity->y, stroke_color);
             walk->xf = saved_ocs;
@@ -13385,7 +14486,7 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         double mx = entity->x2;
         double my = entity->y2;
         if (hypot(mx, my) < 1.0e-12) {
-            stroke(walk, entity->x, entity->y, entity->x, entity->y, color);
+            stroke(walk, entity->x, entity->y, entity->x, entity->y, stroke_color);
             walk->xf = saved_ocs;
             return;
         }
@@ -13397,11 +14498,15 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
         } else if (t1 < t0) {
             t1 += k_pi * 2.0;
         }
-        tess_curve(walk, entity->x, entity->y, mx, my, -my * ratio, mx * ratio, t0, t1, color);
+        tess_curve(walk, entity->x, entity->y, mx, my, -my * ratio, mx * ratio, t0, t1, stroke_color);
     } else if (entity->kind == UCAD_ENT_TEXT || entity->kind == UCAD_ENT_TOLERANCE) {
-        emit_text(walk, entity, color);
+        UcadColor drawn = color;
+        if (entity->kind == UCAD_ENT_TEXT && entity->selected) {
+            drawn = rgb_color(0x00, 0x7A, 0xCC);
+        }
+        emit_text(walk, entity, drawn);
     } else if (entity->kind == UCAD_ENT_SPLINE) {
-        emit_spline(walk, entity, color);
+        emit_spline(walk, entity, stroke_color);
     } else if (entity->kind == UCAD_ENT_HATCH) {
         emit_hatch(walk, entity, color);
     }

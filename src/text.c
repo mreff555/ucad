@@ -174,6 +174,23 @@ float ucad_text_width(const char *text, float scale)
     return width;
 }
 
+float ucad_text_width_span(const char *text, int length, float scale)
+{
+    if (!text || length <= 0 || scale <= 0.0f || !ensure_font()) {
+        return 0.0f;
+    }
+    float draw = line_to_bake(scale);
+    float width = 0.0f;
+    int seen = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p && seen < length; p++, seen++) {
+        if (*p == '\n' || *p == '\r') {
+            continue;
+        }
+        width += g_chars[glyph_index(*p)].xadvance * draw;
+    }
+    return width;
+}
+
 int ucad_text_glyphs(UcadGlyph *out, int cap, float x, float y, float scale, UcadColor color,
                      const char *text)
 {

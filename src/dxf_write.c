@@ -254,6 +254,39 @@ static void write_poly(Writer *w, const UcadDrawing *drawing, const UcadEntity *
     }
 }
 
+static void emit_mtext_body(Writer *w, const char *text)
+{
+    char encoded[16384];
+    int n = 0;
+    if (!text) {
+        text = "";
+    }
+    for (int i = 0; text[i] && n < (int)sizeof encoded - 3; i++) {
+        if (text[i] == '\r') {
+            if (n + 2 >= (int)sizeof encoded) {
+                break;
+            }
+            encoded[n++] = '\\';
+            encoded[n++] = 'P';
+            if (text[i + 1] == '\n') {
+                i++;
+            }
+            continue;
+        }
+        if (text[i] == '\n') {
+            if (n + 2 >= (int)sizeof encoded) {
+                break;
+            }
+            encoded[n++] = '\\';
+            encoded[n++] = 'P';
+            continue;
+        }
+        encoded[n++] = text[i];
+    }
+    encoded[n] = 0;
+    emit_pair(w, 1, encoded);
+}
+
 static void write_text(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity)
 {
     int attrib = (entity->flags & UCAD_TEXT_ATTRIB) != 0;
@@ -263,7 +296,14 @@ static void write_text(Writer *w, const UcadDrawing *drawing, const UcadEntity *
     emit_common(w, drawing, entity);
     emit_xyz(w, 10, entity->x, 20, entity->y, 30, entity->z);
     emit_real(w, 40, entity->u0);
-    emit_pair(w, 1, ent_str(drawing, entity->text0));
+    if (mtext) {
+        emit_mtext_body(w, ent_str(drawing, entity->text0));
+        if (entity->u2 > 0.0) {
+            emit_real(w, 41, entity->u2);
+        }
+    } else {
+        emit_pair(w, 1, ent_str(drawing, entity->text0));
+    }
     if (attrib) {
         emit_pair(w, 2, "ATTRIB");
     }

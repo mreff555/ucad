@@ -15,6 +15,8 @@ add_executable(ucad
     src/hatch.c
     src/settings.c
     src/osnapcard.c
+    src/textcard.c
+    src/linecard.c
     src/scene.c
     src/dxf.c
     src/dxf_write.c

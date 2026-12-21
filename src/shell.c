@@ -31,6 +31,8 @@ void ucad_shell_init(UcadShell *shell)
     shell->grid_intensity = 100;
     shell->menu_opacity = 95;
     shell->settings_open = UCAD_SETTINGS_OPEN_APPEAR;
+    shell->text_open = UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI;
+    shell->line_open = UCAD_LINE_OPEN_APPEAR | UCAD_LINE_OPEN_SCALE;
     snprintf(shell->status, sizeof shell->status, "Ready");
 }
 
@@ -741,6 +743,22 @@ static float panel_content_width(const UcadShell *shell, const UcadDrawing *draw
                 }
                 continue;
             }
+            if (shell->cards[i] == UCAD_CARD_TEXT) {
+                UcadUnitsBoxes boxes;
+                ucad_text_boxes(scale, 0.0f, &boxes);
+                if (boxes.width > widest) {
+                    widest = boxes.width;
+                }
+                continue;
+            }
+            if (shell->cards[i] == UCAD_CARD_LINE) {
+                UcadUnitsBoxes boxes;
+                ucad_line_boxes(scale, 0.0f, &boxes);
+                if (boxes.width > widest) {
+                    widest = boxes.width;
+                }
+                continue;
+            }
             if (shell->cards[i] != UCAD_CARD_STYLE) {
                 continue;
             }
@@ -835,6 +853,18 @@ static int card_rows(const UcadShell *shell, const UcadDrawing *drawing, int kin
         memset(rows, 0, sizeof *rows);
         rows->weight_row = -1;
         rows->count = ucad_osnap_row_count();
+        return rows->count;
+    }
+    if (kind == UCAD_CARD_TEXT) {
+        memset(rows, 0, sizeof *rows);
+        rows->weight_row = -1;
+        rows->count = ucad_text_row_count(shell ? shell->text_open : 0);
+        return rows->count;
+    }
+    if (kind == UCAD_CARD_LINE) {
+        memset(rows, 0, sizeof *rows);
+        rows->weight_row = -1;
+        rows->count = ucad_line_row_count(shell ? shell->line_open : 0);
         return rows->count;
     }
     if (kind == UCAD_CARD_LAYERS) {
@@ -1252,6 +1282,186 @@ static void hatch_menu_place(const UcadShell *shell, const UcadLayout *layout, c
     (void)drawing;
 }
 
+static int text_menu_section(int menu)
+{
+    if (menu == UCAD_TEXT_MENU_STYLE || menu == UCAD_TEXT_MENU_JUST) {
+        return UCAD_TEXT_OPEN_APPEAR;
+    }
+    return 0;
+}
+
+static void text_menu_place(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
+                            UcadPanelGeom *geom)
+{
+    if (!shell || !shell->text_menu || !layout) {
+        return;
+    }
+    int section = text_menu_section(shell->text_menu);
+    if (section && !(shell->text_open & section)) {
+        return;
+    }
+    int card = -1;
+    for (int i = 0; i < geom->ncard; i++) {
+        if (geom->cards[i].kind == UCAD_CARD_TEXT) {
+            card = i;
+        }
+    }
+    if (card < 0) {
+        return;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    const UcadCardGeom *text_card = &geom->cards[card];
+    UcadUnitsBoxes boxes;
+    ucad_text_boxes(scale, text_card->x, &boxes);
+    int field = -1;
+    int rows = ucad_text_row_count(shell->text_open);
+    for (int i = 0; i < rows; i++) {
+        if (ucad_text_menu_for(ucad_text_row_kind(shell->text_open, i)) == shell->text_menu) {
+            field = i;
+            break;
+        }
+    }
+    if (field < 0 || boxes.row_h <= 0.0f) {
+        return;
+    }
+    int count = ucad_text_choice_count(drawing, shell->text_menu);
+    if (count <= 0) {
+        return;
+    }
+    float window_gap = ucad_chrome_gap(scale);
+    float window_h = layout->status.y + layout->status.h + window_gap;
+    float pad = 4.0f * scale;
+    float max_h = window_h - 2.0f * window_gap;
+    int visible = count;
+    if (boxes.row_h > 0.0f) {
+        float room = max_h - pad - pad;
+        int fit = room > boxes.row_h ? (int)(room / boxes.row_h) : 1;
+        if (fit < 1) {
+            fit = 1;
+        }
+        if (visible > fit) {
+            visible = fit;
+        }
+    }
+    int first = shell->text_scroll;
+    if (first < 0) {
+        first = 0;
+    }
+    if (first > count - visible) {
+        first = count - visible;
+    }
+    if (first < 0) {
+        first = 0;
+    }
+    float height = pad + (float)visible * boxes.row_h + pad;
+    float y = text_card->y + boxes.pad + (float)(field + 1) * boxes.row_h;
+    if (y + height > window_h - window_gap) {
+        y = text_card->y + boxes.pad + (float)field * boxes.row_h - height;
+    }
+    if (y < window_gap) {
+        y = window_gap;
+    }
+    geom->units_menu = 1;
+    geom->menu_x = boxes.box_x;
+    geom->menu_y = y;
+    geom->menu_w = boxes.box_w;
+    geom->menu_h = height;
+    geom->menu_row_h = boxes.row_h;
+    geom->menu_rows = visible;
+    geom->menu_first = first;
+    geom->menu_list_y = y + pad;
+}
+
+static int line_menu_section(int menu)
+{
+    if (menu == UCAD_LINE_MENU_COLOR || menu == UCAD_LINE_MENU_LTYPE || menu == UCAD_LINE_MENU_WEIGHT) {
+        return UCAD_LINE_OPEN_APPEAR;
+    }
+    return 0;
+}
+
+static void line_menu_place(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
+                            UcadPanelGeom *geom)
+{
+    if (!shell || !shell->line_menu || !layout) {
+        return;
+    }
+    int section = line_menu_section(shell->line_menu);
+    if (section && !(shell->line_open & section)) {
+        return;
+    }
+    int card = -1;
+    for (int i = 0; i < geom->ncard; i++) {
+        if (geom->cards[i].kind == UCAD_CARD_LINE) {
+            card = i;
+        }
+    }
+    if (card < 0) {
+        return;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    const UcadCardGeom *line_card = &geom->cards[card];
+    UcadUnitsBoxes boxes;
+    ucad_line_boxes(scale, line_card->x, &boxes);
+    int field = -1;
+    int rows = ucad_line_row_count(shell->line_open);
+    for (int i = 0; i < rows; i++) {
+        if (ucad_line_menu_for(ucad_line_row_kind(shell->line_open, i)) == shell->line_menu) {
+            field = i;
+            break;
+        }
+    }
+    if (field < 0 || boxes.row_h <= 0.0f) {
+        return;
+    }
+    int count = ucad_line_choice_count(drawing, shell->line_menu);
+    if (count <= 0) {
+        return;
+    }
+    float window_gap = ucad_chrome_gap(scale);
+    float window_h = layout->status.y + layout->status.h + window_gap;
+    float pad = 4.0f * scale;
+    float max_h = window_h - 2.0f * window_gap;
+    int visible = count;
+    if (boxes.row_h > 0.0f) {
+        float room = max_h - pad - pad;
+        int fit = room > boxes.row_h ? (int)(room / boxes.row_h) : 1;
+        if (fit < 1) {
+            fit = 1;
+        }
+        if (visible > fit) {
+            visible = fit;
+        }
+    }
+    int first = shell->line_scroll;
+    if (first < 0) {
+        first = 0;
+    }
+    if (first > count - visible) {
+        first = count - visible;
+    }
+    if (first < 0) {
+        first = 0;
+    }
+    float height = pad + (float)visible * boxes.row_h + pad;
+    float y = line_card->y + boxes.pad + (float)(field + 1) * boxes.row_h;
+    if (y + height > window_h - window_gap) {
+        y = line_card->y + boxes.pad + (float)field * boxes.row_h - height;
+    }
+    if (y < window_gap) {
+        y = window_gap;
+    }
+    geom->units_menu = 1;
+    geom->menu_x = boxes.box_x;
+    geom->menu_y = y;
+    geom->menu_w = boxes.box_w;
+    geom->menu_h = height;
+    geom->menu_row_h = boxes.row_h;
+    geom->menu_rows = visible;
+    geom->menu_first = first;
+    geom->menu_list_y = y + pad;
+}
+
 void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
                          UcadPanelGeom *out)
 {
@@ -1339,6 +1549,8 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
     palette_place(shell, layout, drawing, out);
     units_menu_place(shell, layout, drawing, out);
     hatch_menu_place(shell, layout, drawing, out);
+    text_menu_place(shell, layout, drawing, out);
+    line_menu_place(shell, layout, drawing, out);
 }
 
 static int point_in(float x, float y, float rx, float ry, float rw, float rh)
@@ -1428,11 +1640,29 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
         if (point_in(x, y, geom.menu_x, geom.menu_y, geom.menu_w, geom.menu_h)) {
             float ly = y - geom.menu_list_y;
             int row = geom.menu_row_h > 0.0f ? (int)(ly / geom.menu_row_h) : -1;
-            int hatch_list = shell && shell->hatch_menu;
-            hit->action = hatch_list ? UCAD_PANEL_HATCH : UCAD_PANEL_UNITS;
+            int line_list = shell && shell->line_menu;
+            int text_list = shell && shell->text_menu && !line_list;
+            int hatch_list = shell && shell->hatch_menu && !text_list && !line_list;
+            if (line_list) {
+                hit->action = UCAD_PANEL_LINE;
+            } else if (text_list) {
+                hit->action = UCAD_PANEL_TEXT;
+            } else if (hatch_list) {
+                hit->action = UCAD_PANEL_HATCH;
+            } else {
+                hit->action = UCAD_PANEL_UNITS;
+            }
             if (ly >= 0.0f && row >= 0 && row < geom.menu_rows && x >= geom.menu_x &&
                 x < geom.menu_x + geom.menu_w) {
-                hit->part = hatch_list ? UCAD_HATCH_CHOICE : UCAD_UNITS_CHOICE;
+                if (line_list) {
+                    hit->part = UCAD_LINE_CHOICE;
+                } else if (text_list) {
+                    hit->part = UCAD_TEXT_CHOICE;
+                } else if (hatch_list) {
+                    hit->part = UCAD_HATCH_CHOICE;
+                } else {
+                    hit->part = UCAD_UNITS_CHOICE;
+                }
                 hit->value = geom.menu_first + row;
             }
             return 1;
@@ -1674,6 +1904,58 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
                 }
             }
         }
+        if (card->kind == UCAD_CARD_TEXT && shell) {
+            float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
+            UcadUnitsBoxes boxes;
+            ucad_text_boxes(scale, card->x, &boxes);
+            if (boxes.row_h > 0.0f && y >= card->y + boxes.pad && x >= card->x && x < card->x + card->w) {
+                int index = (int)((y - (card->y + boxes.pad)) / boxes.row_h);
+                int count = ucad_text_row_count(shell->text_open);
+                if (index >= 0 && index < count) {
+                    float ry = card->y + boxes.pad + (float)index * boxes.row_h;
+                    if (ry + boxes.row_h > view_top && ry < view_bot) {
+                        int kind = ucad_text_row_kind(shell->text_open, index);
+                        hit->action = UCAD_PANEL_TEXT;
+                        hit->card = i;
+                        hit->row = index;
+                        int field = kind == UCAD_TEXT_STYLE || kind == UCAD_TEXT_HEIGHT || kind == UCAD_TEXT_ROT ||
+                                    kind == UCAD_TEXT_JUST || kind == UCAD_TEXT_WIDTH;
+                        if (kind == UCAD_TEXT_APPEAR || kind == UCAD_TEXT_MULTI) {
+                            hit->part = kind;
+                        } else if (field && point_in(x, y, boxes.box_x, ry, boxes.box_w, boxes.row_h)) {
+                            hit->part = kind;
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
+        if (card->kind == UCAD_CARD_LINE && shell) {
+            float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
+            UcadUnitsBoxes boxes;
+            ucad_line_boxes(scale, card->x, &boxes);
+            if (boxes.row_h > 0.0f && y >= card->y + boxes.pad && x >= card->x && x < card->x + card->w) {
+                int index = (int)((y - (card->y + boxes.pad)) / boxes.row_h);
+                int count = ucad_line_row_count(shell->line_open);
+                if (index >= 0 && index < count) {
+                    float ry = card->y + boxes.pad + (float)index * boxes.row_h;
+                    if (ry + boxes.row_h > view_top && ry < view_bot) {
+                        int kind = ucad_line_row_kind(shell->line_open, index);
+                        hit->action = UCAD_PANEL_LINE;
+                        hit->card = i;
+                        hit->row = index;
+                        int field = kind == UCAD_LINE_COLOR || kind == UCAD_LINE_LTYPE || kind == UCAD_LINE_WEIGHT ||
+                                    kind == UCAD_LINE_LTSCALE;
+                        if (kind == UCAD_LINE_APPEAR || kind == UCAD_LINE_SCALE) {
+                            hit->part = kind;
+                        } else if (field && point_in(x, y, boxes.box_x, ry, boxes.box_w, boxes.row_h)) {
+                            hit->part = kind;
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
     }
     return 1;
 }
@@ -1776,6 +2058,54 @@ void ucad_shell_show_hatch(UcadShell *shell)
     shell->hatch_scroll = 0;
 }
 
+void ucad_shell_show_text(UcadShell *shell)
+{
+    if (!shell) {
+        return;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_TEXT) {
+            shell->panel_open = 1;
+            shell->panel_reveal = i;
+            return;
+        }
+    }
+    if (shell->card_count >= 4) {
+        shell->panel_open = 1;
+        return;
+    }
+    shell->cards[shell->card_count++] = UCAD_CARD_TEXT;
+    shell->panel_open = 1;
+    shell->panel_reveal = shell->card_count - 1;
+    shell->text_menu = 0;
+    shell->text_edit = 0;
+    shell->text_scroll = 0;
+}
+
+void ucad_shell_show_line(UcadShell *shell)
+{
+    if (!shell) {
+        return;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_LINE) {
+            shell->panel_open = 1;
+            shell->panel_reveal = i;
+            return;
+        }
+    }
+    if (shell->card_count >= 4) {
+        shell->panel_open = 1;
+        return;
+    }
+    shell->cards[shell->card_count++] = UCAD_CARD_LINE;
+    shell->panel_open = 1;
+    shell->panel_reveal = shell->card_count - 1;
+    shell->line_menu = 0;
+    shell->line_edit = 0;
+    shell->line_scroll = 0;
+}
+
 static void begin_units_edit(UcadShell *shell, const UcadDrawing *drawing)
 {
     char text[32];
@@ -1825,6 +2155,8 @@ static void open_units_menu(UcadShell *shell, const UcadDrawing *drawing, int me
 {
     shell->units_edit = 0;
     shell->hatch_menu = 0;
+    shell->text_menu = 0;
+    shell->line_menu = 0;
     if (shell->units_menu == menu) {
         shell->units_menu = 0;
         return;
@@ -2061,6 +2393,8 @@ static void open_hatch_menu(UcadShell *shell, const UcadDrawing *drawing, int me
 {
     shell->hatch_edit = 0;
     shell->units_menu = 0;
+    shell->text_menu = 0;
+    shell->line_menu = 0;
     if (shell->hatch_menu == menu) {
         shell->hatch_menu = 0;
         return;
@@ -2719,6 +3053,12 @@ void ucad_panel_collapse(UcadShell *shell)
     shell->hatch_menu = 0;
     shell->hatch_edit = 0;
     shell->hatch_scroll = 0;
+    shell->text_menu = 0;
+    shell->text_edit = 0;
+    shell->text_scroll = 0;
+    shell->line_menu = 0;
+    shell->line_edit = 0;
+    shell->line_scroll = 0;
     shell->settings_drag = 0;
 }
 
@@ -2743,6 +3083,16 @@ void ucad_panel_close_card(UcadShell *shell, int index)
         shell->hatch_menu = 0;
         shell->hatch_edit = 0;
         shell->hatch_scroll = 0;
+    }
+    if (kind == UCAD_CARD_TEXT) {
+        shell->text_menu = 0;
+        shell->text_edit = 0;
+        shell->text_scroll = 0;
+    }
+    if (kind == UCAD_CARD_LINE) {
+        shell->line_menu = 0;
+        shell->line_edit = 0;
+        shell->line_scroll = 0;
     }
     if (kind == UCAD_CARD_SETTINGS) {
         shell->settings_drag = 0;
@@ -2976,10 +3326,12 @@ static const char *k_commands[] = {
     "join",
     "line",
     "linetype",
+    "lstyle",
     "ltype",
     "lweight",
     "mirror",
     "move",
+    "mtext",
     "new",
     "open",
     "osnap",
@@ -2988,11 +3340,13 @@ static const char *k_commands[] = {
     "quit",
     "rect",
     "rectangle",
+    "rotate",
     "save",
     "sens",
     "settings",
     "smooth",
     "snap",
+    "text",
     "trackpad",
     "trim",
     "units",
@@ -3029,12 +3383,16 @@ static int command_span(const UcadShell *shell, int *start, int *len, int *has_s
 
 static const char *match_command(const char *token, int token_len)
 {
-    /* "tr" is trim. "t" and "tra" still match trackpad, which sorts first.
+    /* "tr" is trim. "text" sorts ahead of "trackpad", so a one-letter t stays trackpad.
+       "te" matches text. "tra" still matches trackpad.
        "h" stays help. "ha" matches hatch, which sorts ahead of help.
        "m" stays move. "mi" matches mirror, which sorts ahead of move.
-       "cp" is copy. "c" still matches circle, which sorts first. */
+       "mt" matches mtext. "cp" is copy. "c" still matches circle, which sorts first. */
     if (token_len == 2 && tolower((unsigned char)token[0]) == 't' && tolower((unsigned char)token[1]) == 'r') {
         return "trim";
+    }
+    if (token_len == 1 && tolower((unsigned char)token[0]) == 't') {
+        return "trackpad";
     }
     if (token_len == 1 && tolower((unsigned char)token[0]) == 'h') {
         return "help";
@@ -3244,7 +3602,7 @@ void ucad_shell_completion(const UcadShell *shell, const UcadView *view, const U
     }
     out[0] = 0;
     if (!shell->command_open || shell->caret != shell->command_len || shell->draw_mode != UCAD_DRAW_NONE ||
-        shell->pick_phase != UCAD_PICK_NONE) {
+        shell->pick_phase != UCAD_PICK_NONE || shell->text_phase != 0 || shell->text_edit || shell->line_edit) {
         return;
     }
     int exact = 0;
@@ -3279,7 +3637,8 @@ static int history_blocked(const UcadShell *shell)
 {
     return shell->draw_mode != UCAD_DRAW_NONE || shell->pick_phase != UCAD_PICK_NONE || shell->close_phase ||
            shell->layer_delete_phase || shell->label_phase || shell->units_phase || shell->layer_edit ||
-           shell->units_edit || shell->hatch_edit;
+           shell->units_edit || shell->hatch_edit || shell->text_phase != 0 || shell->text_edit ||
+           shell->line_edit;
 }
 
 static int history_cap(const UcadShell *shell)
@@ -3426,10 +3785,16 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
     }
     if (!shell->command_open) {
         if (key == UCAD_KEY_RETURN && shell->draw_mode == UCAD_DRAW_NONE) {
-            if (shell->label_phase != 0) {
+            if (shell->label_phase != 0 || shell->text_phase != 0) {
                 shell->label_phase = 0;
                 shell->label_line = -1;
                 shell->label_drag = 0;
+                shell->text_phase = 0;
+                shell->text_fit = 0;
+                shell->text_count = 0;
+                shell->text_body_len = 0;
+                shell->text_body[0] = 0;
+                ucad_osnap_drop_point(shell);
                 snprintf(shell->status, sizeof shell->status, "*Cancel*");
                 return UCAD_SHELL_HANDLED;
             }
@@ -3449,15 +3814,22 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         }
         if (key == UCAD_KEY_ESCAPE &&
             (shell->label_phase != 0 || shell->label_entity >= 0 || shell->label_drag ||
-             shell->pick_phase != UCAD_PICK_NONE || shell->sel_down)) {
+             shell->text_phase != 0 || shell->pick_phase != UCAD_PICK_NONE || shell->sel_down)) {
             shell->label_phase = 0;
             shell->label_line = -1;
             shell->label_drag = 0;
             shell->label_entity = -1;
+            shell->text_phase = 0;
+            shell->text_fit = 0;
+            shell->text_count = 0;
+            shell->text_body_len = 0;
+            shell->text_body[0] = 0;
             clear_fillet_session(shell);
             clear_copy_undo(shell);
             shell->trim_all = 0;
             shell->trim_done = 0;
+            shell->rotate_copy = 0;
+            shell->rotate_ref = 0.0;
             shell->pick_phase = UCAD_PICK_NONE;
             shell->pick_line = -1;
             shell->sel_down = 0;
@@ -3472,7 +3844,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
     if (key == UCAD_KEY_ESCAPE) {
         int cancel = shell->draw_mode != UCAD_DRAW_NONE || shell->close_phase != 0 ||
                      shell->layer_delete_phase != 0 || shell->label_phase != 0 || shell->label_entity >= 0 ||
-                     shell->units_phase != 0 || shell->pick_phase != UCAD_PICK_NONE;
+                     shell->units_phase != 0 || shell->pick_phase != UCAD_PICK_NONE || shell->text_phase != 0;
         shell->close_phase = 0;
         shell->quitting = 0;
         shell->layer_delete_phase = 0;
@@ -3481,10 +3853,17 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         shell->label_line = -1;
         shell->label_drag = 0;
         shell->label_entity = -1;
+        shell->text_phase = 0;
+        shell->text_fit = 0;
+        shell->text_count = 0;
+        shell->text_body_len = 0;
+        shell->text_body[0] = 0;
         clear_fillet_session(shell);
         clear_copy_undo(shell);
         shell->trim_all = 0;
         shell->trim_done = 0;
+        shell->rotate_copy = 0;
+        shell->rotate_ref = 0.0;
         shell->pick_phase = UCAD_PICK_NONE;
         shell->pick_line = -1;
         shell->sel_down = 0;
@@ -3523,7 +3902,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
     }
     if (key == UCAD_KEY_TAB) {
         if (shell->close_phase || shell->layer_delete_phase || shell->label_phase || shell->units_phase ||
-            shell->draw_mode != UCAD_DRAW_NONE || shell->pick_phase != UCAD_PICK_NONE) {
+            shell->draw_mode != UCAD_DRAW_NONE || shell->pick_phase != UCAD_PICK_NONE || shell->text_phase != 0) {
             return UCAD_SHELL_HANDLED;
         }
         if (shell->caret != shell->command_len) {
@@ -5246,9 +5625,36 @@ static int mirror_point_phase(const UcadShell *shell)
     return shell->pick_phase == UCAD_PICK_MIRROR_FIRST || shell->pick_phase == UCAD_PICK_MIRROR_SECOND;
 }
 
+static int rotate_point_phase(const UcadShell *shell)
+{
+    return shell->pick_phase == UCAD_PICK_ROTATE_BASE || shell->pick_phase == UCAD_PICK_ROTATE_ANGLE ||
+           shell->pick_phase == UCAD_PICK_ROTATE_REF || shell->pick_phase == UCAD_PICK_ROTATE_REF2 ||
+           shell->pick_phase == UCAD_PICK_ROTATE_NEW || shell->pick_phase == UCAD_PICK_ROTATE_NEW1 ||
+           shell->pick_phase == UCAD_PICK_ROTATE_NEW2;
+}
+
+/* 1 when a white segment runs from the previous point. A two-point angle starts at circle_x. */
+static int band_second(const UcadShell *shell, double *x, double *y)
+{
+    int phase = shell->pick_phase;
+    int second = phase == UCAD_PICK_MOVE_SECOND || phase == UCAD_PICK_COPY_SECOND ||
+                 phase == UCAD_PICK_MIRROR_SECOND || phase == UCAD_PICK_ROTATE_ANGLE ||
+                 phase == UCAD_PICK_ROTATE_REF2 || phase == UCAD_PICK_ROTATE_NEW ||
+                 phase == UCAD_PICK_ROTATE_NEW2;
+    if (phase == UCAD_PICK_ROTATE_REF2 || phase == UCAD_PICK_ROTATE_NEW2) {
+        *x = shell->circle_x;
+        *y = shell->circle_y;
+    } else {
+        *x = shell->pick_x;
+        *y = shell->pick_y;
+    }
+    return second;
+}
+
 static int placed_point_phase(const UcadShell *shell)
 {
-    return move_point_phase(shell) || copy_point_phase(shell) || mirror_point_phase(shell);
+    return move_point_phase(shell) || copy_point_phase(shell) || mirror_point_phase(shell) ||
+           rotate_point_phase(shell);
 }
 
 static const char *pick_prompt(const UcadShell *shell)
@@ -5262,7 +5668,8 @@ static const char *pick_prompt(const UcadShell *shell)
     }
     if (shell->pick_phase == UCAD_PICK_JOIN || shell->pick_phase == UCAD_PICK_EXPLODE ||
         shell->pick_phase == UCAD_PICK_MOVE || shell->pick_phase == UCAD_PICK_ERASE ||
-        shell->pick_phase == UCAD_PICK_COPY || shell->pick_phase == UCAD_PICK_MIRROR) {
+        shell->pick_phase == UCAD_PICK_COPY || shell->pick_phase == UCAD_PICK_MIRROR ||
+        shell->pick_phase == UCAD_PICK_ROTATE) {
         return "Select objects:";
     }
     if (shell->pick_phase == UCAD_PICK_TRIM_EDGES) {
@@ -5304,6 +5711,24 @@ static const char *pick_prompt(const UcadShell *shell)
     if (shell->pick_phase == UCAD_PICK_MIRROR_ERASE) {
         return "Erase source objects? [Yes/No] <N>:";
     }
+    if (shell->pick_phase == UCAD_PICK_ROTATE_BASE) {
+        return "Specify base point:";
+    }
+    if (shell->pick_phase == UCAD_PICK_ROTATE_ANGLE) {
+        return "Specify rotation angle or [Copy/Reference]:";
+    }
+    if (shell->pick_phase == UCAD_PICK_ROTATE_REF) {
+        return "Specify the reference angle <0>:";
+    }
+    if (shell->pick_phase == UCAD_PICK_ROTATE_NEW) {
+        return "Specify the new angle or [Points] <0>:";
+    }
+    if (shell->pick_phase == UCAD_PICK_ROTATE_NEW1) {
+        return "Specify first point:";
+    }
+    if (shell->pick_phase == UCAD_PICK_ROTATE_REF2 || shell->pick_phase == UCAD_PICK_ROTATE_NEW2) {
+        return "Specify second point:";
+    }
     if (shell->pick_phase == UCAD_PICK_BREAK_OBJECT) {
         return "Select object:";
     }
@@ -5329,6 +5754,8 @@ static void end_pick(UcadShell *shell, const char *status)
 {
     clear_fillet_session(shell);
     clear_copy_undo(shell);
+    shell->rotate_copy = 0;
+    shell->rotate_ref = 0.0;
     shell->pick_phase = UCAD_PICK_NONE;
     shell->pick_line = -1;
     shell->sel_down = 0;
@@ -5894,7 +6321,7 @@ int ucad_shell_delete(UcadShell *shell, UcadDrawing *drawing)
     if (!shell) {
         return 0;
     }
-    if (shell->layer_edit || shell->units_edit || shell->hatch_edit) {
+    if (shell->layer_edit || shell->units_edit || shell->hatch_edit || shell->text_edit || shell->line_edit) {
         return 0;
     }
     if (shell->command_open) {
@@ -5903,7 +6330,8 @@ int ucad_shell_delete(UcadShell *shell, UcadDrawing *drawing)
     }
     if (shell->draw_mode != UCAD_DRAW_NONE || shell->pick_phase != UCAD_PICK_NONE || shell->close_phase ||
         shell->layer_delete_phase || shell->label_phase || shell->units_phase || shell->palette_on ||
-        shell->units_menu || shell->hatch_menu) {
+        shell->units_menu || shell->hatch_menu || shell->text_phase != 0 || shell->text_menu ||
+        shell->line_menu || shell->line_edit) {
         return 0;
     }
     start_erase(shell, drawing);
@@ -6287,6 +6715,132 @@ static void start_mirror(UcadShell *shell, UcadDrawing *drawing, const char *arg
     reopen_pick(shell, pick_prompt(shell));
 }
 
+static int points_apart(double x0, double y0, double x1, double y1)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    return dx * dx + dy * dy > 1.0e-18;
+}
+
+static double point_degrees(double x0, double y0, double x1, double y1)
+{
+    return atan2(y1 - y0, x1 - x0) * (180.0 / k_pi);
+}
+
+static void finish_rotate(UcadShell *shell, UcadDrawing *drawing, double degrees)
+{
+    if (!drawing) {
+        end_pick(shell, "No drawing");
+        return;
+    }
+    int made = ucad_entities_rotate(drawing, shell->pick_x, shell->pick_y, degrees, shell->rotate_copy);
+    if (made < 0) {
+        end_pick(shell, "Out of memory");
+        return;
+    }
+    end_pick(shell, made > 0 ? "Rotate" : "Nothing selected.");
+}
+
+static int accept_rotate_point(UcadShell *shell, UcadDrawing *drawing, double x, double y)
+{
+    int phase = shell->pick_phase;
+    if (phase == UCAD_PICK_ROTATE_BASE) {
+        shell->pick_x = x;
+        shell->pick_y = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_ROTATE_ANGLE;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (phase == UCAD_PICK_ROTATE_ANGLE || phase == UCAD_PICK_ROTATE_NEW) {
+        if (!points_apart(shell->pick_x, shell->pick_y, x, y)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        remember_point(shell, x, y);
+        double deg = point_degrees(shell->pick_x, shell->pick_y, x, y);
+        if (phase == UCAD_PICK_ROTATE_NEW) {
+            deg -= shell->rotate_ref;
+        }
+        finish_rotate(shell, drawing, deg);
+        return 1;
+    }
+    if (phase == UCAD_PICK_ROTATE_REF) {
+        shell->circle_x = x;
+        shell->circle_y = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_ROTATE_REF2;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (phase == UCAD_PICK_ROTATE_REF2) {
+        if (!points_apart(shell->circle_x, shell->circle_y, x, y)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        remember_point(shell, x, y);
+        shell->rotate_ref = point_degrees(shell->circle_x, shell->circle_y, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_ROTATE_NEW;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (phase == UCAD_PICK_ROTATE_NEW1) {
+        shell->circle_x = x;
+        shell->circle_y = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_ROTATE_NEW2;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (phase == UCAD_PICK_ROTATE_NEW2) {
+        if (!points_apart(shell->circle_x, shell->circle_y, x, y)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        remember_point(shell, x, y);
+        finish_rotate(shell, drawing, point_degrees(shell->circle_x, shell->circle_y, x, y) - shell->rotate_ref);
+        return 1;
+    }
+    return 0;
+}
+
+static void finish_rotate_select(UcadShell *shell, UcadDrawing *drawing)
+{
+    if (!drawing || ucad_selection_model_count(drawing) <= 0) {
+        end_pick(shell, "Nothing selected.");
+        return;
+    }
+    shell->pick_phase = UCAD_PICK_ROTATE_BASE;
+    ucad_osnap_drop_point(shell);
+    reopen_pick(shell, pick_prompt(shell));
+}
+
+static void start_rotate(UcadShell *shell, UcadDrawing *drawing, const char *argument)
+{
+    if (!drawing) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return;
+    }
+    shell->rotate_copy = 0;
+    shell->rotate_ref = 0.0;
+    shell->pick_line = -1;
+    ucad_osnap_drop_point(shell);
+    if (ucad_selection_model_count(drawing) > 0) {
+        shell->pick_phase = UCAD_PICK_ROTATE_BASE;
+        reopen_pick(shell, pick_prompt(shell));
+        if (argument && argument[0]) {
+            feed_pick(shell, drawing, argument);
+        }
+        return;
+    }
+    shell->pick_phase = UCAD_PICK_ROTATE;
+    reopen_pick(shell, pick_prompt(shell));
+}
+
 static void note_pick(UcadShell *shell, const char *status)
 {
     shell->command_open = 1;
@@ -6418,7 +6972,8 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
     if (shell->pick_phase == UCAD_PICK_JOIN || shell->pick_phase == UCAD_PICK_EXPLODE ||
         shell->pick_phase == UCAD_PICK_MOVE || shell->pick_phase == UCAD_PICK_ERASE ||
         shell->pick_phase == UCAD_PICK_COPY || shell->pick_phase == UCAD_PICK_MIRROR ||
-        shell->pick_phase == UCAD_PICK_TRIM_EDGES || shell->pick_phase == UCAD_PICK_HATCH_OBJS) {
+        shell->pick_phase == UCAD_PICK_ROTATE || shell->pick_phase == UCAD_PICK_TRIM_EDGES ||
+        shell->pick_phase == UCAD_PICK_HATCH_OBJS) {
         double x = 0.0;
         double y = 0.0;
         int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
@@ -6432,6 +6987,8 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
             } else {
                 ucad_entity_select_click(drawing, x, y, 0.0, 0, 0);
             }
+            ucad_text_reveal_selection(shell, drawing);
+            ucad_line_reveal_selection(shell, drawing);
             remember_point(shell, x, y);
             reopen_pick(shell, pick_prompt(shell));
             return 1;
@@ -6486,6 +7043,41 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
         reopen_pick(shell, pick_prompt(shell));
         return 1;
     }
+    if (rotate_point_phase(shell)) {
+        if (shell->pick_phase == UCAD_PICK_ROTATE_ANGLE && (same_word(token, "c") || same_word(token, "copy"))) {
+            shell->rotate_copy = 1;
+            reopen_pick(shell, pick_prompt(shell));
+            return 1;
+        }
+        if (shell->pick_phase == UCAD_PICK_ROTATE_ANGLE &&
+            (same_word(token, "r") || same_word(token, "reference"))) {
+            ucad_osnap_drop_point(shell);
+            shell->pick_phase = UCAD_PICK_ROTATE_REF;
+            reopen_pick(shell, pick_prompt(shell));
+            return 1;
+        }
+        if (shell->pick_phase == UCAD_PICK_ROTATE_NEW && (same_word(token, "p") || same_word(token, "points"))) {
+            ucad_osnap_drop_point(shell);
+            shell->pick_phase = UCAD_PICK_ROTATE_NEW1;
+            reopen_pick(shell, pick_prompt(shell));
+            return 1;
+        }
+        double number = 0.0;
+        if ((shell->pick_phase == UCAD_PICK_ROTATE_ANGLE || shell->pick_phase == UCAD_PICK_ROTATE_REF ||
+             shell->pick_phase == UCAD_PICK_ROTATE_NEW) &&
+            circle_number(token, &number)) {
+            if (shell->pick_phase == UCAD_PICK_ROTATE_REF) {
+                shell->rotate_ref = number;
+                ucad_osnap_drop_point(shell);
+                shell->pick_phase = UCAD_PICK_ROTATE_NEW;
+                reopen_pick(shell, pick_prompt(shell));
+                return 1;
+            }
+            double applied = shell->pick_phase == UCAD_PICK_ROTATE_NEW ? number - shell->rotate_ref : number;
+            finish_rotate(shell, drawing, applied);
+            return 1;
+        }
+    }
     double x = 0.0;
     double y = 0.0;
     int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
@@ -6505,6 +7097,9 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
     }
     if (mirror_point_phase(shell)) {
         return accept_mirror_point(shell, drawing, x, y);
+    }
+    if (rotate_point_phase(shell)) {
+        return accept_rotate_point(shell, drawing, x, y);
     }
     return accept_break_point(shell, drawing, x, y);
 }
@@ -6560,12 +7155,14 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
     int hatch_objs = shell->pick_phase == UCAD_PICK_HATCH_OBJS;
     int copying = shell->pick_phase == UCAD_PICK_COPY;
     int mirroring = shell->pick_phase == UCAD_PICK_MIRROR;
+    int rotating = shell->pick_phase == UCAD_PICK_ROTATE;
     while (shell->pick_phase == UCAD_PICK_JOIN || shell->pick_phase == UCAD_PICK_EXPLODE ||
            shell->pick_phase == UCAD_PICK_MOVE || shell->pick_phase == UCAD_PICK_ERASE ||
            shell->pick_phase == UCAD_PICK_COPY || shell->pick_phase == UCAD_PICK_MIRROR ||
-           shell->pick_phase == UCAD_PICK_TRIM_EDGES || shell->pick_phase == UCAD_PICK_TRIM_OBJECT ||
-           shell->pick_phase == UCAD_PICK_HATCH_POINT || shell->pick_phase == UCAD_PICK_HATCH_OBJS ||
-           move_point_phase(shell) || copy_point_phase(shell) || mirror_point_phase(shell) ||
+           shell->pick_phase == UCAD_PICK_ROTATE || shell->pick_phase == UCAD_PICK_TRIM_EDGES ||
+           shell->pick_phase == UCAD_PICK_TRIM_OBJECT || shell->pick_phase == UCAD_PICK_HATCH_POINT ||
+           shell->pick_phase == UCAD_PICK_HATCH_OBJS || move_point_phase(shell) || copy_point_phase(shell) ||
+           mirror_point_phase(shell) || rotate_point_phase(shell) ||
            shell->pick_phase == UCAD_PICK_MIRROR_ERASE || shell->pick_phase == UCAD_PICK_BREAK_FIRST ||
            shell->pick_phase == UCAD_PICK_BREAK_SECOND) {
         int took = take_token(cursor, token, sizeof token, &cursor);
@@ -6608,6 +7205,8 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
             finish_copy_select(shell, drawing);
         } else if (mirroring) {
             finish_mirror_select(shell, drawing);
+        } else if (rotating) {
+            finish_rotate_select(shell, drawing);
         } else if (shell->pick_phase == UCAD_PICK_COPY_BASE) {
             ucad_osnap_drop_point(shell);
             shell->pick_phase = UCAD_PICK_COPY_DISP;
@@ -6622,6 +7221,15 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
             apply_copy(shell, drawing, 0.0, 0.0, 0);
         } else if (shell->pick_phase == UCAD_PICK_MIRROR_ERASE) {
             finish_mirror(shell, drawing, 1);
+        } else if (shell->pick_phase == UCAD_PICK_ROTATE_ANGLE) {
+            finish_rotate(shell, drawing, 0.0);
+        } else if (shell->pick_phase == UCAD_PICK_ROTATE_REF) {
+            shell->rotate_ref = 0.0;
+            ucad_osnap_drop_point(shell);
+            shell->pick_phase = UCAD_PICK_ROTATE_NEW;
+            reopen_pick(shell, pick_prompt(shell));
+        } else if (shell->pick_phase == UCAD_PICK_ROTATE_NEW) {
+            finish_rotate(shell, drawing, -shell->rotate_ref);
         } else if (shell->pick_phase != UCAD_PICK_NONE) {
             end_pick(shell, "Ready");
         }
@@ -6666,9 +7274,382 @@ static double select_pad(const UcadView *view)
     return 10.0 / view->pixels_per_unit;
 }
 
+static void clear_text_run(UcadShell *shell)
+{
+    shell->text_phase = 0;
+    shell->text_fit = 0;
+    shell->text_count = 0;
+    shell->text_body_len = 0;
+    shell->text_body[0] = 0;
+}
+
+static void note_text(UcadShell *shell, const char *status)
+{
+    shell->command_open = 1;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+    snprintf(shell->status, sizeof shell->status, "%s", status);
+}
+
+static void reopen_text(UcadShell *shell)
+{
+    shell->command_open = 1;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+    ucad_text_prompt(shell, shell->status, sizeof shell->status);
+}
+
+static void end_text(UcadShell *shell, const char *status)
+{
+    clear_text_run(shell);
+    ucad_osnap_drop_point(shell);
+    shell->command_open = 0;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+    snprintf(shell->status, sizeof shell->status, "%s", status);
+}
+
+static int text_only_space(const char *text)
+{
+    if (!text) {
+        return 1;
+    }
+    while (*text == ' ' || *text == '\t') {
+        text++;
+    }
+    return *text == 0;
+}
+
+static int justify_token(const char *token, int *align_h, int *align_v)
+{
+    if (same_word(token, "tl")) {
+        *align_h = 0;
+        *align_v = 3;
+        return 1;
+    }
+    if (same_word(token, "tc")) {
+        *align_h = 1;
+        *align_v = 3;
+        return 1;
+    }
+    if (same_word(token, "tr")) {
+        *align_h = 2;
+        *align_v = 3;
+        return 1;
+    }
+    if (same_word(token, "ml")) {
+        *align_h = 0;
+        *align_v = 2;
+        return 1;
+    }
+    if (same_word(token, "mc") || same_word(token, "middle") || same_word(token, "m")) {
+        *align_h = 1;
+        *align_v = 2;
+        return 1;
+    }
+    if (same_word(token, "mr")) {
+        *align_h = 2;
+        *align_v = 2;
+        return 1;
+    }
+    if (same_word(token, "bl") || same_word(token, "left") || same_word(token, "l")) {
+        *align_h = 0;
+        *align_v = 0;
+        return 1;
+    }
+    if (same_word(token, "bc") || same_word(token, "center") || same_word(token, "c")) {
+        *align_h = 1;
+        *align_v = 0;
+        return 1;
+    }
+    if (same_word(token, "br") || same_word(token, "right") || same_word(token, "r")) {
+        *align_h = 2;
+        *align_v = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void shift_text_line(UcadShell *shell, double rotation_deg, double height, int fitted)
+{
+    double theta = rotation_deg * (k_pi / 180.0);
+    if (fitted) {
+        double dx = shell->text_x2 - shell->text_x;
+        double dy = shell->text_y2 - shell->text_y;
+        if (dx * dx + dy * dy > 1.0e-18) {
+            theta = atan2(dy, dx);
+        }
+    }
+    double step = height * 5.0 / 3.0;
+    double down_x = sin(theta);
+    double down_y = -cos(theta);
+    shell->text_x += down_x * step;
+    shell->text_y += down_y * step;
+    shell->text_x2 += down_x * step;
+    shell->text_y2 += down_y * step;
+}
+
+static int place_text_entity(UcadShell *shell, UcadDrawing *drawing, const char *string, int mtext)
+{
+    double height = ucad_text_place_height(drawing);
+    int fitted = !mtext && (shell->text_fit == 3 || shell->text_fit == 5);
+    int align_h = fitted ? shell->text_fit : drawing->text_align_h;
+    int align_v = fitted ? 0 : drawing->text_align_v;
+    if (mtext && (align_h < 0 || align_h > 2)) {
+        align_h = 0;
+    }
+    double x = shell->text_x;
+    double y = shell->text_y;
+    double x2 = shell->text_x2;
+    double y2 = shell->text_y2;
+    double rotation = drawing->text_rotation;
+    double width = 0.0;
+    if (fitted) {
+        rotation = atan2(y2 - y, x2 - x) * (180.0 / k_pi);
+    } else if (mtext) {
+        width = drawing->text_width;
+        if (!isfinite(width) || width < 0.0) {
+            width = 0.0;
+        }
+        x2 = x;
+        y2 = y;
+    } else if (align_h != 0 || align_v != 0) {
+        x2 = x;
+        y2 = y;
+    }
+    return ucad_drawing_add_text(drawing, x, y, x2, y2, height, rotation, align_h, align_v, drawing->text_style,
+                                 mtext, width, string);
+}
+
+static int accept_text_point(UcadShell *shell, UcadDrawing *drawing, double x, double y)
+{
+    (void)drawing;
+    if (shell->text_phase == UCAD_TEXT_PHASE_SECOND) {
+        double dx = x - shell->text_x;
+        double dy = y - shell->text_y;
+        if (!(dx * dx + dy * dy > 1.0e-18)) {
+            note_text(shell, "Points are coincident.");
+            return 0;
+        }
+        shell->text_x2 = x;
+        shell->text_y2 = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->text_phase = UCAD_TEXT_PHASE_LINE;
+        reopen_text(shell);
+        return 1;
+    }
+    if (shell->text_phase == UCAD_TEXT_PHASE_INSERT) {
+        shell->text_x = x;
+        shell->text_y = y;
+        shell->text_x2 = x;
+        shell->text_y2 = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->text_phase = UCAD_TEXT_PHASE_BODY;
+        reopen_text(shell);
+        return 1;
+    }
+    if (shell->text_phase != UCAD_TEXT_PHASE_START) {
+        return 0;
+    }
+    shell->text_x = x;
+    shell->text_y = y;
+    shell->text_x2 = x;
+    shell->text_y2 = y;
+    remember_point(shell, x, y);
+    ucad_osnap_drop_point(shell);
+    if (shell->text_fit == 3 || shell->text_fit == 5) {
+        shell->text_phase = UCAD_TEXT_PHASE_SECOND;
+    } else {
+        shell->text_phase = UCAD_TEXT_PHASE_LINE;
+    }
+    reopen_text(shell);
+    return 1;
+}
+
+static void accept_text_line(UcadShell *shell, UcadDrawing *drawing, const char *line)
+{
+    char body[4096];
+    const char *text = line ? line : "";
+    while (*text == ' ' || *text == '\t') {
+        text++;
+    }
+    size_t raw = strlen(text);
+    while (raw > 0 && (text[raw - 1] == ' ' || text[raw - 1] == '\t')) {
+        raw--;
+    }
+    if (raw >= 2 && ((text[0] == '"' && text[raw - 1] == '"') || (text[0] == '\'' && text[raw - 1] == '\''))) {
+        text++;
+        raw -= 2;
+    }
+    if (raw == 0) {
+        if (shell->text_phase == UCAD_TEXT_PHASE_BODY && shell->text_body_len > 0) {
+            if (!place_text_entity(shell, drawing, shell->text_body, 1)) {
+                end_text(shell, "Out of memory");
+                return;
+            }
+            end_text(shell, "Text");
+            return;
+        }
+        if (shell->text_phase == UCAD_TEXT_PHASE_LINE && shell->text_count > 0) {
+            end_text(shell, "Text");
+            return;
+        }
+        end_text(shell, "Ready");
+        return;
+    }
+    if (raw >= sizeof body) {
+        note_text(shell, "Text is too long");
+        return;
+    }
+    memcpy(body, text, raw);
+    body[raw] = 0;
+    if (shell->text_phase == UCAD_TEXT_PHASE_BODY) {
+        int extra = (int)raw;
+        int need = extra + (shell->text_body_len > 0 ? 1 : 0);
+        if (shell->text_body_len + need >= (int)sizeof shell->text_body) {
+            note_text(shell, "Text is too long");
+            return;
+        }
+        if (shell->text_body_len > 0) {
+            shell->text_body[shell->text_body_len++] = '\n';
+        }
+        memcpy(shell->text_body + shell->text_body_len, body, (size_t)extra);
+        shell->text_body_len += extra;
+        shell->text_body[shell->text_body_len] = 0;
+        reopen_text(shell);
+        return;
+    }
+    if (!place_text_entity(shell, drawing, body, 0)) {
+        end_text(shell, "Out of memory");
+        return;
+    }
+    shell->text_count++;
+    shift_text_line(shell, drawing->text_rotation, ucad_text_place_height(drawing),
+                    shell->text_fit == 3 || shell->text_fit == 5);
+    reopen_text(shell);
+}
+
+static int handle_text_token(UcadShell *shell, UcadDrawing *drawing, const char *token)
+{
+    if (shell->text_phase == UCAD_TEXT_PHASE_JUST) {
+        int align_h = 0;
+        int align_v = 0;
+        if (!justify_token(token, &align_h, &align_v) || !ucad_text_set_just(drawing, align_h, align_v)) {
+            note_text(shell, "Unknown justification");
+            return 0;
+        }
+        shell->text_phase = UCAD_TEXT_PHASE_START;
+        shell->text_fit = 0;
+        return 1;
+    }
+    if (shell->text_phase == UCAD_TEXT_PHASE_START && shell->text_fit == 0) {
+        if (same_word(token, "j") || same_word(token, "justify")) {
+            shell->text_phase = UCAD_TEXT_PHASE_JUST;
+            return 1;
+        }
+        if (same_word(token, "a") || same_word(token, "align") || same_word(token, "aligned")) {
+            shell->text_fit = 3;
+            return 1;
+        }
+        if (same_word(token, "f") || same_word(token, "fit")) {
+            shell->text_fit = 5;
+            return 1;
+        }
+    }
+    double x = 0.0;
+    double y = 0.0;
+    int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+    if (got < 0) {
+        note_text(shell, "No previous point.");
+        return 0;
+    }
+    if (got == 0) {
+        if (shell->text_phase == UCAD_TEXT_PHASE_START && shell->text_fit == 0) {
+            note_text(shell, "Point or option keyword required.");
+        } else {
+            note_text(shell, "Invalid point.");
+        }
+        return 0;
+    }
+    return accept_text_point(shell, drawing, x, y);
+}
+
+static void answer_text(UcadShell *shell, UcadDrawing *drawing, const char *line)
+{
+    if (!drawing) {
+        end_text(shell, "No drawing");
+        return;
+    }
+    const char *rest = line ? line : "";
+    if (shell->text_phase == UCAD_TEXT_PHASE_LINE || shell->text_phase == UCAD_TEXT_PHASE_BODY) {
+        accept_text_line(shell, drawing, rest);
+        return;
+    }
+    int consumed = 0;
+    for (;;) {
+        if (shell->text_phase == 0) {
+            return;
+        }
+        char token[256];
+        const char *next = rest;
+        int took = take_token(rest, token, sizeof token, &next);
+        if (took == 0) {
+            if (!consumed) {
+                end_text(shell, shell->text_count > 0 ? "Text" : "Ready");
+            } else {
+                reopen_text(shell);
+            }
+            return;
+        }
+        if (took < 0) {
+            note_text(shell, "Text is too long");
+            return;
+        }
+        rest = next;
+        consumed = 1;
+        if (!handle_text_token(shell, drawing, token)) {
+            return;
+        }
+        if (shell->text_phase == UCAD_TEXT_PHASE_LINE || shell->text_phase == UCAD_TEXT_PHASE_BODY) {
+            if (text_only_space(rest)) {
+                reopen_text(shell);
+                return;
+            }
+            accept_text_line(shell, drawing, rest);
+            return;
+        }
+    }
+}
+
+static void start_text_command(UcadShell *shell, UcadDrawing *drawing, const char *argument, int mtext)
+{
+    if (!drawing) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return;
+    }
+    ucad_shell_show_text(shell);
+    shell->text_fit = 0;
+    shell->text_count = 0;
+    shell->text_body_len = 0;
+    shell->text_body[0] = 0;
+    shell->text_phase = mtext ? UCAD_TEXT_PHASE_INSERT : UCAD_TEXT_PHASE_START;
+    ucad_osnap_drop_point(shell);
+    reopen_text(shell);
+    if (argument && argument[0]) {
+        answer_text(shell, drawing, argument);
+    }
+}
+
 void ucad_shell_select_press(UcadShell *shell, UcadDrawing *drawing, double sx, double sy)
 {
-    if (!shell || !drawing || shell->draw_mode != UCAD_DRAW_NONE || shell->label_phase != 0 || shell->label_drag) {
+    if (!shell || !drawing || shell->draw_mode != UCAD_DRAW_NONE || shell->label_phase != 0 || shell->label_drag ||
+        shell->text_phase == UCAD_TEXT_PHASE_LINE || shell->text_phase == UCAD_TEXT_PHASE_BODY ||
+        shell->text_phase == UCAD_TEXT_PHASE_JUST) {
         return;
     }
     shell->sel_down = 1;
@@ -6716,6 +7697,26 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
     if (!drawing || !view) {
         return;
     }
+    if (shell->text_phase == UCAD_TEXT_PHASE_START || shell->text_phase == UCAD_TEXT_PHASE_SECOND ||
+        shell->text_phase == UCAD_TEXT_PHASE_INSERT) {
+        if (dragging) {
+            return;
+        }
+        double wx = 0.0;
+        double wy = 0.0;
+        ucad_view_screen_to_world(view, viewport, x1, y1, &wx, &wy);
+        int have_from = shell->text_phase == UCAD_TEXT_PHASE_SECOND;
+        UcadSnap snap;
+        ucad_osnap_track(shell, drawing, view->pixels_per_unit, shell->text_x, shell->text_y, have_from, wx, wy);
+        ucad_snap_resolve(drawing, shell, view->pixels_per_unit, shell->text_x, shell->text_y, have_from, wx, wy,
+                          &snap);
+        if (!snap.use) {
+            ucad_shell_snap_miss(shell);
+            return;
+        }
+        accept_text_point(shell, drawing, snap.x, snap.y);
+        return;
+    }
     if (break_point_phase(shell)) {
         if (dragging) {
             return;
@@ -6742,12 +7743,12 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         double wx = 0.0;
         double wy = 0.0;
         ucad_view_screen_to_world(view, viewport, x1, y1, &wx, &wy);
-        int second = shell->pick_phase == UCAD_PICK_MOVE_SECOND || shell->pick_phase == UCAD_PICK_COPY_SECOND ||
-                     shell->pick_phase == UCAD_PICK_MIRROR_SECOND;
+        double from_x = 0.0;
+        double from_y = 0.0;
+        int second = band_second(shell, &from_x, &from_y);
         UcadSnap snap;
-        ucad_osnap_track(shell, drawing, view->pixels_per_unit, shell->pick_x, shell->pick_y, second, wx, wy);
-        ucad_snap_resolve(drawing, shell, view->pixels_per_unit, shell->pick_x, shell->pick_y, second, wx, wy,
-                          &snap);
+        ucad_osnap_track(shell, drawing, view->pixels_per_unit, from_x, from_y, second, wx, wy);
+        ucad_snap_resolve(drawing, shell, view->pixels_per_unit, from_x, from_y, second, wx, wy, &snap);
         if (!snap.use) {
             ucad_shell_snap_miss(shell);
             return;
@@ -6756,6 +7757,8 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
             accept_move_point(shell, drawing, snap.x, snap.y);
         } else if (copy_point_phase(shell)) {
             accept_copy_point(shell, drawing, snap.x, snap.y);
+        } else if (rotate_point_phase(shell)) {
+            accept_rotate_point(shell, drawing, snap.x, snap.y);
         } else {
             accept_mirror_point(shell, drawing, snap.x, snap.y);
         }
@@ -6829,7 +7832,7 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         shell->pick_phase != UCAD_PICK_EXPLODE && shell->pick_phase != UCAD_PICK_MOVE &&
         shell->pick_phase != UCAD_PICK_ERASE && shell->pick_phase != UCAD_PICK_TRIM_EDGES &&
         shell->pick_phase != UCAD_PICK_HATCH_OBJS && shell->pick_phase != UCAD_PICK_COPY &&
-        shell->pick_phase != UCAD_PICK_MIRROR) {
+        shell->pick_phase != UCAD_PICK_MIRROR && shell->pick_phase != UCAD_PICK_ROTATE) {
         return;
     }
     if (dragging) {
@@ -6840,6 +7843,8 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         ucad_view_screen_to_world(view, viewport, x0, y0, &wx0, &wy0);
         ucad_view_screen_to_world(view, viewport, x1, y1, &wx1, &wy1);
         ucad_lines_select_box(drawing, wx0, wy0, wx1, wy1, x1 < x0, shift);
+        ucad_text_reveal_selection(shell, drawing);
+        ucad_line_reveal_selection(shell, drawing);
         return;
     }
     double wx = 0.0;
@@ -6850,6 +7855,8 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
     } else {
         ucad_entity_select_click(drawing, wx, wy, select_pad(view), shift, shell->pick_phase == UCAD_PICK_NONE);
     }
+    ucad_text_reveal_selection(shell, drawing);
+    ucad_line_reveal_selection(shell, drawing);
 }
 
 void ucad_shell_escape(UcadShell *shell, UcadDrawing *drawing)
@@ -6875,6 +7882,7 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     int deleting = shell->layer_delete_phase != 0;
     int units_prompting = shell->units_phase != 0;
     int label_text = shell->label_phase == 2;
+    int texting = shell->text_phase != 0;
     int picking = shell->pick_phase != UCAD_PICK_NONE;
     if (shell->label_phase == 1) {
         shell->label_phase = 0;
@@ -6886,7 +7894,7 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     shell->caret = 0;
     shell->command[0] = 0;
 
-    if (!drawing_command && !closing && !deleting && !label_text && !units_prompting && !picking) {
+    if (!drawing_command && !closing && !deleting && !label_text && !units_prompting && !picking && !texting) {
         int any = 0;
         for (const char *scan = buffer; *scan; scan++) {
             if (!isspace((unsigned char)*scan)) {
@@ -6917,6 +7925,10 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     }
     if (label_text) {
         answer_label(shell, drawing, buffer);
+        return;
+    }
+    if (texting) {
+        answer_text(shell, drawing, buffer);
         return;
     }
     if (picking) {
@@ -6996,6 +8008,10 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
             return;
         }
         perform_layer_delete(shell, drawing, index, 0);
+        return;
+    }
+    if (strcmp(argv[0], "lstyle") == 0) {
+        ucad_lstyle_command(shell, drawing, argument);
         return;
     }
     if (strcmp(argv[0], "ltype") == 0 || strcmp(argv[0], "linetype") == 0) {
@@ -7094,12 +8110,20 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
         start_move(shell, drawing, argument);
         return;
     }
+    if (strcmp(argv[0], "mtext") == 0) {
+        start_text_command(shell, drawing, argument, 1);
+        return;
+    }
     if (strcmp(argv[0], "copy") == 0 || strcmp(argv[0], "co") == 0 || strcmp(argv[0], "cp") == 0) {
         start_copy(shell, drawing, argument);
         return;
     }
     if (strcmp(argv[0], "mirror") == 0 || strcmp(argv[0], "mi") == 0) {
         start_mirror(shell, drawing, argument);
+        return;
+    }
+    if (strcmp(argv[0], "rotate") == 0) {
+        start_rotate(shell, drawing, argument);
         return;
     }
     if (strcmp(argv[0], "circle") == 0) {
@@ -7112,6 +8136,10 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     }
     if (strcmp(argv[0], "rect") == 0 || strcmp(argv[0], "rectangle") == 0) {
         start_draw(shell, drawing, UCAD_DRAW_RECT, argument);
+        return;
+    }
+    if (strcmp(argv[0], "text") == 0) {
+        start_text_command(shell, drawing, argument, 0);
         return;
     }
     if (strcmp(argv[0], "snap") == 0 && (argc == 1 || argc == 2)) {

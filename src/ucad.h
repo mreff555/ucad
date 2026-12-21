@@ -191,6 +191,8 @@ void ucad_jobs_parallel_for(UcadJobs *jobs, size_t count, size_t grain,
 int ucad_font_atlas(uint8_t **pixels, int *width, int *height);
 void ucad_font_atlas_free(uint8_t *pixels);
 float ucad_text_width(const char *text, float scale);
+/* Width of the first length bytes. CR and LF add nothing. */
+float ucad_text_width_span(const char *text, int length, float scale);
 int ucad_text_glyphs(UcadGlyph *out, int cap, float x, float y, float scale,
                      UcadColor color, const char *text);
 
@@ -208,7 +210,9 @@ enum {
    Trim asks for cutting edges, then the part of a line, straight polyline, or circle to remove.
    Hatch asks for an internal point, or for closed objects to fill. Copy asks for a base point,
    then a second point, and stays for more copies. Mirror asks for two points on the mirror line,
-   then whether to erase the source. */
+   then whether to erase the source. Rotate asks for a base point, then an angle.
+   Reference measures that angle from another angle. Copy rotates copies and keeps
+   the originals. */
 enum {
     UCAD_PICK_NONE = 0,
     UCAD_PICK_JOIN = 1,
@@ -237,7 +241,15 @@ enum {
     UCAD_PICK_MIRROR = 24,
     UCAD_PICK_MIRROR_FIRST = 25,
     UCAD_PICK_MIRROR_SECOND = 26,
-    UCAD_PICK_MIRROR_ERASE = 27
+    UCAD_PICK_MIRROR_ERASE = 27,
+    UCAD_PICK_ROTATE = 28,
+    UCAD_PICK_ROTATE_BASE = 29,
+    UCAD_PICK_ROTATE_ANGLE = 30,
+    UCAD_PICK_ROTATE_REF = 31,
+    UCAD_PICK_ROTATE_REF2 = 32,
+    UCAD_PICK_ROTATE_NEW = 33,
+    UCAD_PICK_ROTATE_NEW1 = 34,
+    UCAD_PICK_ROTATE_NEW2 = 35
 };
 
 enum {
@@ -350,6 +362,32 @@ typedef struct UcadShell {
     char hatch_text[32];
     int hatch_len;
     int hatch_caret;
+    /* Text. text_open bits expand a section. text_menu is the dropdown.
+       text_edit types height, rotation, or width. text_phase runs text or mtext.
+       text_fit is 0, 3 (aligned), or 5 (fit) for this command only.
+       text_body accumulates mtext lines. Defaults live on the drawing. */
+    int text_open;
+    int text_menu;
+    int text_scroll;
+    int text_edit;
+    char text_text[32];
+    int text_len;
+    int text_caret;
+    int text_phase;
+    int text_fit;
+    int text_count;
+    double text_x, text_y, text_x2, text_y2;
+    char text_body[4096];
+    int text_body_len;
+    /* Line. line_open bits expand a section. line_menu is the dropdown.
+       line_edit types the linetype scale. Defaults live on the drawing. */
+    int line_open;
+    int line_menu;
+    int line_scroll;
+    int line_edit;
+    char line_text[32];
+    int line_len;
+    int line_caret;
     /* Global settings. One copy for the window. A drawing does not store these.
        grid_intensity is 0 (grid hidden) through 100 (full major and minor color).
        menu_opacity is how solid an open list is, 0 through 100.
@@ -379,6 +417,10 @@ typedef struct UcadShell {
     int trim_done;
     /* COPY. Each node is one batch of copies so Undo can drop the last batch. */
     void *copy_undo;
+    /* ROTATE. rotate_copy keeps the originals for this command.
+       rotate_ref is the reference angle in degrees. */
+    int rotate_copy;
+    double rotate_ref;
     /* QUIT. quitting walks each modified tab through the save prompt.
        request_quit asks the window loop to exit. */
     int quitting;
@@ -401,7 +443,9 @@ enum {
     UCAD_CARD_UNITS = 3,
     UCAD_CARD_HATCH = 4,
     UCAD_CARD_SETTINGS = 5,
-    UCAD_CARD_OSNAP = 6
+    UCAD_CARD_OSNAP = 6,
+    UCAD_CARD_TEXT = 7,
+    UCAD_CARD_LINE = 8
 };
 
 enum {
@@ -414,7 +458,9 @@ enum {
     UCAD_PANEL_UNITS = 6,
     UCAD_PANEL_HATCH = 7,
     UCAD_PANEL_SETTINGS = 8,
-    UCAD_PANEL_OSNAP = 9
+    UCAD_PANEL_OSNAP = 9,
+    UCAD_PANEL_TEXT = 10,
+    UCAD_PANEL_LINE = 11
 };
 
 enum {
@@ -489,6 +535,46 @@ enum {
 };
 
 enum { UCAD_SETTINGS_OPEN_APPEAR = 1 };
+
+enum {
+    UCAD_TEXT_APPEAR = 1,
+    UCAD_TEXT_STYLE = 2,
+    UCAD_TEXT_HEIGHT = 3,
+    UCAD_TEXT_ROT = 4,
+    UCAD_TEXT_JUST = 5,
+    UCAD_TEXT_MULTI = 6,
+    UCAD_TEXT_WIDTH = 7,
+    UCAD_TEXT_CHOICE = 8,
+    UCAD_TEXT_DISMISS = 9
+};
+
+enum { UCAD_TEXT_OPEN_APPEAR = 1, UCAD_TEXT_OPEN_MULTI = 2 };
+
+enum { UCAD_TEXT_MENU_STYLE = 1, UCAD_TEXT_MENU_JUST = 2 };
+
+enum {
+    UCAD_LINE_APPEAR = 1,
+    UCAD_LINE_COLOR = 2,
+    UCAD_LINE_LTYPE = 3,
+    UCAD_LINE_WEIGHT = 4,
+    UCAD_LINE_SCALE = 5,
+    UCAD_LINE_LTSCALE = 6,
+    UCAD_LINE_CHOICE = 7,
+    UCAD_LINE_DISMISS = 8
+};
+
+enum { UCAD_LINE_OPEN_APPEAR = 1, UCAD_LINE_OPEN_SCALE = 2 };
+
+enum { UCAD_LINE_MENU_COLOR = 1, UCAD_LINE_MENU_LTYPE = 2, UCAD_LINE_MENU_WEIGHT = 3 };
+
+enum {
+    UCAD_TEXT_PHASE_START = 1,
+    UCAD_TEXT_PHASE_SECOND = 2,
+    UCAD_TEXT_PHASE_LINE = 3,
+    UCAD_TEXT_PHASE_INSERT = 4,
+    UCAD_TEXT_PHASE_BODY = 5,
+    UCAD_TEXT_PHASE_JUST = 6
+};
 
 enum { UCAD_HATCH_MENU_PATTERN = 1, UCAD_HATCH_MENU_COLOR = 2, UCAD_HATCH_MENU_ORDER = 3 };
 
@@ -749,6 +835,8 @@ void ucad_shell_escape(UcadShell *shell, UcadDrawing *drawing);
  * Vertex sw/ew are the start and end width of the segment leaving that vertex.
  * TEXT: (x,y) insertion, (x2,y2) alignment point, height u0, rotation degrees u1,
  * align_h/align_v, string at text0. flags bit 0 marks MTEXT, bit 1 an ATTRIB.
+ * MTEXT stores the reference width in u2. 0 does not wrap. Newlines in the
+ * string are paragraph breaks.
  * INSERT: (x,y), scales u0/u1, rotation degrees u2, column/row spacing u3/u4,
  * extra0/extra1 counts, block index, name at text0 until resolved.
  * SPLINE: vert0/nvert controls, or fit points when extra0 <= 1. extra0 is the
@@ -953,6 +1041,21 @@ struct UcadDrawing {
     int hatch_island;
     int hatch_order; /* 0 none, 1 back, 2 front, 3 behind boundary, 4 in front of boundary. */
     double hatch_gap;
+    /* Text defaults for this tab. Not written as header variables.
+       text_style -1 is STANDARD. A style height above 0 replaces text_height.
+       text_width 0 does not wrap mtext. */
+    int text_style;
+    double text_height;
+    double text_rotation;
+    int text_align_h;
+    int text_align_v;
+    double text_width;
+    /* Stroke defaults for the next line, point, rectangle, or circle.
+       Not written as header variables. 256, -1, -1, and 1 follow the layer. */
+    int line_color;
+    int line_ltype;
+    int line_weight;
+    double line_ltscale;
     int sel_seq; /* Next line pick order. Not written. */
     int modified; /* Differs from the last successful save or load. */
     int untitled; /* "Drawing N" while name is empty. 0 is shown as Drawing 1. */
@@ -995,6 +1098,11 @@ int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1,
 int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
 int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
 int ucad_drawing_add_circle(UcadDrawing *drawing, double x, double y, double radius);
+/* 1 when the text was added. Height must be positive. mtext stores width in u2.
+   style -1 uses the entity height. A newline in string is a paragraph break. */
+int ucad_drawing_add_text(UcadDrawing *drawing, double x, double y, double x2, double y2, double height,
+                          double rotation, int align_h, int align_v, int style, int mtext, double width,
+                          const char *string);
 /* Fill one closed boundary around a point, or each selected closed boundary.
    Returns how many hatches were added, or -1 if memory ran out. out_index receives the last one. */
 int ucad_drawing_hatch_point(UcadDrawing *drawing, double x, double y, int *out_index);
@@ -1035,18 +1143,18 @@ int ucad_circle_world(const UcadEntity *entity, double *cx, double *cy, double *
 int ucad_arc_world(const UcadEntity *entity, double *cx, double *cy, double *radius, double *a0, double *a1);
 /* Selected model lines. Hidden and block-owned lines are not counted. */
 int ucad_selection_count(const UcadDrawing *drawing);
-/* Selected lines, polylines, circles, and arcs. Hidden and block-owned objects are not counted. */
+/* Selected lines, polylines, circles, arcs, and text. Hidden and block-owned objects are not counted. */
 int ucad_selection_model_count(const UcadDrawing *drawing);
 /* The line index when exactly one line is selected, otherwise -1. */
 int ucad_selection_line(const UcadDrawing *drawing);
 void ucad_selection_clear(UcadDrawing *drawing);
 /* 1 added, 0 removed, -1 missed. Shift toggles. A miss clears only when clear_on_miss is set and Shift is up. */
 int ucad_line_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss);
-/* The same rules as a line click. A polyline edge, a circle stroke, and an arc stroke are targets.
-   The interior of a circle or an arc is empty paper. An arc hit stays on its sweep. */
+/* The same rules as a line click. A polyline edge, a circle stroke, an arc stroke, and text are targets.
+   The interior of a circle or an arc is empty paper. An arc hit stays on its sweep. Text hits its letters. */
 int ucad_entity_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss);
-/* Window keeps lines, polylines, circles, and arcs wholly inside. Crossing also keeps a stroke that
-   meets the box. Shift removes. */
+/* Window keeps lines, polylines, circles, arcs, and text wholly inside. Crossing also keeps a stroke
+   that meets the box, and text whose box meets it. Shift removes. */
 void ucad_lines_select_box(UcadDrawing *drawing, double x0, double y0, double x1, double y1, int crossing,
                            int shift);
 /* One drawn polyline segment, in order, including the closing edge. 1 is a line, 2 is a bulge arc,
@@ -1087,9 +1195,18 @@ int ucad_entities_copy(UcadDrawing *drawing, double dx, double dy, int *out_firs
    nothing selected can be mirrored. keep_source leaves the originals and mirrors the copies.
    Otherwise the selected objects themselves are reflected. */
 int ucad_entities_mirror(UcadDrawing *drawing, double ax, double ay, double bx, double by, int keep_source);
-/* Last model line, polyline edge, circle stroke, or arc stroke within pad, or -1. The interior
-   of a circle or an arc is a miss. An arc misses off its sweep. Does not change the selection. */
+/* How many objects were rotated, or -1 if memory ran out. 0 when nothing selected can rotate.
+   degrees is counterclockwise about (bx, by) in world space. A multiple of 360, including 0,
+   leaves the geometry and the modified flag alone. keep_source copies first and rotates the copies,
+   and a multiple of 360 still adds a coincident copy. Text turns with the angle. Block-owned objects stay. */
+int ucad_entities_rotate(UcadDrawing *drawing, double bx, double by, double degrees, int keep_source);
+/* Last model line, polyline edge, circle stroke, arc stroke, or text within pad, or -1. The interior
+   of a circle or an arc is a miss. An arc misses off its sweep. Text hits its letters. Does not
+   change the selection. */
 int ucad_entity_at(const UcadDrawing *drawing, double x, double y, double pad);
+/* World point a selected text grip sits on. That is the insertion point, or the alignment point when
+   the text is positioned from one. 0 when the entity is not text. */
+int ucad_text_anchor(const UcadDrawing *drawing, const UcadEntity *entity, double *x, double *y);
 /* Closest trim stroke within pad, or -1. An equal distance keeps an unselected object, so a
    selected cutting edge does not take a click that is also on the outer circle. */
 int ucad_trim_target_at(const UcadDrawing *drawing, double x, double y, double pad);
@@ -1119,6 +1236,13 @@ void ucad_layer_set_color(UcadDrawing *drawing, int index, int aci);
 /* 1 when the layer keeps the linetype. continuous, dashed, and dotted are built in.
    Any other name must already be in the drawing. */
 int ucad_layer_set_ltype(UcadDrawing *drawing, int index, const char *name);
+/* Table index of that name, or -1. The match ignores case. */
+int ucad_ltype_find(const UcadDrawing *drawing, const char *name);
+/* Create the pattern when the name is missing. An existing name keeps its dashes.
+   Returns the table index, or -1. */
+int ucad_ltype_ensure(UcadDrawing *drawing, const char *name, const double *dash, int ndash);
+int ucad_lineweight_standard_count(void);
+int ucad_lineweight_standard_at(int index);
 /* hundredths of a millimetre, or -3 for Default. 1 when the layer keeps that weight. */
 int ucad_layer_set_lineweight(UcadDrawing *drawing, int index, int hundredths);
 void ucad_layer_ltype_text(const UcadDrawing *drawing, int index, char *out, size_t out_n);
@@ -1167,6 +1291,63 @@ void ucad_hatch_choice_text(int menu, int choice, char *out, size_t out_n);
 int ucad_hatch_choice_selected(const UcadDrawing *drawing, int menu);
 int ucad_hatch_apply_choice(UcadDrawing *drawing, int menu, int choice);
 void ucad_hatch_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+/* Text defaults for the next text. Setting a default does not mark the drawing.
+   Editing highlighted text marks the drawing. */
+void ucad_text_reset(UcadDrawing *drawing);
+int ucad_text_set_style(UcadDrawing *drawing, int index);
+int ucad_text_set_height(UcadDrawing *drawing, double height);
+int ucad_text_set_rotation(UcadDrawing *drawing, double degrees);
+int ucad_text_set_width(UcadDrawing *drawing, double width);
+int ucad_text_set_just(UcadDrawing *drawing, int align_h, int align_v);
+int ucad_text_height_fixed(const UcadDrawing *drawing);
+double ucad_text_place_height(const UcadDrawing *drawing);
+int ucad_text_row_count(int open_mask);
+int ucad_text_row_kind(int open_mask, int row);
+const char *ucad_text_row_label(int kind);
+void ucad_text_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+int ucad_text_menu_for(int kind);
+int ucad_text_choice_count(const UcadDrawing *drawing, int menu);
+void ucad_text_choice_text(const UcadDrawing *drawing, int menu, int choice, char *out, size_t out_n);
+int ucad_text_choice_selected(const UcadDrawing *drawing, int menu);
+int ucad_text_apply_choice(UcadDrawing *drawing, int menu, int choice);
+void ucad_text_prompt(const UcadShell *shell, char *out, size_t out_n);
+void ucad_text_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+void ucad_shell_show_text(UcadShell *shell);
+/* Open the Text card when the selection includes text. A full column stays as it is. */
+void ucad_text_reveal_selection(UcadShell *shell, const UcadDrawing *drawing);
+void ucad_text_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
+/* 1 when a typed text field or an open dropdown consumed the key or text. */
+int ucad_text_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
+void ucad_text_scroll(UcadShell *shell, const UcadDrawing *drawing, double dy);
+/* Stroke defaults for the next line, point, rectangle, or circle.
+   Setting a default does not mark the drawing.
+   Editing highlighted stroke objects marks the drawing. */
+void ucad_line_reset(UcadDrawing *drawing);
+int ucad_line_set_color(UcadDrawing *drawing, int color);
+int ucad_line_set_ltype(UcadDrawing *drawing, int ltype);
+int ucad_line_set_weight(UcadDrawing *drawing, int hundredths);
+int ucad_line_set_ltscale(UcadDrawing *drawing, double scale);
+int ucad_line_row_count(int open_mask);
+int ucad_line_row_kind(int open_mask, int row);
+const char *ucad_line_row_label(int kind);
+void ucad_line_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+int ucad_line_menu_for(int kind);
+int ucad_line_choice_count(const UcadDrawing *drawing, int menu);
+void ucad_line_choice_text(const UcadDrawing *drawing, int menu, int choice, char *out, size_t out_n);
+int ucad_line_choice_selected(const UcadDrawing *drawing, int menu);
+int ucad_line_apply_choice(UcadDrawing *drawing, int menu, int choice);
+/* 1 when the color row draws a swatch. rgb is 0xRRGGBB. */
+int ucad_line_swatch(const UcadDrawing *drawing, unsigned *rgb);
+void ucad_line_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+void ucad_shell_show_line(UcadShell *shell);
+/* Open the Line card when the selection includes a stroke object. A full column stays as it is. */
+void ucad_line_reveal_selection(UcadShell *shell, const UcadDrawing *drawing);
+void ucad_line_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
+/* 1 when a typed scale field or an open dropdown consumed the key or text. */
+int ucad_line_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
+void ucad_line_scroll(UcadShell *shell, const UcadDrawing *drawing, double dy);
+/* `lstyle` with no argument opens the card. A name sets the next stroke. */
+void ucad_lstyle_command(UcadShell *shell, UcadDrawing *drawing, const char *argument);
 void ucad_switch_geom(float box_x, float box_y, float box_w, float box_h, float scale, int on,
                       UcadSwitchGeom *out);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
