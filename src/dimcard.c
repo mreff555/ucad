@@ -563,6 +563,8 @@ static void open_dim_menu(UcadShell *shell, const UcadDrawing *drawing, int menu
     shell->hatch_menu = 0;
     shell->text_menu = 0;
     shell->line_menu = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
     if (shell->dims_menu == menu) {
         shell->dims_menu = 0;
         return;

@@ -390,3 +390,21 @@ void ucad_platform_set_cursor(UcadPlatform *platform, int cursor)
     platform->cursor = cursor;
     SetCursor(LoadCursor(NULL, cursor == UCAD_CURSOR_RESIZE_X ? IDC_SIZEWE : IDC_ARROW));
 }
+
+int ucad_platform_set_tags(const char *path, const char *csv)
+{
+    (void)path;
+    if (!csv || !csv[0]) {
+        return 1;
+    }
+    return 0;
+}
+
+int ucad_platform_tag_text(const char *path, char *out, size_t out_n)
+{
+    (void)path;
+    if (out && out_n > 0) {
+        out[0] = 0;
+    }
+    return 0;
+}

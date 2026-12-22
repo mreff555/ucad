@@ -47,6 +47,8 @@ typedef struct DxfIn {
     int pushed;
     int oom;
     int saw_section;
+    int binary;
+    int wide;
     char error[160];
     char clayer[256];
 } DxfIn;
@@ -2499,6 +2501,19 @@ static int pull(DxfIn *in)
 {
     if (in->pushed) {
         in->pushed = 0;
+        return 1;
+    }
+    if (in->binary) {
+        int code = 0;
+        int rc = ucad_dxf_read_binary_text(in->fp, in->wide, &code, in->value, sizeof in->value);
+        if (rc < 0) {
+            snprintf(in->error, sizeof in->error, "Cannot read DXF");
+            return 0;
+        }
+        if (rc == 0) {
+            return 0;
+        }
+        in->code = code;
         return 1;
     }
     char code_line[128];
@@ -6177,7 +6192,10 @@ static int parse_dxf(DxfIn *in, UcadDrawing *drawing)
             drawing->current_layer = found;
         }
     }
-    return !in->oom;
+    if (in->error[0] || in->oom) {
+        return 0;
+    }
+    return 1;
 }
 
 static const char *entity_string(const UcadDrawing *drawing, int offset)
@@ -6250,25 +6268,19 @@ static void set_names(UcadDrawing *drawing, const char *path)
     snprintf(drawing->name, sizeof drawing->name, "%s", base);
 }
 
-static int open_ascii(FILE *fp, char *error, size_t error_n)
+static int open_dxf(FILE *fp, DxfIn *in, char *error, size_t error_n)
 {
-    unsigned char head[24];
-    size_t got = fread(head, 1, 22, fp);
-    size_t start = 0;
-    if (got >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF) {
-        start = 3;
-    }
-    if (got >= start + 18 && memcmp(head + start, "AutoCAD Binary DXF", 18) == 0) {
-        if (error && error_n) {
-            snprintf(error, error_n, "Binary DXF is not supported");
-        }
-        return 0;
-    }
-    if (fseek(fp, (long)start, SEEK_SET) != 0) {
+    int binary = 0;
+    int wide = 1;
+    if (!ucad_dxf_prepare(fp, &binary, &wide)) {
         if (error && error_n) {
             snprintf(error, error_n, "Not a DXF file");
         }
         return 0;
+    }
+    if (in) {
+        in->binary = binary;
+        in->wide = wide;
     }
     return 1;
 }
@@ -6291,15 +6303,16 @@ int ucad_dxf_load(UcadDrawing *drawing, const char *path, char *error, size_t er
         }
         return 0;
     }
-    if (!open_ascii(fp, error, error_n)) {
-        fclose(fp);
-        return 0;
-    }
     UcadDrawing next;
     ucad_drawing_init(&next);
     DxfIn in;
     memset(&in, 0, sizeof in);
     in.fp = fp;
+    if (!open_dxf(fp, &in, error, error_n)) {
+        fclose(fp);
+        ucad_drawing_free(&next);
+        return 0;
+    }
     int parsed = parse_dxf(&in, &next);
     fclose(fp);
     if (!parsed || in.oom || !in.saw_section) {
@@ -6318,6 +6331,7 @@ int ucad_dxf_load(UcadDrawing *drawing, const char *path, char *error, size_t er
     finish_drawing(&next);
     set_names(&next, path);
     next.modified = 0;
+    next.dxf_binary = in.binary ? 1 : 0;
     ucad_drawing_free(drawing);
     *drawing = next;
     return 1;

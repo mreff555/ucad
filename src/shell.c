@@ -34,6 +34,7 @@ void ucad_shell_init(UcadShell *shell)
     shell->text_open = UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI;
     shell->line_open = UCAD_LINE_OPEN_APPEAR | UCAD_LINE_OPEN_SCALE;
     shell->dims_open = UCAD_DIM_OPEN_APPEAR | UCAD_DIM_OPEN_LAYER;
+    shell->file_open = UCAD_FILE_OPEN_FILE;
     shell->dim_lock = -1;
     snprintf(shell->status, sizeof shell->status, "Ready");
 }
@@ -769,6 +770,14 @@ static float panel_content_width(const UcadShell *shell, const UcadDrawing *draw
                 }
                 continue;
             }
+            if (shell->cards[i] == UCAD_CARD_FILE) {
+                UcadUnitsBoxes boxes;
+                ucad_file_boxes(scale, 0.0f, &boxes);
+                if (boxes.width > widest) {
+                    widest = boxes.width;
+                }
+                continue;
+            }
             if (shell->cards[i] != UCAD_CARD_STYLE) {
                 continue;
             }
@@ -881,6 +890,12 @@ static int card_rows(const UcadShell *shell, const UcadDrawing *drawing, int kin
         memset(rows, 0, sizeof *rows);
         rows->weight_row = -1;
         rows->count = ucad_dim_row_count(shell ? shell->dims_open : 0);
+        return rows->count;
+    }
+    if (kind == UCAD_CARD_FILE) {
+        memset(rows, 0, sizeof *rows);
+        rows->weight_row = -1;
+        rows->count = ucad_file_row_count(shell ? shell->file_open : 0);
         return rows->count;
     }
     if (kind == UCAD_CARD_LAYERS) {
@@ -1571,6 +1586,83 @@ static void dims_menu_place(const UcadShell *shell, const UcadLayout *layout, co
     geom->menu_list_y = y + pad;
 }
 
+static void file_menu_place(const UcadShell *shell, const UcadLayout *layout, UcadPanelGeom *geom)
+{
+    if (!shell || !shell->file_menu || !layout) {
+        return;
+    }
+    int card = -1;
+    for (int i = 0; i < geom->ncard; i++) {
+        if (geom->cards[i].kind == UCAD_CARD_FILE) {
+            card = i;
+        }
+    }
+    if (card < 0) {
+        return;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    const UcadCardGeom *file_card = &geom->cards[card];
+    UcadUnitsBoxes boxes;
+    ucad_file_boxes(scale, file_card->x, &boxes);
+    int field = -1;
+    int rows = ucad_file_row_count(shell->file_open);
+    for (int i = 0; i < rows; i++) {
+        if (ucad_file_menu_for(ucad_file_row_kind(shell->file_open, i)) == shell->file_menu) {
+            field = i;
+            break;
+        }
+    }
+    if (field < 0 || boxes.row_h <= 0.0f) {
+        return;
+    }
+    int count = ucad_file_choice_count(shell, shell->file_menu);
+    if (count <= 0) {
+        return;
+    }
+    float window_gap = ucad_chrome_gap(scale);
+    float window_h = layout->status.y + layout->status.h + window_gap;
+    float pad = 4.0f * scale;
+    float max_h = window_h - 2.0f * window_gap;
+    int visible = count;
+    if (boxes.row_h > 0.0f) {
+        float room = max_h - pad - pad;
+        int fit = room > boxes.row_h ? (int)(room / boxes.row_h) : 1;
+        if (fit < 1) {
+            fit = 1;
+        }
+        if (visible > fit) {
+            visible = fit;
+        }
+    }
+    int first = shell->file_scroll;
+    if (first < 0) {
+        first = 0;
+    }
+    if (first > count - visible) {
+        first = count - visible;
+    }
+    if (first < 0) {
+        first = 0;
+    }
+    float height = pad + (float)visible * boxes.row_h + pad;
+    float y = file_card->y + boxes.pad + (float)(field + 1) * boxes.row_h;
+    if (y + height > window_h - window_gap) {
+        y = file_card->y + boxes.pad + (float)field * boxes.row_h - height;
+    }
+    if (y < window_gap) {
+        y = window_gap;
+    }
+    geom->units_menu = 1;
+    geom->menu_x = boxes.box_x;
+    geom->menu_y = y;
+    geom->menu_w = boxes.box_w;
+    geom->menu_h = height;
+    geom->menu_row_h = boxes.row_h;
+    geom->menu_rows = visible;
+    geom->menu_first = first;
+    geom->menu_list_y = y + pad;
+}
+
 void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
                          UcadPanelGeom *out)
 {
@@ -1661,6 +1753,7 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
     text_menu_place(shell, layout, drawing, out);
     line_menu_place(shell, layout, drawing, out);
     dims_menu_place(shell, layout, drawing, out);
+    file_menu_place(shell, layout, out);
 }
 
 static int point_in(float x, float y, float rx, float ry, float rw, float rh)
@@ -1750,11 +1843,14 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
         if (point_in(x, y, geom.menu_x, geom.menu_y, geom.menu_w, geom.menu_h)) {
             float ly = y - geom.menu_list_y;
             int row = geom.menu_row_h > 0.0f ? (int)(ly / geom.menu_row_h) : -1;
-            int dims_list = shell && shell->dims_menu;
-            int line_list = shell && shell->line_menu && !dims_list;
-            int text_list = shell && shell->text_menu && !line_list && !dims_list;
-            int hatch_list = shell && shell->hatch_menu && !text_list && !line_list && !dims_list;
-            if (dims_list) {
+            int file_list = shell && shell->file_menu;
+            int dims_list = shell && shell->dims_menu && !file_list;
+            int line_list = shell && shell->line_menu && !dims_list && !file_list;
+            int text_list = shell && shell->text_menu && !line_list && !dims_list && !file_list;
+            int hatch_list = shell && shell->hatch_menu && !text_list && !line_list && !dims_list && !file_list;
+            if (file_list) {
+                hit->action = UCAD_PANEL_FILE;
+            } else if (dims_list) {
                 hit->action = UCAD_PANEL_DIM;
             } else if (line_list) {
                 hit->action = UCAD_PANEL_LINE;
@@ -1767,7 +1863,9 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
             }
             if (ly >= 0.0f && row >= 0 && row < geom.menu_rows && x >= geom.menu_x &&
                 x < geom.menu_x + geom.menu_w) {
-                if (dims_list) {
+                if (file_list) {
+                    hit->part = UCAD_FILE_CHOICE;
+                } else if (dims_list) {
                     hit->part = UCAD_DIM_CHOICE;
                 } else if (line_list) {
                     hit->part = UCAD_LINE_CHOICE;
@@ -2097,6 +2195,41 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
                 }
             }
         }
+        if (card->kind == UCAD_CARD_FILE && shell) {
+            float scale = layout && layout->scale > 0.0f ? layout->scale : 1.0f;
+            UcadUnitsBoxes boxes;
+            ucad_file_boxes(scale, card->x, &boxes);
+            if (boxes.row_h > 0.0f && y >= card->y + boxes.pad && x >= card->x && x < card->x + card->w) {
+                int index = (int)((y - (card->y + boxes.pad)) / boxes.row_h);
+                int count = ucad_file_row_count(shell->file_open);
+                if (index >= 0 && index < count) {
+                    float ry = card->y + boxes.pad + (float)index * boxes.row_h;
+                    if (ry + boxes.row_h > view_top && ry < view_bot) {
+                        int kind = ucad_file_row_kind(shell->file_open, index);
+                        hit->action = UCAD_PANEL_FILE;
+                        hit->card = i;
+                        hit->row = index;
+                        int field = kind == UCAD_FILE_OPEN || kind == UCAD_FILE_SAVE || kind == UCAD_FILE_FORMAT ||
+                                    kind == UCAD_FILE_TAGS;
+                        if (kind == UCAD_FILE_PROJECT || kind == UCAD_FILE_FILE) {
+                            hit->part = kind;
+                        } else if (kind == UCAD_FILE_OPEN_BROWSE || kind == UCAD_FILE_SAVE_BROWSE) {
+                            float bx = 0.0f;
+                            float by = 0.0f;
+                            float bw = 0.0f;
+                            float bh = 0.0f;
+                            ucad_file_browse_rect(&boxes, ry, scale, &bx, &by, &bw, &bh);
+                            if (point_in(x, y, bx, by, bw, bh)) {
+                                hit->part = kind;
+                            }
+                        } else if (field && point_in(x, y, boxes.box_x, ry, boxes.box_w, boxes.row_h)) {
+                            hit->part = kind;
+                        }
+                        return 1;
+                    }
+                }
+            }
+        }
     }
     return 1;
 }
@@ -2271,6 +2404,65 @@ void ucad_shell_show_dim(UcadShell *shell)
     shell->dims_scroll = 0;
 }
 
+static void set_file_text(char *text, size_t cap, int *len, int *caret, const char *value)
+{
+    snprintf(text, cap, "%s", value ? value : "");
+    *len = (int)strlen(text);
+    *caret = *len;
+}
+
+static void fill_file_fields(UcadShell *shell, const UcadDrawing *drawing, int focus_save)
+{
+    shell->file_open |= UCAD_FILE_OPEN_FILE;
+    shell->file_menu = 0;
+    shell->file_phase = 0;
+    shell->file_press = 0;
+    shell->file_binary = drawing && drawing->dxf_binary ? 1 : 0;
+    if (focus_save) {
+        const char *path = drawing && drawing->path[0] ? drawing->path : "";
+        set_file_text(shell->file_save_text, sizeof shell->file_save_text, &shell->file_save_len,
+                      &shell->file_save_caret, path);
+        shell->file_edit = UCAD_FILE_SAVE;
+    } else {
+        shell->file_open_text[0] = 0;
+        shell->file_open_len = 0;
+        shell->file_open_caret = 0;
+        shell->file_edit = UCAD_FILE_OPEN;
+        if (!shell->file_save_text[0] && drawing && drawing->path[0]) {
+            set_file_text(shell->file_save_text, sizeof shell->file_save_text, &shell->file_save_len,
+                          &shell->file_save_caret, drawing->path);
+        }
+    }
+    shell->command_open = 0;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+}
+
+void ucad_shell_show_file(UcadShell *shell, const UcadDrawing *drawing, int focus_save)
+{
+    if (!shell) {
+        return;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_FILE) {
+            shell->panel_open = 1;
+            shell->panel_reveal = i;
+            fill_file_fields(shell, drawing, focus_save);
+            return;
+        }
+    }
+    if (shell->card_count >= 4) {
+        shell->panel_open = 1;
+        return;
+    }
+    shell->cards[shell->card_count++] = UCAD_CARD_FILE;
+    shell->panel_open = 1;
+    shell->panel_reveal = shell->card_count - 1;
+    shell->file_scroll = 0;
+    fill_file_fields(shell, drawing, focus_save);
+}
+
 static void begin_units_edit(UcadShell *shell, const UcadDrawing *drawing)
 {
     char text[32];
@@ -2323,6 +2515,8 @@ static void open_units_menu(UcadShell *shell, const UcadDrawing *drawing, int me
     shell->text_menu = 0;
     shell->line_menu = 0;
     shell->dims_menu = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
     if (shell->units_menu == menu) {
         shell->units_menu = 0;
         return;
@@ -2562,6 +2756,8 @@ static void open_hatch_menu(UcadShell *shell, const UcadDrawing *drawing, int me
     shell->text_menu = 0;
     shell->line_menu = 0;
     shell->dims_menu = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
     if (shell->hatch_menu == menu) {
         shell->hatch_menu = 0;
         return;
@@ -3200,6 +3396,27 @@ int ucad_layer_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned t
     return 1;
 }
 
+static void clear_file_card(UcadShell *shell)
+{
+    if (!shell) {
+        return;
+    }
+    int asking = shell->file_phase != 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
+    shell->file_scroll = 0;
+    shell->file_press = 0;
+    shell->file_phase = 0;
+    if (!asking) {
+        return;
+    }
+    shell->command_open = 0;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+    snprintf(shell->status, sizeof shell->status, "Ready");
+}
+
 void ucad_panel_collapse(UcadShell *shell)
 {
     if (!shell) {
@@ -3230,6 +3447,7 @@ void ucad_panel_collapse(UcadShell *shell)
     shell->dims_edit = 0;
     shell->dims_scroll = 0;
     shell->settings_drag = 0;
+    clear_file_card(shell);
 }
 
 void ucad_panel_close_card(UcadShell *shell, int index)
@@ -3268,6 +3486,9 @@ void ucad_panel_close_card(UcadShell *shell, int index)
         shell->dims_menu = 0;
         shell->dims_edit = 0;
         shell->dims_scroll = 0;
+    }
+    if (kind == UCAD_CARD_FILE) {
+        clear_file_card(shell);
     }
     if (kind == UCAD_CARD_SETTINGS) {
         shell->settings_drag = 0;
@@ -3451,6 +3672,60 @@ int ucad_tab_at(const UcadShell *shell, const UcadLayout *layout, float x, float
     return -1;
 }
 
+int ucad_tab_close_rect(const UcadShell *shell, const UcadLayout *layout, int index, float *x, float *y, float *w,
+                        float *h)
+{
+    float tx = 0.0f;
+    float ty = 0.0f;
+    float tw = 0.0f;
+    float th = 0.0f;
+    if (!layout || !ucad_tab_rect(shell, layout, index, &tx, &ty, &tw, &th)) {
+        return 0;
+    }
+    float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
+    float text_scale = 2.0f * scale;
+    if (text_scale < 1.0f) {
+        text_scale = 1.0f;
+    }
+    float mark = 8.0f * text_scale;
+    float box = mark + 2.0f * scale;
+    float inset = 4.0f * scale;
+    if (box + inset * 2.0f > tw || box + 2.0f > th) {
+        return 0;
+    }
+    if (x) {
+        *x = tx + tw - inset - box;
+    }
+    if (y) {
+        *y = ty + (th - box) * 0.5f;
+    }
+    if (w) {
+        *w = box;
+    }
+    if (h) {
+        *h = box;
+    }
+    return 1;
+}
+
+int ucad_tab_close_at(const UcadShell *shell, const UcadLayout *layout, float x, float y)
+{
+    int count = tab_count_of(shell);
+    for (int i = 0; i < count; i++) {
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        float w0 = 0.0f;
+        float h0 = 0.0f;
+        if (!ucad_tab_close_rect(shell, layout, i, &x0, &y0, &w0, &h0)) {
+            continue;
+        }
+        if (x >= x0 && x < x0 + w0 && y >= y0 && y < y0 + h0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 static void insert_char(UcadShell *shell, char ch)
 {
     if (shell->command_len >= (int)sizeof shell->command - 1) {
@@ -3494,6 +3769,7 @@ static const char *k_commands[] = {
     "copy",
     "dimlinear",
     "dstyle",
+    "dxfcvt",
     "erase",
     "explode",
     "fillet",
@@ -3780,7 +4056,7 @@ void ucad_shell_completion(const UcadShell *shell, const UcadView *view, const U
     out[0] = 0;
     if (!shell->command_open || shell->caret != shell->command_len || shell->draw_mode != UCAD_DRAW_NONE ||
         shell->pick_phase != UCAD_PICK_NONE || shell->text_phase != 0 || shell->text_edit || shell->line_edit ||
-        shell->dims_edit) {
+        shell->dims_edit || shell->file_edit) {
         return;
     }
     int exact = 0;
@@ -3816,7 +4092,7 @@ static int history_blocked(const UcadShell *shell)
     return shell->draw_mode != UCAD_DRAW_NONE || shell->pick_phase != UCAD_PICK_NONE || shell->close_phase ||
            shell->layer_delete_phase || shell->label_phase || shell->units_phase || shell->layer_edit ||
            shell->units_edit || shell->hatch_edit || shell->text_phase != 0 || shell->text_edit ||
-           shell->line_edit || shell->dims_edit;
+           shell->line_edit || shell->dims_edit || shell->file_edit || shell->file_phase;
 }
 
 static int history_cap(const UcadShell *shell)
@@ -3992,7 +4268,9 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         }
         if (key == UCAD_KEY_ESCAPE &&
             (shell->label_phase != 0 || shell->label_entity >= 0 || shell->label_drag ||
-             shell->text_phase != 0 || shell->pick_phase != UCAD_PICK_NONE || shell->sel_down)) {
+             shell->text_phase != 0 || shell->pick_phase != UCAD_PICK_NONE || shell->sel_down ||
+             shell->file_phase)) {
+            shell->file_phase = 0;
             shell->label_phase = 0;
             shell->label_line = -1;
             shell->label_drag = 0;
@@ -4025,8 +4303,10 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
     if (key == UCAD_KEY_ESCAPE) {
         int cancel = shell->draw_mode != UCAD_DRAW_NONE || shell->close_phase != 0 ||
                      shell->layer_delete_phase != 0 || shell->label_phase != 0 || shell->label_entity >= 0 ||
-                     shell->units_phase != 0 || shell->pick_phase != UCAD_PICK_NONE || shell->text_phase != 0;
+                     shell->units_phase != 0 || shell->pick_phase != UCAD_PICK_NONE || shell->text_phase != 0 ||
+                     shell->file_phase != 0;
         shell->close_phase = 0;
+        shell->file_phase = 0;
         shell->quitting = 0;
         shell->layer_delete_phase = 0;
         shell->units_phase = 0;
@@ -5091,23 +5371,7 @@ static void start_draw(UcadShell *shell, UcadDrawing *drawing, int mode, const c
 
 static int expand_user_path(const char *input, char *out, size_t out_n)
 {
-    if (!input || !out || out_n == 0) {
-        return 0;
-    }
-    if (input[0] == '~' && (input[1] == '/' || input[1] == '\\' || input[1] == 0)) {
-        const char *home = getenv("HOME");
-#if defined(_WIN32)
-        if (!home || !home[0]) {
-            home = getenv("USERPROFILE");
-        }
-#endif
-        if (home && home[0]) {
-            int wrote = snprintf(out, out_n, "%s%s", home, input + 1);
-            return wrote > 0 && (size_t)wrote < out_n;
-        }
-    }
-    int wrote = snprintf(out, out_n, "%s", input);
-    return wrote > 0 && (size_t)wrote < out_n;
+    return ucad_path_expand(input, out, out_n);
 }
 
 static int path_is_dxf(const char *path)
@@ -5320,7 +5584,41 @@ static void finish_close(UcadShell *shell, UcadDrawing *drawing, int index)
     }
 }
 
-static int save_drawing(UcadShell *shell, UcadDrawing *drawing, const char *source, int *unwritten_out)
+static int save_drawing(UcadShell *shell, UcadDrawing *drawing, const char *source, int binary, int warn,
+                        int *unwritten_out);
+
+static const char *path_base(const char *path)
+{
+    const char *base = path ? path : "";
+    for (const char *scan = base; *scan; scan++) {
+        if (*scan == '/' || *scan == '\\') {
+            base = scan + 1;
+        }
+    }
+    return base;
+}
+
+static int ask_replace(UcadShell *shell, UcadDrawing *drawing, const char *dest, int binary, int *unwritten_out)
+{
+    int on_disk = 0;
+    if (!ucad_dxf_is_binary(dest, &on_disk) || on_disk == (binary ? 1 : 0)) {
+        return save_drawing(shell, drawing, dest, binary, 0, unwritten_out);
+    }
+    shell->file_phase = 1;
+    shell->file_binary = binary ? 1 : 0;
+    snprintf(shell->file_dest, sizeof shell->file_dest, "%s", dest ? dest : "");
+    shell->command_open = 1;
+    shell->command_len = 0;
+    shell->caret = 0;
+    shell->command[0] = 0;
+    shell->file_edit = 0;
+    snprintf(shell->status, sizeof shell->status, "%s is %s. Replace it with %s? [Yes/No] <N>", path_base(dest),
+             on_disk ? "binary" : "ASCII", binary ? "binary" : "ASCII");
+    return 0;
+}
+
+static int save_drawing(UcadShell *shell, UcadDrawing *drawing, const char *source, int binary, int warn,
+                        int *unwritten_out)
 {
     if (unwritten_out) {
         *unwritten_out = 0;
@@ -5338,14 +5636,19 @@ static int save_drawing(UcadShell *shell, UcadDrawing *drawing, const char *sour
         snprintf(shell->status, sizeof shell->status, "Cannot write %s", source);
         return 0;
     }
+    if (warn) {
+        return ask_replace(shell, drawing, dest, binary, unwritten_out);
+    }
     char error[512];
     int unwritten = 0;
-    if (!ucad_dxf_save(drawing, dest, &unwritten, error, sizeof error)) {
+    if (!ucad_dxf_save_fmt(drawing, dest, binary, &unwritten, error, sizeof error)) {
         snprintf(shell->status, sizeof shell->status, "%s", error);
         return 0;
     }
     remember_file(drawing, dest);
     drawing->modified = 0;
+    drawing->dxf_binary = binary ? 1 : 0;
+    shell->file_binary = drawing->dxf_binary;
     if (unwritten_out) {
         *unwritten_out = unwritten;
     }
@@ -5535,6 +5838,14 @@ static void begin_close(UcadShell *shell, UcadDrawing *drawing, int index)
     finish_close(shell, target, index);
 }
 
+void ucad_shell_close_tab(UcadShell *shell, UcadDrawing *drawing, int index)
+{
+    if (!shell) {
+        return;
+    }
+    begin_close(shell, drawing, index);
+}
+
 static void take_line(const char *text, char *out, size_t out_n)
 {
     text = text ? text : "";
@@ -5720,6 +6031,65 @@ static void end_close_prompt(UcadShell *shell, const char *status)
     snprintf(shell->status, sizeof shell->status, "%s", status);
 }
 
+static UcadDrawing *active_drawing(UcadShell *shell, UcadDrawing *drawing)
+{
+    if (shell && shell->docs && shell->docs->count > 0 && shell->docs->active >= 0 &&
+        shell->docs->active < shell->docs->count) {
+        return &shell->docs->items[shell->docs->active].drawing;
+    }
+    return drawing;
+}
+
+static void note_file_tags(UcadShell *shell, const char *path)
+{
+    if (!shell || !shell->file_tags[0] || !path || !path[0]) {
+        return;
+    }
+    if (ucad_platform_set_tags(path, shell->file_tags)) {
+        return;
+    }
+    if (strncmp(shell->status, "Saved", 5) != 0) {
+        return;
+    }
+    const char *note = " Tags are available on macOS";
+    size_t n = strlen(shell->status);
+    size_t extra = strlen(note);
+    if (n + extra < sizeof shell->status) {
+        memcpy(shell->status + n, note, extra + 1);
+    }
+}
+
+static void answer_file(UcadShell *shell, UcadDrawing *drawing, const char *buffer)
+{
+    UcadDrawing *target = active_drawing(shell, drawing);
+    char word[32];
+    int single = one_word(buffer, word, sizeof word);
+    int yes = single && (strcmp(word, "y") == 0 || strcmp(word, "yes") == 0);
+    int no = single && (word[0] == 0 || strcmp(word, "n") == 0 || strcmp(word, "no") == 0);
+    if (no) {
+        shell->file_phase = 0;
+        shell->file_edit = 0;
+        shell->command_open = 0;
+        shell->command_len = 0;
+        shell->caret = 0;
+        shell->command[0] = 0;
+        snprintf(shell->status, sizeof shell->status, "Ready");
+        return;
+    }
+    if (!yes) {
+        ask_replace(shell, target, shell->file_dest, shell->file_binary, NULL);
+        return;
+    }
+    shell->file_phase = 0;
+    if (!save_drawing(shell, target, shell->file_dest, shell->file_binary, 0, NULL)) {
+        shell->file_edit = UCAD_FILE_SAVE;
+        shell->command_open = 0;
+        return;
+    }
+    note_file_tags(shell, shell->file_dest);
+    shell->file_edit = 0;
+}
+
 static void answer_close(UcadShell *shell, UcadDrawing *drawing, const char *buffer)
 {
     int index = shell->close_index;
@@ -5736,7 +6106,7 @@ static void answer_close(UcadShell *shell, UcadDrawing *drawing, const char *buf
             return;
         }
         int unwritten = 0;
-        if (!save_drawing(shell, target, path, &unwritten)) {
+        if (!save_drawing(shell, target, path, target->dxf_binary ? 1 : 0, 0, &unwritten)) {
             shell->quitting = 0;
             shell->close_phase = 0;
             shell->command_open = 0;
@@ -5775,7 +6145,7 @@ static void answer_close(UcadShell *shell, UcadDrawing *drawing, const char *buf
         return;
     }
     int unwritten = 0;
-    if (!save_drawing(shell, target, target->path, &unwritten)) {
+    if (!save_drawing(shell, target, target->path, target->dxf_binary ? 1 : 0, 0, &unwritten)) {
         shell->quitting = 0;
         shell->close_phase = 0;
         shell->command_open = 0;
@@ -6542,7 +6912,7 @@ int ucad_shell_delete(UcadShell *shell, UcadDrawing *drawing)
         return 0;
     }
     if (shell->layer_edit || shell->units_edit || shell->hatch_edit || shell->text_edit || shell->line_edit ||
-        shell->dims_edit) {
+        shell->dims_edit || shell->file_edit) {
         return 0;
     }
     if (shell->command_open) {
@@ -6552,7 +6922,8 @@ int ucad_shell_delete(UcadShell *shell, UcadDrawing *drawing)
     if (shell->draw_mode != UCAD_DRAW_NONE || shell->pick_phase != UCAD_PICK_NONE || shell->close_phase ||
         shell->layer_delete_phase || shell->label_phase || shell->units_phase || shell->palette_on ||
         shell->units_menu || shell->hatch_menu || shell->text_phase != 0 || shell->text_menu ||
-        shell->line_menu || shell->line_edit || shell->dims_menu || shell->dims_edit) {
+        shell->line_menu || shell->line_edit || shell->dims_menu || shell->dims_edit || shell->file_menu ||
+        shell->file_phase) {
         return 0;
     }
     start_erase(shell, drawing);
@@ -8319,6 +8690,192 @@ void ucad_shell_escape(UcadShell *shell, UcadDrawing *drawing)
     }
 }
 
+static int load_drawing_file(UcadShell *shell, UcadDrawing *drawing, UcadView *view, UcadTuning *tune, float view_w,
+                             float view_h, const char *argument)
+{
+    UcadView *live = view;
+    UcadDrawing *target = drawing;
+    int added = -1;
+    if (shell->docs && shell->docs->count > 0) {
+        int blank = target && !target->modified && !target->name[0] && ucad_drawing_model_count(target) == 0;
+        if (!blank) {
+            added = ucad_docs_add(shell->docs);
+            if (added < 0) {
+                snprintf(shell->status, sizeof shell->status, "Too many drawings");
+                return 0;
+            }
+            shell->docs->active = added;
+            target = &shell->docs->items[added].drawing;
+            live = &shell->docs->items[added].view;
+        } else if (shell->docs->active >= 0 && shell->docs->active < shell->docs->count) {
+            live = &shell->docs->items[shell->docs->active].view;
+        }
+    } else if (!target) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return 0;
+    }
+    char dest[512];
+    if (!expand_user_path(argument, dest, sizeof dest)) {
+        if (added >= 0) {
+            ucad_docs_close(shell->docs, added);
+        }
+        snprintf(shell->status, sizeof shell->status, "Cannot open %s", argument);
+        return 0;
+    }
+    if (!path_readable(dest) && !path_is_dxf(dest)) {
+        char with_dxf[512];
+        snprintf(with_dxf, sizeof with_dxf, "%s", dest);
+        if (ensure_dxf_extension(with_dxf, sizeof with_dxf) && strcmp(with_dxf, dest) != 0) {
+            snprintf(dest, sizeof dest, "%s", with_dxf);
+        }
+    }
+    char error[512];
+    if (!ucad_dxf_load(target, dest, error, sizeof error)) {
+        if (added >= 0) {
+            ucad_docs_close(shell->docs, added);
+        }
+        snprintf(shell->status, sizeof shell->status, "%s", error);
+        return 0;
+    }
+    target->modified = 0;
+    /* The card stays open, so Format and Save as follow the file that loaded. */
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] != UCAD_CARD_FILE) {
+            continue;
+        }
+        shell->file_binary = target->dxf_binary ? 1 : 0;
+        set_file_text(shell->file_save_text, sizeof shell->file_save_text, &shell->file_save_len,
+                      &shell->file_save_caret, target->path);
+        break;
+    }
+    ucad_drawing_fit_view(live, tune, target, view_w, view_h);
+    ucad_drawing_status(target, shell->status, sizeof shell->status);
+    ucad_shell_show_style(shell);
+    return 1;
+}
+
+int ucad_file_commit(UcadShell *shell, UcadDrawing *drawing, UcadView *view, UcadTuning *tune, float view_w,
+                     float view_h)
+{
+    if (!shell) {
+        return 0;
+    }
+    int saving = shell->file_edit == UCAD_FILE_SAVE || shell->file_edit == UCAD_FILE_TAGS;
+    const char *path = saving ? shell->file_save_text : shell->file_open_text;
+    if (!path[0]) {
+        snprintf(shell->status, sizeof shell->status, "No file name");
+        return 0;
+    }
+    UcadDrawing *target = active_drawing(shell, drawing);
+    if (!saving) {
+        int opened = load_drawing_file(shell, target, view, tune, view_w, view_h, path);
+        if (opened) {
+            shell->file_edit = 0;
+        }
+        return opened;
+    }
+    int saved = save_drawing(shell, target, path, shell->file_binary, 1, NULL);
+    if (saved) {
+        note_file_tags(shell, target && target->path[0] ? target->path : path);
+        shell->file_edit = 0;
+    }
+    return saved;
+}
+
+static void report_convert(UcadShell *shell, const char *verb, const char *path, int comments)
+{
+    const char *base = path_base(path);
+    if (comments == 1) {
+        snprintf(shell->status, sizeof shell->status, "%s %s (1 comment omitted)", verb, base);
+    } else if (comments > 1) {
+        snprintf(shell->status, sizeof shell->status, "%s %s (%d comments omitted)", verb, base, comments);
+    } else {
+        snprintf(shell->status, sizeof shell->status, "%s %s", verb, base);
+    }
+}
+
+static void command_dxfcvt(UcadShell *shell, int argc, char **argv)
+{
+    const char *usage = "dxfcvt bin <src> <dst>";
+    if (argc < 2) {
+        snprintf(shell->status, sizeof shell->status, "%s", usage);
+        return;
+    }
+    char mode[16];
+    snprintf(mode, sizeof mode, "%s", argv[1]);
+    for (char *p = mode; *p; p++) {
+        *p = (char)tolower((unsigned char)*p);
+    }
+    int check_only = strcmp(mode, "check") == 0;
+    int to_binary = strcmp(mode, "bin") == 0;
+    int to_ascii = strcmp(mode, "ascii") == 0;
+    int with_check = 0;
+    if (!check_only && !to_binary && !to_ascii) {
+        snprintf(shell->status, sizeof shell->status, "%s", usage);
+        return;
+    }
+    if (check_only) {
+        if (argc != 3) {
+            snprintf(shell->status, sizeof shell->status, "%s", usage);
+            return;
+        }
+    } else if (argc == 5) {
+        char extra[16];
+        snprintf(extra, sizeof extra, "%s", argv[4]);
+        for (char *p = extra; *p; p++) {
+            *p = (char)tolower((unsigned char)*p);
+        }
+        if (strcmp(extra, "check") != 0) {
+            snprintf(shell->status, sizeof shell->status, "%s", usage);
+            return;
+        }
+        with_check = 1;
+    } else if (argc != 4) {
+        snprintf(shell->status, sizeof shell->status, "%s", usage);
+        return;
+    }
+    char src[512];
+    if (!ucad_path_expand(argv[2], src, sizeof src)) {
+        snprintf(shell->status, sizeof shell->status, "Cannot open %s", argv[2]);
+        return;
+    }
+    if (check_only) {
+        int binary = 0;
+        if (!ucad_dxf_is_binary(src, &binary)) {
+            snprintf(shell->status, sizeof shell->status, "Cannot open %s", src);
+            return;
+        }
+        char chk[520];
+        int wrote = snprintf(chk, sizeof chk, "%s.chk", src);
+        if (wrote < 0 || (size_t)wrote >= sizeof chk) {
+            snprintf(shell->status, sizeof shell->status, "Cannot write %s", src);
+            return;
+        }
+        int comments = 0;
+        char error[512];
+        int ok = ucad_dxf_convert(src, chk, binary ? 0 : 1, 1, &comments, error, sizeof error);
+        remove(chk);
+        if (!ok) {
+            snprintf(shell->status, sizeof shell->status, "%s", error[0] ? error : "Cannot read DXF");
+            return;
+        }
+        report_convert(shell, "Checked", src, comments);
+        return;
+    }
+    char dst[512];
+    if (!ucad_path_expand(argv[3], dst, sizeof dst)) {
+        snprintf(shell->status, sizeof shell->status, "Cannot write %s", argv[3]);
+        return;
+    }
+    int comments = 0;
+    char error[512];
+    if (!ucad_dxf_convert(src, dst, to_binary, with_check, &comments, error, sizeof error)) {
+        snprintf(shell->status, sizeof shell->status, "%s", error[0] ? error : "Cannot read DXF");
+        return;
+    }
+    report_convert(shell, "Converted", dst, comments);
+}
+
 void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float scale,
                        UcadDrawing *drawing, float view_w, float view_h)
 {
@@ -8326,6 +8883,7 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     memcpy(buffer, shell->command, sizeof buffer);
     int drawing_command = shell->draw_mode != UCAD_DRAW_NONE;
     int closing = shell->close_phase != 0;
+    int filing = shell->file_phase != 0;
     int deleting = shell->layer_delete_phase != 0;
     int units_prompting = shell->units_phase != 0;
     int label_text = shell->label_phase == 2;
@@ -8341,7 +8899,8 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     shell->caret = 0;
     shell->command[0] = 0;
 
-    if (!drawing_command && !closing && !deleting && !label_text && !units_prompting && !picking && !texting) {
+    if (!drawing_command && !closing && !filing && !deleting && !label_text && !units_prompting && !picking &&
+        !texting) {
         int any = 0;
         for (const char *scan = buffer; *scan; scan++) {
             if (!isspace((unsigned char)*scan)) {
@@ -8358,6 +8917,10 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     }
     shell->history_browse = -1;
 
+    if (filing) {
+        answer_file(shell, drawing, buffer);
+        return;
+    }
     if (closing) {
         answer_close(shell, drawing, buffer);
         return;
@@ -8463,6 +9026,10 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
     }
     if (strcmp(argv[0], "dstyle") == 0) {
         ucad_dstyle_command(shell, drawing);
+        return;
+    }
+    if (strcmp(argv[0], "dxfcvt") == 0) {
+        command_dxfcvt(shell, argc, argv);
         return;
     }
     if (strcmp(argv[0], "ltype") == 0 || strcmp(argv[0], "linetype") == 0) {
@@ -8679,77 +9246,31 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
         return;
     }
     if (strcmp(argv[0], "open") == 0) {
-        UcadDrawing *shown = drawing;
-        if (shell->docs && shell->docs->count > 0 && shell->docs->active >= 0 &&
-            shell->docs->active < shell->docs->count) {
-            shown = &shell->docs->items[shell->docs->active].drawing;
-        }
+        UcadDrawing *shown = active_drawing(shell, drawing);
         if (!argument[0]) {
-            if (shown && shown->name[0]) {
-                snprintf(shell->status, sizeof shell->status, "%s", shown->name);
-            } else {
+            if (!shown) {
                 snprintf(shell->status, sizeof shell->status, "No drawing");
+                return;
             }
+            ucad_shell_show_file(shell, shown, 0);
+            snprintf(shell->status, sizeof shell->status, "Open/Save");
             return;
         }
-        UcadView *live = view;
-        UcadDrawing *target = shown;
-        int added = -1;
-        if (shell->docs && shell->docs->count > 0) {
-            int blank = target && !target->modified && !target->name[0] && ucad_drawing_model_count(target) == 0;
-            if (!blank) {
-                added = ucad_docs_add(shell->docs);
-                if (added < 0) {
-                    snprintf(shell->status, sizeof shell->status, "Too many drawings");
-                    return;
-                }
-                shell->docs->active = added;
-                target = &shell->docs->items[added].drawing;
-                live = &shell->docs->items[added].view;
-            } else if (shell->docs->active >= 0 && shell->docs->active < shell->docs->count) {
-                live = &shell->docs->items[shell->docs->active].view;
-            }
-        } else if (!target) {
-            snprintf(shell->status, sizeof shell->status, "No drawing");
-            return;
-        }
-        char dest[512];
-        if (!expand_user_path(argument, dest, sizeof dest)) {
-            if (added >= 0) {
-                ucad_docs_close(shell->docs, added);
-            }
-            snprintf(shell->status, sizeof shell->status, "Cannot open %s", argument);
-            return;
-        }
-        if (!path_readable(dest) && !path_is_dxf(dest)) {
-            char with_dxf[512];
-            snprintf(with_dxf, sizeof with_dxf, "%s", dest);
-            if (ensure_dxf_extension(with_dxf, sizeof with_dxf) && strcmp(with_dxf, dest) != 0) {
-                snprintf(dest, sizeof dest, "%s", with_dxf);
-            }
-        }
-        char error[512];
-        if (!ucad_dxf_load(target, dest, error, sizeof error)) {
-            if (added >= 0) {
-                ucad_docs_close(shell->docs, added);
-            }
-            snprintf(shell->status, sizeof shell->status, "%s", error);
-            return;
-        }
-        target->modified = 0;
-        ucad_drawing_fit_view(live, tune, target, view_w, view_h);
-        ucad_drawing_status(target, shell->status, sizeof shell->status);
-        ucad_shell_show_style(shell);
+        load_drawing_file(shell, shown, view, tune, view_w, view_h, argument);
         return;
     }
     if (strcmp(argv[0], "save") == 0) {
-        UcadDrawing *target = drawing;
-        if (shell->docs && shell->docs->count > 0 && shell->docs->active >= 0 &&
-            shell->docs->active < shell->docs->count) {
-            target = &shell->docs->items[shell->docs->active].drawing;
+        UcadDrawing *target = active_drawing(shell, drawing);
+        if (!target) {
+            snprintf(shell->status, sizeof shell->status, "No drawing");
+            return;
         }
-        const char *source = argument[0] ? argument : (target ? target->path : "");
-        save_drawing(shell, target, source, NULL);
+        if (!argument[0]) {
+            ucad_shell_show_file(shell, target, 1);
+            snprintf(shell->status, sizeof shell->status, "Open/Save");
+            return;
+        }
+        save_drawing(shell, target, argument, target->dxf_binary ? 1 : 0, 1, NULL);
         return;
     }
     int quit_force = 0;

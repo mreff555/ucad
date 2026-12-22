@@ -6,8 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ASCII DXF only. The bytes are written to a sibling .tmp file and renamed
- * into place, so a failed write leaves any previous file untouched. */
+/* ASCII or binary DXF. The bytes are written to a sibling .tmp file and renamed
+ * into place, so a failed write leaves any previous file untouched. Binary files
+ * start with the 22-byte AutoCAD sentinel. Group 280 is a 16-bit integer. */
 
 static const double k_pi = 3.14159265358979323846;
 
@@ -15,7 +16,11 @@ typedef struct Writer {
     FILE *fp;
     int unwritten;
     int failed;
+    int binary;
 } Writer;
+
+static const unsigned char k_dxf_sentinel[22] = {
+    'A', 'u', 't', 'o', 'C', 'A', 'D', ' ', 'B', 'i', 'n', 'a', 'r', 'y', ' ', 'D', 'X', 'F', '\r', '\n', 0x1A, 0x00};
 
 static int name_is(const char *value, const char *want)
 {
@@ -110,12 +115,24 @@ static void emit_raw(Writer *w, const char *text)
 
 static void emit_pair(Writer *w, int code, const char *text)
 {
+    if (w->binary) {
+        if (!ucad_dxf_write_string(w->fp, code, text)) {
+            w->failed = 1;
+        }
+        return;
+    }
     emit_code(w, code);
     emit_raw(w, text);
 }
 
 static void emit_int(Writer *w, int code, int value)
 {
+    if (w->binary) {
+        if (!ucad_dxf_write_int(w->fp, code, value)) {
+            w->failed = 1;
+        }
+        return;
+    }
     char buf[32];
     snprintf(buf, sizeof buf, "%d", value);
     emit_pair(w, code, buf);
@@ -123,6 +140,12 @@ static void emit_int(Writer *w, int code, int value)
 
 static void emit_real(Writer *w, int code, double value)
 {
+    if (w->binary) {
+        if (!ucad_dxf_write_real(w->fp, code, value)) {
+            w->failed = 1;
+        }
+        return;
+    }
     char buf[64];
     snprintf(buf, sizeof buf, "%.17g", value);
     emit_pair(w, code, buf);
@@ -1162,6 +1185,10 @@ static void write_objects(Writer *w, const UcadDrawing *drawing)
 
 static int write_document(Writer *w, const UcadDrawing *drawing)
 {
+    if (w->binary && fwrite(k_dxf_sentinel, 1, sizeof k_dxf_sentinel, w->fp) != sizeof k_dxf_sentinel) {
+        w->failed = 1;
+        return 0;
+    }
     write_header(w, drawing);
     write_tables(w, drawing);
     write_blocks(w, drawing);
@@ -1171,7 +1198,8 @@ static int write_document(Writer *w, const UcadDrawing *drawing)
     return !w->failed;
 }
 
-int ucad_dxf_save(const UcadDrawing *drawing, const char *path, int *unwritten, char *error, size_t error_n)
+int ucad_dxf_save_fmt(const UcadDrawing *drawing, const char *path, int binary, int *unwritten, char *error,
+                      size_t error_n)
 {
     if (unwritten) {
         *unwritten = 0;
@@ -1207,6 +1235,7 @@ int ucad_dxf_save(const UcadDrawing *drawing, const char *path, int *unwritten, 
     writer.fp = fp;
     writer.unwritten = 0;
     writer.failed = 0;
+    writer.binary = binary ? 1 : 0;
     int ok = write_document(&writer, drawing);
     if (fclose(fp) != 0) {
         ok = 0;
@@ -1236,4 +1265,9 @@ int ucad_dxf_save(const UcadDrawing *drawing, const char *path, int *unwritten, 
         *unwritten = writer.unwritten;
     }
     return 1;
+}
+
+int ucad_dxf_save(const UcadDrawing *drawing, const char *path, int *unwritten, char *error, size_t error_n)
+{
+    return ucad_dxf_save_fmt(drawing, path, 0, unwritten, error, error_n);
 }

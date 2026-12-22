@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static int g_failed;
 
@@ -685,7 +686,11 @@ static void test_dxf(void)
     ucad_shell_init(&shell);
     snprintf(shell.command, sizeof shell.command, "open");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &empty, 800.0f, 600.0f);
-    expect(strcmp(shell.status, "No drawing") == 0, "bare open with no file");
+    expect(strcmp(shell.status, "Open/Save") == 0 && shell.card_count == 1 && shell.cards[0] == UCAD_CARD_FILE &&
+               shell.file_edit == UCAD_FILE_OPEN && !shell.file_open_text[0] &&
+               (shell.file_open & UCAD_FILE_OPEN_FILE) && ucad_file_row_count(shell.file_open) == 9,
+           "bare open with no file");
+    ucad_panel_collapse(&shell);
     snprintf(shell.command, sizeof shell.command, "zoom e");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &empty, 800.0f, 600.0f);
     ucad_view_smooth(&view, 1.0, &tune);
@@ -820,7 +825,7 @@ static void test_dxf(void)
         fclose(binary);
     }
     expect(!ucad_dxf_load(&drawing, "/tmp/ucad-binary.dxf", error, sizeof error), "binary dxf fails");
-    expect(strcmp(error, "Binary DXF is not supported") == 0, "binary message");
+    expect(strcmp(error, "Not a DXF file") == 0, "binary message");
     expect(strcmp(drawing.name, "ucad-sample.dxf") == 0, "binary open keeps the drawing");
     expect(!ucad_dxf_load(NULL, sample_path, error, sizeof error), "null destination does not crash");
 
@@ -962,7 +967,10 @@ static void test_dxf(void)
     expect(ucad_drawing_model_count(&drawing) == 1, "spaced path loaded");
     snprintf(shell.command, sizeof shell.command, "open");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
-    expect(strcmp(shell.status, "ucad sample.dxf") == 0, "bare open prints the current name");
+    expect(strcmp(shell.status, "Open/Save") == 0 && shell.file_edit == UCAD_FILE_OPEN && !shell.file_open_text[0] &&
+               shell.card_count == 2 && shell.cards[0] == UCAD_CARD_STYLE && shell.cards[1] == UCAD_CARD_FILE,
+           "bare open opens the card");
+    ucad_panel_collapse(&shell);
     snprintf(shell.command, sizeof shell.command, "open /tmp/ucad-missing-nope.dxf");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
     expect(strncmp(shell.status, "Cannot open ", 12) == 0, "open command reports a missing file");
@@ -2023,8 +2031,12 @@ static void test_dxf(void)
     ucad_drawing_init(&named);
     snprintf(save_shell.command, sizeof save_shell.command, "save");
     ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
-    expect(strcmp(save_shell.status, "No file name") == 0, "save without a file name");
+    expect(strcmp(save_shell.status, "Open/Save") == 0 && save_shell.card_count == 1 &&
+               save_shell.cards[0] == UCAD_CARD_FILE && save_shell.file_edit == UCAD_FILE_SAVE &&
+               !save_shell.file_save_text[0] && !save_shell.file_binary,
+           "save without a file name");
     expect(!named.name[0] && named.ent_count == 0, "a nameless save changes nothing");
+    ucad_panel_collapse(&save_shell);
     snprintf(save_shell.command, sizeof save_shell.command, "line 0,0 10,4");
     ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
     expect(save_shell.draw_mode != UCAD_DRAW_NONE, "line stays open after two typed points");
@@ -2074,7 +2086,10 @@ static void test_dxf(void)
 
     snprintf(save_shell.command, sizeof save_shell.command, "save");
     ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
-    expect(strcmp(save_shell.status, "Saved ucad-round.dxf") == 0, "bare save writes the current file");
+    expect(strcmp(save_shell.status, "Open/Save") == 0 && save_shell.file_edit == UCAD_FILE_SAVE &&
+               strcmp(save_shell.file_save_text, "/tmp/ucad-round.dxf") == 0 && !save_shell.file_binary,
+           "bare save opens the card for the current file");
+    ucad_panel_collapse(&save_shell);
     int kept_count = named.ent_count;
     snprintf(save_shell.command, sizeof save_shell.command, "save /tmp/ucad-missing-dir/nope.dxf");
     ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
@@ -3393,6 +3408,37 @@ static void test_tabs(void)
     expect(ucad_tab_at(&shell, &layout, tab_x0 + tab_w0 + 0.5f * (tab_x1 - tab_x0 - tab_w0),
                        tab_y0 + tab_h0 * 0.5f) < 0,
            "the gap between tabs is not a tab");
+    float close_x = 0.0f;
+    float close_y = 0.0f;
+    float close_w = 0.0f;
+    float close_h = 0.0f;
+    expect(ucad_tab_close_rect(&shell, &layout, 0, &close_x, &close_y, &close_w, &close_h) &&
+               close_x >= tab_x0 && close_y >= tab_y0 && close_x + close_w <= tab_x0 + tab_w0 + 0.01f &&
+               close_y + close_h <= tab_y0 + tab_h0 + 0.01f && close_x + close_w * 0.5f > tab_x0 + tab_w0 * 0.5f,
+           "the tab close mark sits inside the tab, on the right");
+    expect(ucad_tab_close_at(&shell, &layout, tab_x0 + 12.0f, tab_y0 + tab_h0 * 0.5f) < 0,
+           "the tab title is not the close mark");
+    expect(ucad_tab_close_at(&shell, &layout, close_x + close_w * 0.5f, close_y + close_h * 0.5f) == 0,
+           "the close mark hits the first tab");
+    UcadFrame mark_frame;
+    memset(&mark_frame, 0, sizeof mark_frame);
+    UcadJobs *mark_jobs = ucad_jobs_create(0);
+    expect(mark_jobs != NULL, "tab close mark job pool");
+    if (mark_jobs) {
+        ucad_scene_build(&mark_frame, mark_jobs, &docs.items[docs.active].view, &layout, &shell, &tune, 0.0, 0.0, 0,
+                         60.0, "test", &docs.items[docs.active].drawing);
+        int mark = 0;
+        for (int i = 0; i < mark_frame.glyph_count; i++) {
+            UcadGlyph glyph = mark_frame.glyphs[i];
+            if (glyph.x >= close_x && glyph.x < close_x + close_w && glyph.y >= close_y &&
+                glyph.y < close_y + close_h) {
+                mark = 1;
+            }
+        }
+        expect(mark, "the tab close mark is drawn");
+        ucad_frame_free(&mark_frame);
+        ucad_jobs_destroy(mark_jobs);
+    }
     docs.items[1].drawing.modified = 1;
     snprintf(shell.command, sizeof shell.command, "bd 0");
     ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
@@ -3419,6 +3465,20 @@ static void test_tabs(void)
                       600.0f);
     expect(docs.count == 1 && docs.items[0].drawing.untitled == 4 && !docs.items[0].drawing.name[0],
            "bd with no index closes the current tab and leaves a new blank one");
+    int blank_number = docs.items[0].drawing.untitled;
+    ucad_shell_close_tab(&shell, &docs.items[0].drawing, 0);
+    expect(docs.count == 1 && shell.close_phase == 0 && !docs.items[0].drawing.name[0] &&
+               docs.items[0].drawing.untitled == blank_number + 1,
+           "the tab close mark removes a clean tab");
+    docs.items[0].drawing.modified = 1;
+    ucad_shell_close_tab(&shell, &docs.items[0].drawing, 0);
+    expect(shell.close_phase == 1 && docs.count == 1 && docs.items[0].drawing.modified,
+           "the tab close mark asks before discarding changes");
+    snprintf(shell.command, sizeof shell.command, "n");
+    ucad_shell_submit(&shell, &docs.items[docs.active].view, &tune, 2.0f, &docs.items[docs.active].drawing, 800.0f,
+                      600.0f);
+    expect(docs.count == 1 && shell.close_phase == 0 && strcmp(shell.status, "Ready") == 0,
+           "no from the tab close mark discards the changes");
     ucad_docs_free(&docs);
     remove("/tmp/ucad-close-as.dxf");
     remove("/tmp/ucad-close-yes.dxf");
@@ -3433,8 +3493,10 @@ static void test_tabs(void)
     expect(strcmp(solo.name, "untitled") == 0 && !solo.path[0] && !solo.modified, "new with no path labels the tab untitled");
     snprintf(shell.command, sizeof shell.command, "save");
     ucad_shell_submit(&shell, &view, &tune, 2.0f, &solo, 800.0f, 600.0f);
-    expect(strcmp(shell.status, "No file name") == 0 && strcmp(solo.name, "untitled") == 0,
-           "save with no arguments fails on untitled");
+    expect(strcmp(shell.status, "Open/Save") == 0 && shell.file_edit == UCAD_FILE_SAVE && !shell.file_save_text[0] &&
+               !shell.file_binary && strcmp(solo.name, "untitled") == 0,
+           "save with no arguments opens the card on untitled");
+    ucad_panel_collapse(&shell);
     ucad_shell_text(&shell, 's');
     char solo_ghost[80];
     ucad_shell_completion(&shell, &view, &tune, 2.0f, &solo, solo_ghost, sizeof solo_ghost);
@@ -3467,8 +3529,10 @@ static void test_tabs(void)
     snprintf(shell.command, sizeof shell.command, "save");
     ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
                       600.0f);
-    expect(strcmp(shell.status, "Saved ucad-new-noext.dxf") == 0 && !made.items[1].drawing.modified,
-           "save with no arguments writes the tab file");
+    expect(strcmp(shell.status, "Open/Save") == 0 && shell.file_edit == UCAD_FILE_SAVE &&
+               strcmp(shell.file_save_text, "/tmp/ucad-new-noext.dxf") == 0 && !made.items[1].drawing.modified,
+           "save with no arguments opens the card and does not write");
+    ucad_panel_collapse(&shell);
     int made_count = made.count;
     snprintf(shell.command, sizeof shell.command, "new /tmp/ucad-new-noext");
     ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
@@ -11749,6 +11813,489 @@ static void test_dimlinear(void)
     ucad_drawing_free(&drawing);
 }
 
+static int file_contains(const char *path, const char *text)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp || !text) {
+        if (fp) {
+            fclose(fp);
+        }
+        return 0;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    long size = ftell(fp);
+    if (size < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    char *buf = (char *)malloc((size_t)size + 1);
+    if (!buf) {
+        fclose(fp);
+        return 0;
+    }
+    size_t got = fread(buf, 1, (size_t)size, fp);
+    fclose(fp);
+    buf[got] = 0;
+    int found = strstr(buf, text) != NULL;
+    free(buf);
+    return found;
+}
+
+static int file_has_bytes(const char *path, const unsigned char *needle, size_t n)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return 0;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    long size = ftell(fp);
+    if (size < 0 || (size_t)size < n || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    unsigned char *buf = (unsigned char *)malloc((size_t)size);
+    if (!buf) {
+        fclose(fp);
+        return 0;
+    }
+    size_t got = fread(buf, 1, (size_t)size, fp);
+    fclose(fp);
+    int found = 0;
+    if (got >= n) {
+        for (size_t i = 0; i + n <= got; i++) {
+            if (memcmp(buf + i, needle, n) == 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(buf);
+    return found;
+}
+
+static int files_equal(const char *a, const char *b)
+{
+    FILE *fa = fopen(a, "rb");
+    FILE *fb = fopen(b, "rb");
+    if (!fa || !fb) {
+        if (fa) {
+            fclose(fa);
+        }
+        if (fb) {
+            fclose(fb);
+        }
+        return 0;
+    }
+    int same = 1;
+    for (;;) {
+        int ca = fgetc(fa);
+        int cb = fgetc(fb);
+        if (ca != cb) {
+            same = 0;
+            break;
+        }
+        if (ca == EOF) {
+            break;
+        }
+    }
+    fclose(fa);
+    fclose(fb);
+    return same;
+}
+
+static void test_dxfio(void)
+{
+    expect(ucad_dxf_value_kind(280) == UCAD_DXF_INT16, "group 280 is a 16-bit integer");
+    expect(ucad_dxf_value_kind(289) == UCAD_DXF_INT16, "group 289 is a 16-bit integer");
+    expect(ucad_dxf_value_kind(290) == UCAD_DXF_BYTE, "group 290 is one byte");
+    expect(ucad_dxf_value_kind(1004) == UCAD_DXF_CHUNK, "group 1004 is a binary chunk");
+    expect(ucad_dxf_value_kind(1000) == UCAD_DXF_STRING && ucad_dxf_value_kind(1009) == UCAD_DXF_STRING,
+           "groups 1000 and 1009 are strings");
+    expect(ucad_dxf_value_kind(1010) == UCAD_DXF_DOUBLE, "group 1010 is a double");
+    expect(ucad_dxf_value_kind(240) == UCAD_DXF_STRING, "group 240 is a string");
+    expect(ucad_dxf_value_kind(210) == UCAD_DXF_DOUBLE, "group 210 is a double");
+    expect(ucad_dxf_value_kind(999) == UCAD_DXF_STRING, "group 999 is a string");
+    expect(ucad_dxf_value_kind(500) == UCAD_DXF_UNKNOWN && ucad_dxf_value_kind(-1) == UCAD_DXF_UNKNOWN,
+           "an unknown group code has no width");
+
+    char error[512];
+    int comments = 0;
+    expect(write_text("/tmp/ucad-cvt-a.dxf",
+                      "0\nSECTION\n2\nHEADER\n10\n10\n0\nENDSEC\n0\nEOF\n"),
+           "write a short double");
+    expect(write_text("/tmp/ucad-cvt-b.dxf",
+                      "0\nSECTION\n2\nHEADER\n10\n10.0\n0\nENDSEC\n0\nEOF\n"),
+           "write the same double with a decimal");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-a.dxf", "/tmp/ucad-cvt-a-bin.dxf", 1, 1, &comments, error, sizeof error),
+           "ascii to binary checks the pair hash");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-b.dxf", "/tmp/ucad-cvt-b-bin.dxf", 1, 1, &comments, error, sizeof error),
+           "the spelled-out double converts");
+    expect(files_equal("/tmp/ucad-cvt-a-bin.dxf", "/tmp/ucad-cvt-b-bin.dxf"),
+           "10 and 10.0 become the same binary pairs");
+    int sniffed = 0;
+    expect(ucad_dxf_is_binary("/tmp/ucad-cvt-a.dxf", &sniffed) && sniffed == 0, "an ascii file sniffs as ascii");
+    expect(ucad_dxf_is_binary("/tmp/ucad-cvt-a-bin.dxf", &sniffed) && sniffed == 1, "a converted file sniffs as binary");
+
+    expect(write_text("/tmp/ucad-cvt-cmt.dxf",
+                      "0\nSECTION\n2\nENTITIES\n999\nthis is a comment\n0\nLINE\n8\n0\n"
+                      "10\n1\n20\n2\n11\n3\n21\n4\n0\nENDSEC\n0\nEOF\n"),
+           "write a comment and a line");
+    comments = 0;
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-cmt.dxf", "/tmp/ucad-cvt-cmt-bin.dxf", 1, 1, &comments, error,
+                            sizeof error) &&
+               comments == 1,
+           "one comment is omitted and the other pairs match");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-cmt-bin.dxf", "/tmp/ucad-cvt-cmt-back.dxf", 0, 1, &comments, error,
+                            sizeof error),
+           "binary converts back to ascii");
+    expect(!file_contains("/tmp/ucad-cvt-cmt-back.dxf", "this is a comment") &&
+               file_contains("/tmp/ucad-cvt-cmt-back.dxf", "LINE\n"),
+           "the comment is gone and the line remains");
+
+    expect(write_text("/tmp/ucad-cvt-space.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nTEXT\n1\nAB \n0\nENDSEC\n0\nEOF\n"),
+           "write a trailing space");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-space.dxf", "/tmp/ucad-cvt-space-bin.dxf", 1, 1, &comments, error,
+                            sizeof error) &&
+               ucad_dxf_convert("/tmp/ucad-cvt-space-bin.dxf", "/tmp/ucad-cvt-space-back.dxf", 0, 0, &comments, error,
+                                sizeof error) &&
+               file_contains("/tmp/ucad-cvt-space-back.dxf", "AB \n"),
+           "a trailing space survives the round trip");
+
+    expect(write_text("/tmp/ucad-cvt-280.dxf", "0\nSECTION\n2\nHEADER\n280\n7\n0\nENDSEC\n0\nEOF\n"),
+           "write group 280");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-280.dxf", "/tmp/ucad-cvt-280-bin.dxf", 1, 1, &comments, error, sizeof error),
+           "group 280 converts");
+    const unsigned char wide_280[] = {0x18, 0x01, 0x07, 0x00, 0x00, 0x00, 0x45};
+    expect(file_has_bytes("/tmp/ucad-cvt-280-bin.dxf", wide_280, sizeof wide_280),
+           "group 280 is two bytes on the wire");
+
+    expect(write_text("/tmp/ucad-cvt-290.dxf", "0\nSECTION\n2\nHEADER\n290\n2\n0\nENDSEC\n0\nEOF\n"),
+           "write group 290");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-290.dxf", "/tmp/ucad-cvt-290-bin.dxf", 1, 1, &comments, error, sizeof error),
+           "group 290 converts");
+    const unsigned char wide_290[] = {0x22, 0x01, 0x02, 0x00, 0x00, 0x45};
+    expect(file_has_bytes("/tmp/ucad-cvt-290-bin.dxf", wide_290, sizeof wide_290), "group 290 is one byte on the wire");
+
+    expect(write_text("/tmp/ucad-cvt-1000.dxf", "0\nSECTION\n2\nHEADER\n1000\nABC\n0\nENDSEC\n0\nEOF\n"),
+           "write group 1000");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-1000.dxf", "/tmp/ucad-cvt-1000-bin.dxf", 1, 1, &comments, error,
+                            sizeof error) &&
+               ucad_dxf_convert("/tmp/ucad-cvt-1000-bin.dxf", "/tmp/ucad-cvt-1000-back.dxf", 0, 0, &comments, error,
+                                sizeof error) &&
+               file_contains("/tmp/ucad-cvt-1000-back.dxf", "1000\nABC\n"),
+           "group 1000 round-trips as a string");
+    expect(write_text("/tmp/ucad-cvt-odd.dxf", "0\nSECTION\n2\nHEADER\n310\nABC\n0\nENDSEC\n0\nEOF\n"),
+           "write an odd chunk");
+    expect(!ucad_dxf_convert("/tmp/ucad-cvt-odd.dxf", "/tmp/ucad-cvt-odd-bin.dxf", 1, 1, &comments, error, sizeof error) &&
+               strcmp(error, "Cannot read DXF") == 0,
+           "an odd chunk fails");
+    expect(write_text("/tmp/ucad-cvt-500.dxf", "0\nSECTION\n2\nHEADER\n500\n1\n0\nENDSEC\n0\nEOF\n"),
+           "write an unknown code");
+    expect(!ucad_dxf_convert("/tmp/ucad-cvt-500.dxf", "/tmp/ucad-cvt-500-bin.dxf", 1, 0, &comments, error, sizeof error) &&
+               strcmp(error, "Cannot read DXF") == 0,
+           "an unknown code fails");
+
+    unsigned char narrow[80];
+    size_t n = 0;
+    const unsigned char sentinel[22] = {'A', 'u', 't', 'o', 'C', 'A', 'D', ' ', 'B', 'i', 'n', 'a', 'r', 'y', ' ',
+                                         'D', 'X', 'F', '\r', '\n', 0x1A, 0x00};
+    memcpy(narrow, sentinel, 22);
+    n = 22;
+    narrow[n++] = 0x00;
+    memcpy(narrow + n, "SECTION", 8);
+    n += 8;
+    narrow[n++] = 0x02;
+    memcpy(narrow + n, "HEADER", 7);
+    n += 7;
+    narrow[n++] = 0xFF;
+    narrow[n++] = 0x18;
+    narrow[n++] = 0x01;
+    narrow[n++] = 0x07;
+    narrow[n++] = 0x00;
+    narrow[n++] = 0x00;
+    memcpy(narrow + n, "ENDSEC", 7);
+    n += 7;
+    narrow[n++] = 0x00;
+    memcpy(narrow + n, "EOF", 4);
+    n += 4;
+    FILE *narrow_fp = fopen("/tmp/ucad-cvt-narrow.dxf", "wb");
+    expect(narrow_fp != NULL, "narrow fixture");
+    if (narrow_fp) {
+        fwrite(narrow, 1, n, narrow_fp);
+        fclose(narrow_fp);
+    }
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-narrow.dxf", "/tmp/ucad-cvt-narrow-ascii.dxf", 0, 1, &comments, error,
+                            sizeof error) &&
+               file_contains("/tmp/ucad-cvt-narrow-ascii.dxf", "280\n7\n"),
+           "a pre-R13 group 280 reads as 7");
+    UcadDrawing narrow_drawing;
+    ucad_drawing_init(&narrow_drawing);
+    expect(ucad_dxf_load(&narrow_drawing, "/tmp/ucad-cvt-narrow.dxf", error, sizeof error) &&
+               narrow_drawing.dxf_binary == 1,
+           "a narrow binary file loads as binary");
+    ucad_drawing_free(&narrow_drawing);
+
+    expect(write_text("/tmp/ucad-cvt-line.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n1.5\n20\n2.5\n11\n3.5\n21\n4.5\n"
+                      "0\nENDSEC\n0\nEOF\n"),
+           "write a line to convert");
+    expect(ucad_dxf_convert("/tmp/ucad-cvt-line.dxf", "/tmp/ucad-cvt-line-bin.dxf", 1, 1, &comments, error,
+                            sizeof error),
+           "the line converts to binary");
+    UcadDrawing loaded;
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-cvt-line-bin.dxf", error, sizeof error) && loaded.dxf_binary == 1,
+           "a converted line loads as binary");
+    const UcadEntity *line = nth_kind(&loaded, UCAD_ENT_LINE, 0);
+    expect(line && near(line->x, 1.5) && near(line->y, 2.5) && near(line->x2, 3.5) && near(line->y2, 4.5),
+           "the converted line keeps its coordinates");
+    ucad_drawing_free(&loaded);
+
+    UcadDrawing made;
+    ucad_drawing_init(&made);
+    expect(ucad_drawing_add_line(&made, 1.25, 2.5, 3.75, 4.0), "a line to save as binary");
+    int unwritten = 0;
+    expect(ucad_dxf_save_fmt(&made, "/tmp/ucad-bin-line.dxf", 1, &unwritten, error, sizeof error),
+           "save_fmt writes binary");
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-bin-line.dxf", error, sizeof error) && loaded.dxf_binary == 1,
+           "a binary save reloads as binary");
+    line = nth_kind(&loaded, UCAD_ENT_LINE, 0);
+    expect(line && near(line->x, 1.25) && near(line->y, 2.5) && near(line->x2, 3.75) && near(line->y2, 4.0),
+           "a binary save keeps the line");
+    ucad_drawing_free(&loaded);
+    expect(ucad_drawing_add_dim_linear(&made, 0.0, 0.0, 10.0, 0.0, 5.0, 1.0, 0.0, NULL), "a dimension to save");
+    expect(ucad_dxf_save_fmt(&made, "/tmp/ucad-bin-dim.dxf", 1, &unwritten, error, sizeof error),
+           "a binary dimension saves");
+    ucad_drawing_init(&loaded);
+    expect(ucad_dxf_load(&loaded, "/tmp/ucad-bin-dim.dxf", error, sizeof error) && !nth_kind(&loaded, UCAD_ENT_DIM, 0) &&
+               nth_kind(&loaded, UCAD_ENT_INSERT, 0),
+           "a reloaded dimension stays an insert");
+    ucad_drawing_free(&loaded);
+    ucad_drawing_free(&made);
+
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    snprintf(shell.command, sizeof shell.command, "open");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, NULL, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "No drawing") == 0 && shell.card_count == 0, "bare open with no drawing");
+
+    ucad_shell_text(&shell, 'd');
+    ucad_shell_text(&shell, 'x');
+    char ghost[32];
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "fcvt") == 0, "dx completes to dxfcvt");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    snprintf(shell.command, sizeof shell.command, "dxfcvt");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "dxfcvt bin <src> <dst>") == 0, "dxfcvt explains its arguments");
+    snprintf(shell.command, sizeof shell.command, "dxfcvt check /tmp/ucad-cvt-line.dxf");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Checked ucad-cvt-line.dxf") == 0, "dxfcvt check names the file");
+    snprintf(shell.command, sizeof shell.command, "line");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    snprintf(shell.command, sizeof shell.command, "dxfcvt bin a b");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.card_count == 0,
+           "dxfcvt during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_show_file(&shell, &drawing, 0);
+    expect(ucad_file_row_count(shell.file_open) == 9 && ucad_file_row_kind(shell.file_open, 1) == UCAD_FILE_PROJECT &&
+               ucad_file_row_kind(shell.file_open, 2) == UCAD_FILE_FILE &&
+               ucad_file_row_kind(shell.file_open, 3) == UCAD_FILE_OPEN &&
+               ucad_file_row_kind(shell.file_open, 7) == UCAD_FILE_FORMAT &&
+               ucad_file_row_kind(shell.file_open, 8) == UCAD_FILE_TAGS,
+           "the file section lists open, save, format, and tags");
+    UcadUnitsBoxes file_boxes;
+    ucad_file_boxes(1.0f, 0.0f, &file_boxes);
+    float browse_x = 0.0f;
+    float browse_y = 0.0f;
+    float browse_w = 0.0f;
+    float browse_h = 0.0f;
+    ucad_file_browse_rect(&file_boxes, 10.0f, 1.0f, &browse_x, &browse_y, &browse_w, &browse_h);
+    expect(file_boxes.browse_w > 0.0f && file_boxes.browse_w < file_boxes.box_w && browse_w == file_boxes.browse_w &&
+               browse_x + browse_w == file_boxes.box_x + file_boxes.box_w,
+           "browse is a button on the right of the path");
+    char format_name[32];
+    ucad_file_choice_text(UCAD_FILE_MENU_FORMAT, 0, format_name, sizeof format_name);
+    expect(strcmp(format_name, "ASCII DXF") == 0, "format lists ascii dxf");
+    ucad_file_choice_text(UCAD_FILE_MENU_FORMAT, 1, format_name, sizeof format_name);
+    expect(strcmp(format_name, "Binary DXF") == 0, "format lists binary dxf");
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "~/no-such-ucad-file");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RETURN, 0, 0);
+    expect(strstr(shell.status, "Cannot open") != NULL, "a missing tilde path fails to open");
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        expect(strstr(shell.status, home) != NULL && strchr(shell.status, '~') == NULL,
+               "the status shows the expanded home path");
+    }
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_FILE_OPEN_BROWSE;
+    ucad_file_click(&shell, &drawing, &hit);
+    expect(strcmp(shell.status, "Browse is not available yet") == 0 && shell.file_press == UCAD_FILE_OPEN_BROWSE,
+           "browse reports that it is unavailable");
+    hit.part = UCAD_FILE_PROJECT;
+    ucad_file_click(&shell, &drawing, &hit);
+    expect(strcmp(shell.status, "Project is not available yet") == 0 && (shell.file_open & UCAD_FILE_OPEN_FILE),
+           "project stays unavailable");
+    hit.part = UCAD_FILE_FILE;
+    ucad_file_click(&shell, &drawing, &hit);
+    expect(!(shell.file_open & UCAD_FILE_OPEN_FILE) && ucad_file_row_count(shell.file_open) == 3 &&
+               ucad_file_row_kind(shell.file_open, 3) == 0,
+           "folding file hides format");
+    ucad_panel_collapse(&shell);
+
+    expect(write_text("/tmp/ucad-card-open.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n4\n21\n2\n0\nENDSEC\n0\nEOF\n"),
+           "write a file for the open card");
+    UcadDocs card_docs;
+    ucad_docs_init(&card_docs, 16.0);
+    UcadShell card_shell;
+    ucad_shell_init(&card_shell);
+    card_shell.docs = &card_docs;
+    snprintf(card_docs.items[0].drawing.name, sizeof card_docs.items[0].drawing.name, "stay.dxf");
+    snprintf(card_docs.items[0].drawing.path, sizeof card_docs.items[0].drawing.path, "/tmp/ucad-stay-bin.dxf");
+    card_docs.items[0].drawing.dxf_binary = 1;
+    ucad_shell_show_file(&card_shell, &card_docs.items[0].drawing, 0);
+    expect(card_shell.file_binary == 1 && strcmp(card_shell.file_save_text, "/tmp/ucad-stay-bin.dxf") == 0,
+           "the open card starts on the binary drawing");
+    snprintf(card_shell.file_open_text, sizeof card_shell.file_open_text, "/tmp/ucad-card-open.dxf");
+    card_shell.file_open_len = (int)strlen(card_shell.file_open_text);
+    card_shell.file_open_caret = card_shell.file_open_len;
+    snprintf(card_shell.file_tags, sizeof card_shell.file_tags, "keep");
+    card_shell.file_tags_len = (int)strlen(card_shell.file_tags);
+    card_shell.file_tags_caret = card_shell.file_tags_len;
+    ucad_file_input(&card_shell, &card_docs.items[0].drawing, &card_docs.items[0].view, &tune, 800.0f, 600.0f,
+                    UCAD_KEY_RETURN, 0, 0);
+    expect(card_docs.count == 2 && card_docs.active == 1 &&
+               strcmp(card_docs.items[1].drawing.name, "ucad-card-open.dxf") == 0 &&
+               ucad_drawing_model_count(&card_docs.items[1].drawing) == 1 &&
+               card_docs.items[1].drawing.dxf_binary == 0 &&
+               strcmp(card_docs.items[0].drawing.name, "stay.dxf") == 0,
+           "enter on open adds a tab and makes it active");
+    expect(card_shell.file_binary == 0 && strcmp(card_shell.file_save_text, "/tmp/ucad-card-open.dxf") == 0 &&
+               strcmp(card_shell.file_open_text, "/tmp/ucad-card-open.dxf") == 0 &&
+               strcmp(card_shell.file_tags, "keep") == 0,
+           "opening an ascii file switches format and the save name");
+    ucad_docs_free(&card_docs);
+    remove("/tmp/ucad-card-open.dxf");
+
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-replace.dxf", &unwritten, error, sizeof error), "an ascii file to replace");
+    ucad_shell_show_file(&shell, &drawing, 1);
+    shell.file_binary = 1;
+    snprintf(shell.file_save_text, sizeof shell.file_save_text, "/tmp/ucad-replace.dxf");
+    shell.file_save_len = (int)strlen(shell.file_save_text);
+    shell.file_save_caret = shell.file_save_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RETURN, 0, 0);
+    expect(strcmp(shell.status, "ucad-replace.dxf is ASCII. Replace it with binary? [Yes/No] <N>") == 0 &&
+               shell.file_phase == 1,
+           "a different encoding asks before replacing");
+    expect(ucad_dxf_is_binary("/tmp/ucad-replace.dxf", &sniffed) && sniffed == 0, "the question does not write");
+    snprintf(shell.command, sizeof shell.command, "n");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Ready") == 0 && ucad_dxf_is_binary("/tmp/ucad-replace.dxf", &sniffed) && sniffed == 0,
+           "n leaves the ascii file");
+    shell.file_edit = UCAD_FILE_SAVE;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RETURN, 0, 0);
+    shell.command[0] = 0;
+    shell.command_len = 0;
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strcmp(shell.status, "Ready") == 0 && ucad_dxf_is_binary("/tmp/ucad-replace.dxf", &sniffed) && sniffed == 0,
+           "enter leaves the ascii file");
+    shell.file_edit = UCAD_FILE_SAVE;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RETURN, 0, 0);
+    snprintf(shell.command, sizeof shell.command, "y");
+    ucad_shell_submit(&shell, &view, &tune, 2.0f, &drawing, 800.0f, 600.0f);
+    expect(strstr(shell.status, "Saved") != NULL && drawing.dxf_binary == 1 &&
+               ucad_dxf_is_binary("/tmp/ucad-replace.dxf", &sniffed) && sniffed == 1,
+           "y replaces the file with binary");
+
+    ucad_shell_show_file(&shell, &drawing, 1);
+    expect(shell.file_binary == 1 && shell.file_edit == UCAD_FILE_SAVE, "format starts as the drawing's encoding");
+    snprintf(shell.file_save_text, sizeof shell.file_save_text, "/tmp/ucad-new-bin.dxf");
+    shell.file_save_len = (int)strlen(shell.file_save_text);
+    shell.file_save_caret = shell.file_save_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RETURN, 0, 0);
+    expect(shell.file_phase == 0 && strstr(shell.status, "Saved") != NULL &&
+               ucad_dxf_is_binary("/tmp/ucad-new-bin.dxf", &sniffed) && sniffed == 1,
+           "a new path does not ask");
+    snprintf(shell.file_tags, sizeof shell.file_tags, "ucad-self, round");
+    shell.file_tags_len = (int)strlen(shell.file_tags);
+    shell.file_tags_caret = shell.file_tags_len;
+    shell.file_edit = UCAD_FILE_TAGS;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RETURN, 0, 0);
+    expect(strstr(shell.status, "Saved") != NULL && ucad_dxf_is_binary("/tmp/ucad-new-bin.dxf", &sniffed) &&
+               sniffed == 1,
+           "enter on tags saves in the chosen format");
+    char tags[256];
+    int tagged = ucad_platform_tag_text("/tmp/ucad-new-bin.dxf", tags, sizeof tags);
+#ifdef __APPLE__
+    expect(tagged && strcmp(tags, "ucad-self, round") == 0, "finder tags round trip");
+#else
+    expect(!tagged && strstr(shell.status, "Tags are available on macOS") != NULL, "tags are reported off macOS");
+#endif
+    ucad_panel_collapse(&shell);
+
+#ifndef _WIN32
+    mkdir("/tmp/ucad-tab-complete", 0755);
+    mkdir("/tmp/ucad-tab-complete/subdir", 0755);
+    expect(write_text("/tmp/ucad-tab-complete/unique.txt", "x"), "a unique completion file");
+    expect(write_text("/tmp/ucad-tab-complete/aaa", "x"), "completion aaa");
+    expect(write_text("/tmp/ucad-tab-complete/aab", "x"), "completion aab");
+    expect(write_text("/tmp/ucad-tab-complete/.hidden", "x"), "a hidden completion file");
+    ucad_shell_show_file(&shell, &drawing, 0);
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/ucad-tab-complete/uni");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_TAB, 0, 0);
+    expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/unique.txt") == 0, "tab completes a unique file");
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/ucad-tab-complete/sub");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_TAB, 0, 0);
+    expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/subdir/") == 0, "tab adds a slash for a directory");
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/ucad-tab-complete/a");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_TAB, 0, 0);
+    expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/aa") == 0, "tab extends the common prefix");
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/ucad-tab-complete/aa");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_TAB, 0, 0);
+    expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/aa") == 0, "tab leaves aa when aaa and aab both match");
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/ucad-tab-complete/h");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_TAB, 0, 0);
+    expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/h") == 0, "tab skips a dotfile");
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/ucad-tab-complete/.h");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = shell.file_open_len;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_TAB, 0, 0);
+    expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/.hidden") == 0, "tab completes a dotfile from a dot");
+    ucad_panel_collapse(&shell);
+#endif
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -11781,6 +12328,7 @@ int ucad_self_test(void)
     test_mirror();
     test_rotate();
     test_dimlinear();
+    test_dxfio();
     test_erase();
     test_trim();
     if (!ucad_gpu_self_test()) {

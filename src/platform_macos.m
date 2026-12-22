@@ -436,3 +436,75 @@ void ucad_platform_set_cursor(UcadPlatform *platform, int cursor)
         [platform->window invalidateCursorRectsForView:platform->view];
     }
 }
+
+int ucad_platform_set_tags(const char *path, const char *csv)
+{
+    if (!csv || !csv[0]) {
+        return 1;
+    }
+    if (!path || !path[0]) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *full = [NSString stringWithUTF8String:path];
+        NSString *raw = [NSString stringWithUTF8String:csv];
+        if (!full || !raw) {
+            return 0;
+        }
+        NSMutableArray *tags = [NSMutableArray array];
+        for (NSString *part in [raw componentsSeparatedByString:@","]) {
+            NSString *name =
+                [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (name.length == 0 || name.length >= 128) {
+                continue;
+            }
+            [tags addObject:name];
+        }
+        if (tags.count == 0) {
+            return 1;
+        }
+        NSURL *url = [NSURL fileURLWithPath:full];
+        NSError *error = nil;
+        return [url setResourceValue:tags forKey:NSURLTagNamesKey error:&error] ? 1 : 0;
+    }
+}
+
+int ucad_platform_tag_text(const char *path, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!path || !path[0]) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *full = [NSString stringWithUTF8String:path];
+        if (!full) {
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:full];
+        id value = nil;
+        NSError *error = nil;
+        if (![url getResourceValue:&value forKey:NSURLTagNamesKey error:&error] ||
+            ![value isKindOfClass:[NSArray class]]) {
+            return 0;
+        }
+        NSMutableString *joined = [NSMutableString string];
+        for (id item in (NSArray *)value) {
+            if (![item isKindOfClass:[NSString class]] || [(NSString *)item length] == 0) {
+                continue;
+            }
+            if (joined.length > 0) {
+                [joined appendString:@", "];
+            }
+            [joined appendString:item];
+        }
+        const char *utf = joined.UTF8String;
+        if (!utf) {
+            return 0;
+        }
+        snprintf(out, out_n, "%s", utf);
+        return 1;
+    }
+}

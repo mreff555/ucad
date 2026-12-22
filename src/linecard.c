@@ -1047,6 +1047,8 @@ static void open_line_menu(UcadShell *shell, const UcadDrawing *drawing, int men
     shell->hatch_menu = 0;
     shell->text_menu = 0;
     shell->dims_menu = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
     if (shell->line_menu == menu) {
         shell->line_menu = 0;
         return;

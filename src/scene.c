@@ -497,6 +497,7 @@ static void stroke_round_rect(UcadFrame *frame, float x, float y, float w, float
                               UcadColor color);
 static void fill_dot(UcadFrame *frame, float cx, float cy, float radius, UcadColor color);
 static void ui_line(UcadFrame *frame, float x0, float y0, float x1, float y1, UcadColor color);
+static void draw_mark(UcadFrame *frame, float x, float y, float w, float h, float scale, UcadColor color);
 
 static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShell *shell,
                        const UcadTuning *tune, const UcadView *view, const UcadDrawing *drawing,
@@ -583,9 +584,24 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
         } else {
             snprintf(title, sizeof title, "%s", base);
         }
+        float clip_r = tx + tw - 1.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+        float cw = 0.0f;
+        float ch = 0.0f;
+        int have_close = ucad_tab_close_rect(shell, layout, tab, &cx, &cy, &cw, &ch);
+        if (have_close) {
+            clip_r = cx - 2.0f * scale;
+            if (clip_r < tx) {
+                clip_r = tx;
+            }
+        }
         if (th > text_h) {
             text_box(frame, tx + 12.0f * scale, ty + (th - text_h) * 0.5f, text_scale,
-                     active ? text_fg : text_dim, title, tx, ty, tx + tw - 1.0f, ty + th);
+                     active ? text_fg : text_dim, title, tx, ty, clip_r, ty + th);
+        }
+        if (have_close) {
+            draw_mark(frame, cx, cy, cw, ch, scale, active ? text_fg : text_dim);
         }
     }
 
@@ -1877,6 +1893,182 @@ static void draw_dim_card(UcadFrame *frame, const UcadCardGeom *card, const Ucad
     }
 }
 
+static void draw_file_card(UcadFrame *frame, const UcadCardGeom *card, const UcadShell *shell, float scale,
+                           float view_top, float view_bot)
+{
+    if (!frame || !card || !shell) {
+        return;
+    }
+    UcadUnitsBoxes boxes;
+    ucad_file_boxes(scale, card->x, &boxes);
+    UcadColor title_color = hex(0x9CDCFF);
+    UcadColor name_color = hex(0xCCCCCC);
+    UcadColor value_color = hex(0x8A8A8A);
+    UcadColor twistie = hex(0xC5C5C5);
+    UcadColor outline = hex(0x6A6A6A);
+    float radius = 3.0f * scale;
+    if (radius < 2.0f) {
+        radius = 2.0f;
+    }
+    int count = ucad_file_row_count(shell->file_open);
+    for (int r = 0; r < count; r++) {
+        float ry = card->y + boxes.pad + (float)r * boxes.row_h;
+        if (ry + boxes.text_h <= view_top || ry >= view_bot) {
+            continue;
+        }
+        float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - boxes.pad;
+        int kind = ucad_file_row_kind(shell->file_open, r);
+        if (r == 0) {
+            text_box_bold(frame, card->x + boxes.pad, ry, boxes.text_scale, title_color, "Open/Save", card->x + 2.0f,
+                          view_top, right, view_bot);
+            continue;
+        }
+        int section = kind == UCAD_FILE_PROJECT || kind == UCAD_FILE_FILE;
+        float text_x = card->x + boxes.pad;
+        if (section) {
+            int open = kind == UCAD_FILE_FILE && (shell->file_open & UCAD_FILE_OPEN_FILE) != 0;
+            if (ry >= view_top && ry + boxes.text_h <= view_bot) {
+                draw_twistie(frame, text_x, ry, boxes.text_h, twistie, open);
+            }
+            text_x += boxes.indent;
+            text_box(frame, text_x, ry, boxes.text_scale, kind == UCAD_FILE_PROJECT ? value_color : name_color,
+                     ucad_file_row_label(kind), card->x + 2.0f, view_top, right, view_bot);
+            continue;
+        }
+        text_x += boxes.indent;
+        if (kind == UCAD_FILE_FORMAT || kind == UCAD_FILE_TAGS) {
+            text_x += boxes.indent;
+        }
+        if (kind == UCAD_FILE_OPEN_BROWSE || kind == UCAD_FILE_SAVE_BROWSE) {
+            float bx = 0.0f;
+            float by = 0.0f;
+            float bw = 0.0f;
+            float bh = 0.0f;
+            ucad_file_browse_rect(&boxes, ry, scale, &bx, &by, &bw, &bh);
+            int pressed = shell->file_press == kind;
+            if (pressed) {
+                by += scale;
+            }
+            fill_round_rect(frame, bx, by, bw, bh, radius, hex(pressed ? 0x1A1A1A : 0x333333));
+            stroke_round_rect(frame, bx, by, bw, bh, radius, outline);
+            float caption_w = ucad_text_width("Browse", boxes.value_scale);
+            float caption_x = bx + (bw - caption_w) * 0.5f;
+            float caption_y = by + (bh - boxes.value_h) * 0.5f;
+            text_box(frame, caption_x, caption_y, boxes.value_scale, name_color, "Browse", bx, by, bx + bw, by + bh);
+            continue;
+        }
+        char label[32];
+        snprintf(label, sizeof label, "%s: ", ucad_file_row_label(kind));
+        text_box(frame, text_x, ry, boxes.text_scale, name_color, label, card->x + 2.0f, view_top, boxes.box_x,
+                 view_bot);
+        float box_y = ry + boxes.text_h - boxes.value_h - 2.0f * scale;
+        if (box_y < ry) {
+            box_y = ry;
+        }
+        int dropdown = kind == UCAD_FILE_FORMAT;
+        float arrow_x = boxes.box_x + boxes.box_w - 3.0f * scale - boxes.arrow;
+        stroke_round_rect(frame, boxes.box_x, box_y, boxes.box_w, boxes.box_h, radius, outline);
+        if (dropdown) {
+            float ay = box_y + (boxes.box_h - boxes.arrow) * 0.5f;
+            draw_twistie(frame, arrow_x, ay, boxes.arrow, twistie, 1);
+        }
+        const char *edited = NULL;
+        int edited_len = 0;
+        int edited_caret = 0;
+        if (shell->file_edit == kind && kind == UCAD_FILE_OPEN) {
+            edited = shell->file_open_text;
+            edited_len = shell->file_open_len;
+            edited_caret = shell->file_open_caret;
+        } else if (shell->file_edit == kind && kind == UCAD_FILE_SAVE) {
+            edited = shell->file_save_text;
+            edited_len = shell->file_save_len;
+            edited_caret = shell->file_save_caret;
+        } else if (shell->file_edit == kind && kind == UCAD_FILE_TAGS) {
+            edited = shell->file_tags;
+            edited_len = shell->file_tags_len;
+            edited_caret = shell->file_tags_caret;
+        }
+        char value[512];
+        value[0] = 0;
+        float caret_x = 0.0f;
+        int show_caret = 0;
+        if (edited) {
+            snprintf(value, sizeof value, "%s", edited);
+            int caret = edited_caret;
+            if (caret < 0) {
+                caret = 0;
+            }
+            if (caret > edited_len) {
+                caret = edited_len;
+            }
+            char prefix[512];
+            int n = caret;
+            if (n > (int)sizeof prefix - 1) {
+                n = (int)sizeof prefix - 1;
+            }
+            memcpy(prefix, edited, (size_t)n);
+            prefix[n] = 0;
+            caret_x = boxes.box_x + 4.0f * scale + ucad_text_width(prefix, boxes.value_scale);
+            show_caret = 1;
+        } else {
+            ucad_file_value_text(shell, kind, value, sizeof value);
+        }
+        float text_left = boxes.box_x + 4.0f * scale;
+        float value_right = dropdown ? arrow_x - 2.0f * scale : boxes.box_x + boxes.box_w - 4.0f * scale;
+        float value_y = ry + boxes.text_h - boxes.value_h;
+        text_box(frame, text_left, value_y, boxes.value_scale, value_color, value, boxes.box_x + 2.0f, view_top,
+                 value_right, view_bot);
+        if (show_caret && caret_x >= boxes.box_x && caret_x <= value_right) {
+            ui_line(frame, caret_x, box_y + 2.0f * scale, caret_x, box_y + boxes.box_h - 2.0f * scale, name_color);
+        }
+    }
+}
+
+static void draw_file_menu(UcadFrame *frame, const UcadPanelGeom *geom, const UcadShell *shell, float scale)
+{
+    if (!frame || !geom || !geom->units_menu || !shell || !shell->file_menu) {
+        return;
+    }
+    float radius = 4.0f * scale;
+    if (radius < 2.0f) {
+        radius = 2.0f;
+    }
+    UcadColor veil = hex(0x1E1E1E);
+    veil.a = dropdown_alpha(shell);
+    UcadColor outline = hex(0x6A6A6A);
+    UcadColor text_fg = hex(0xCCCCCC);
+    UcadColor accent = hex(0x007ACC);
+    fill_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, veil);
+    int selected = ucad_file_choice_selected(shell, shell->file_menu);
+    float text_scale = 2.0f * scale;
+    if (text_scale < 1.0f) {
+        text_scale = 1.0f;
+    }
+    float text_h = 8.0f * text_scale;
+    for (int i = 0; i < geom->menu_rows; i++) {
+        int choice = geom->menu_first + i;
+        float ry = geom->menu_list_y + (float)i * geom->menu_row_h;
+        if (choice == selected) {
+            float inset = 3.0f * scale;
+            float x0 = geom->menu_x + inset;
+            float y0 = ry + 1.0f * scale;
+            float x1 = geom->menu_x + geom->menu_w - inset;
+            float y1 = ry + geom->menu_row_h - 1.0f * scale;
+            ui_line(frame, x0, y0, x1, y0, accent);
+            ui_line(frame, x1, y0, x1, y1, accent);
+            ui_line(frame, x1, y1, x0, y1, accent);
+            ui_line(frame, x0, y1, x0, y0, accent);
+        }
+        char label[64];
+        ucad_file_choice_text(shell->file_menu, choice, label, sizeof label);
+        float tx = geom->menu_x + 6.0f * scale;
+        float ty = ry + (geom->menu_row_h - text_h) * 0.5f;
+        text_box(frame, tx, ty, text_scale, text_fg, label, geom->menu_x + 2.0f, geom->menu_y,
+                 geom->menu_x + geom->menu_w - 4.0f * scale, geom->menu_y + geom->menu_h);
+    }
+    stroke_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, outline);
+}
+
 static void draw_dim_menu(UcadFrame *frame, const UcadPanelGeom *geom, const UcadShell *shell,
                           const UcadDrawing *drawing, float scale)
 {
@@ -2278,6 +2470,10 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
             draw_dim_card(frame, card, shell, drawing, scale, view_top, view_bot);
             continue;
         }
+        if (card->kind == UCAD_CARD_FILE) {
+            draw_file_card(frame, card, shell, scale, view_top, view_bot);
+            continue;
+        }
         if (card->kind != UCAD_CARD_STYLE || !shell) {
             continue;
         }
@@ -2385,7 +2581,9 @@ static void draw_dropdowns(UcadFrame *frame, const UcadLayout *layout, const Uca
         frame->overlay_glyph = frame->glyph_count;
     }
     draw_palette(frame, &geom, shell, drawing, scale);
-    if (shell && shell->dims_menu) {
+    if (shell && shell->file_menu) {
+        draw_file_menu(frame, &geom, shell, scale);
+    } else if (shell && shell->dims_menu) {
         draw_dim_menu(frame, &geom, shell, drawing, scale);
     } else if (shell && shell->line_menu) {
         draw_line_menu(frame, &geom, shell, drawing, scale);

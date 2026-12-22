@@ -18,6 +18,8 @@ add_executable(ucad
     src/textcard.c
     src/linecard.c
     src/dimcard.c
+    src/dxfio.c
+    src/filecard.c
     src/scene.c
     src/dxf.c
     src/dxf_write.c

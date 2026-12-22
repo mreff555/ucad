@@ -87,7 +87,7 @@ static void select_tab(UcadShell *shell, UcadDocs *docs, int index)
     }
     if (shell->close_phase || shell->layer_delete_phase || shell->label_phase || shell->units_phase ||
         shell->units_edit || shell->hatch_edit || shell->text_phase || shell->text_edit || shell->line_edit ||
-        shell->dims_edit || shell->pick_phase) {
+        shell->dims_edit || shell->file_phase || shell->pick_phase) {
         shell->close_phase = 0;
         shell->quitting = 0;
         shell->layer_delete_phase = 0;
@@ -114,6 +114,11 @@ static void select_tab(UcadShell *shell, UcadDocs *docs, int index)
         shell->dims_edit = 0;
         shell->dims_menu = 0;
         shell->dims_scroll = 0;
+        shell->file_phase = 0;
+        shell->file_menu = 0;
+        shell->file_edit = 0;
+        shell->file_scroll = 0;
+        shell->file_press = 0;
         ucad_shell_drop_fillet(shell);
         shell->fillet_multiple = 0;
         shell->fillet_back = 0;
@@ -156,6 +161,11 @@ static void select_tab(UcadShell *shell, UcadDocs *docs, int index)
     shell->dims_menu = 0;
     shell->dims_edit = 0;
     shell->dims_scroll = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
+    shell->file_scroll = 0;
+    shell->file_press = 0;
+    shell->file_phase = 0;
     docs->active = index;
 }
 
@@ -281,6 +291,7 @@ int main(int argc, char **argv)
                 if (!left) {
                     shell.panel_drag = 0;
                     shell.settings_drag = 0;
+                    shell.file_press = 0;
                     ucad_shell_label_release(&shell);
                 }
                 panning = middle || (space && left);
@@ -294,9 +305,13 @@ int main(int argc, char **argv)
                 if (event->pressed && event->button == 0 && !space) {
                     float px = (float)cursor_x;
                     float py = (float)cursor_y;
+                    int close_tab = ucad_tab_close_at(&shell, &layout, px, py);
                     int tab = ucad_tab_at(&shell, &layout, px, py);
                     UcadPanelHit panel_hit;
-                    if (tab >= 0) {
+                    if (close_tab >= 0) {
+                        ucad_shell_close_tab(&shell, drawing, close_tab);
+                        bind_doc(&docs, &drawing, &view);
+                    } else if (tab >= 0) {
                         select_tab(&shell, &docs, tab);
                         bind_doc(&docs, &drawing, &view);
                     } else if (ucad_panel_hit(&shell, &layout, drawing, px, py, &panel_hit)) {
@@ -343,6 +358,17 @@ int main(int argc, char **argv)
                             dismiss.row = -1;
                             ucad_line_click(&shell, drawing, &dismiss);
                         }
+                        if (panel_hit.action != UCAD_PANEL_FILE && panel_hit.action != UCAD_PANEL_SETTINGS &&
+                            panel_hit.action != UCAD_PANEL_OSNAP &&
+                            (shell.file_menu || shell.file_edit)) {
+                            UcadPanelHit dismiss;
+                            memset(&dismiss, 0, sizeof dismiss);
+                            dismiss.action = UCAD_PANEL_FILE;
+                            dismiss.part = UCAD_FILE_DISMISS;
+                            dismiss.card = -1;
+                            dismiss.row = -1;
+                            ucad_file_click(&shell, drawing, &dismiss);
+                        }
                         if (panel_hit.action != UCAD_PANEL_DIM && panel_hit.action != UCAD_PANEL_SETTINGS &&
                             panel_hit.action != UCAD_PANEL_OSNAP &&
                             (shell.dims_menu || shell.dims_edit)) {
@@ -380,10 +406,13 @@ int main(int argc, char **argv)
                             ucad_line_click(&shell, drawing, &panel_hit);
                         } else if (panel_hit.action == UCAD_PANEL_DIM) {
                             ucad_dim_click(&shell, drawing, &panel_hit);
+                        } else if (panel_hit.action == UCAD_PANEL_FILE) {
+                            ucad_file_click(&shell, drawing, &panel_hit);
                         }
                     } else if (shell.palette_on || shell.layer_edit || shell.units_menu || shell.units_edit ||
                                shell.hatch_menu || shell.hatch_edit || shell.text_menu || shell.text_edit ||
-                               shell.line_menu || shell.line_edit || shell.dims_menu || shell.dims_edit) {
+                               shell.line_menu || shell.line_edit || shell.dims_menu || shell.dims_edit ||
+                               shell.file_menu || shell.file_edit) {
                         if (shell.palette_on || shell.layer_edit) {
                             UcadPanelHit dismiss;
                             memset(&dismiss, 0, sizeof dismiss);
@@ -437,6 +466,15 @@ int main(int argc, char **argv)
                             dismiss.card = -1;
                             dismiss.row = -1;
                             ucad_dim_click(&shell, drawing, &dismiss);
+                        }
+                        if (shell.file_menu || shell.file_edit) {
+                            UcadPanelHit dismiss;
+                            memset(&dismiss, 0, sizeof dismiss);
+                            dismiss.action = UCAD_PANEL_FILE;
+                            dismiss.part = UCAD_FILE_DISMISS;
+                            dismiss.card = -1;
+                            dismiss.row = -1;
+                            ucad_file_click(&shell, drawing, &dismiss);
                         }
                     } else if (shell.draw_mode != UCAD_DRAW_NONE &&
                                px >= layout.viewport.x && py >= layout.viewport.y &&
@@ -519,7 +557,9 @@ int main(int argc, char **argv)
                 double y = event->y * (double)scale;
                 UcadPanelHit panel_hit;
                 if (ucad_panel_hit(&shell, &layout, drawing, (float)x, (float)y, &panel_hit)) {
-                    if (panel_hit.action == UCAD_PANEL_DIM && panel_hit.card < 0 && shell.dims_menu) {
+                    if (panel_hit.action == UCAD_PANEL_FILE && panel_hit.card < 0 && shell.file_menu) {
+                        ucad_file_scroll(&shell, dy);
+                    } else if (panel_hit.action == UCAD_PANEL_DIM && panel_hit.card < 0 && shell.dims_menu) {
                         ucad_dim_scroll(&shell, drawing, dy);
                     } else if (panel_hit.action == UCAD_PANEL_LINE && panel_hit.card < 0 && shell.line_menu) {
                         ucad_line_scroll(&shell, drawing, dy);
@@ -544,7 +584,9 @@ int main(int argc, char **argv)
                     ucad_view_pan_pixels(view, dx, dy, &tune);
                 }
             } else if (event->kind == UCAD_EVENT_TEXT) {
-                if (!ucad_dim_input(&shell, drawing, 0, event->text, 1) &&
+                if (!ucad_file_input(&shell, drawing, view, &tune, layout.viewport.w, layout.viewport.h, 0,
+                                     event->text, 1) &&
+                    !ucad_dim_input(&shell, drawing, 0, event->text, 1) &&
                     !ucad_line_input(&shell, drawing, 0, event->text, 1) &&
                     !ucad_text_input(&shell, drawing, 0, event->text, 1) &&
                     !ucad_hatch_input(&shell, drawing, 0, event->text, 1) &&
@@ -553,17 +595,25 @@ int main(int argc, char **argv)
                     ucad_shell_text(&shell, event->text);
                 }
             } else if (event->kind == UCAD_EVENT_KEY) {
-                int dim_took = event->pressed && ucad_dim_input(&shell, drawing, event->key, 0, 0);
-                int line_took = !dim_took && event->pressed && ucad_line_input(&shell, drawing, event->key, 0, 0);
-                int text_took = !dim_took && !line_took && event->pressed &&
+                int file_took = event->pressed &&
+                                ucad_file_input(&shell, drawing, view, &tune, layout.viewport.w, layout.viewport.h,
+                                                event->key, 0, 0);
+                if (file_took) {
+                    bind_doc(&docs, &drawing, &view);
+                }
+                int dim_took = !file_took && event->pressed && ucad_dim_input(&shell, drawing, event->key, 0, 0);
+                int line_took = !file_took && !dim_took && event->pressed &&
+                                ucad_line_input(&shell, drawing, event->key, 0, 0);
+                int text_took = !file_took && !dim_took && !line_took && event->pressed &&
                                 ucad_text_input(&shell, drawing, event->key, 0, 0);
-                int hatch_took = !dim_took && !line_took && !text_took && event->pressed &&
+                int hatch_took = !file_took && !dim_took && !line_took && !text_took && event->pressed &&
                                  ucad_hatch_input(&shell, drawing, event->key, 0, 0);
-                int units_took = !dim_took && !line_took && !text_took && !hatch_took && event->pressed &&
-                                 ucad_units_input(&shell, drawing, event->key, 0, 0);
-                int layer_took = !dim_took && !line_took && !text_took && !hatch_took && !units_took &&
+                int units_took = !file_took && !dim_took && !line_took && !text_took && !hatch_took &&
+                                 event->pressed && ucad_units_input(&shell, drawing, event->key, 0, 0);
+                int layer_took = !file_took && !dim_took && !line_took && !text_took && !hatch_took && !units_took &&
                                  event->pressed && ucad_layer_input(&shell, drawing, event->key, 0, 0);
-                int field_took = dim_took || line_took || text_took || hatch_took || units_took || layer_took;
+                int field_took =
+                    file_took || dim_took || line_took || text_took || hatch_took || units_took || layer_took;
                 if (!field_took && event->key == UCAD_KEY_SPACE) {
                     space = event->pressed;
                     panning = middle || (space && left);

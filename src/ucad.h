@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -154,6 +155,10 @@ void ucad_platform_close(UcadPlatform *platform);
 int ucad_platform_poll(UcadPlatform *platform, UcadEvent *out, int max_events);
 UcadNative *ucad_platform_native(UcadPlatform *platform);
 void ucad_platform_set_cursor(UcadPlatform *platform, int cursor);
+/* Finder tags. An empty list leaves the file alone and returns 1.
+   macOS stores a comma-separated list. Other platforms return 0 when it is not empty. */
+int ucad_platform_set_tags(const char *path, const char *csv);
+int ucad_platform_tag_text(const char *path, char *out, size_t out_n);
 double ucad_time_sec(void);
 
 void ucad_view_init(UcadView *view, double pixels_per_unit);
@@ -405,6 +410,27 @@ typedef struct UcadShell {
     char dims_text[32];
     int dims_len;
     int dims_caret;
+    /* Open/Save. file_open expands the File section. Project does not expand.
+       file_binary is the format about to be written. file_phase 1 waits for the
+       replace answer. file_dest is that resolved path. file_press is the browse
+       button held down. */
+    int file_open;
+    int file_menu;
+    int file_scroll;
+    int file_edit;
+    int file_press;
+    char file_open_text[512];
+    int file_open_len;
+    int file_open_caret;
+    char file_save_text[512];
+    int file_save_len;
+    int file_save_caret;
+    char file_tags[256];
+    int file_tags_len;
+    int file_tags_caret;
+    int file_binary;
+    int file_phase;
+    char file_dest[512];
     /* Global settings. One copy for the window. A drawing does not store these.
        grid_intensity is 0 (grid hidden) through 100 (full major and minor color).
        menu_opacity is how solid an open list is, 0 through 100.
@@ -470,7 +496,8 @@ enum {
     UCAD_CARD_OSNAP = 6,
     UCAD_CARD_TEXT = 7,
     UCAD_CARD_LINE = 8,
-    UCAD_CARD_DIM = 9
+    UCAD_CARD_DIM = 9,
+    UCAD_CARD_FILE = 10
 };
 
 enum {
@@ -486,7 +513,8 @@ enum {
     UCAD_PANEL_OSNAP = 9,
     UCAD_PANEL_TEXT = 10,
     UCAD_PANEL_LINE = 11,
-    UCAD_PANEL_DIM = 12
+    UCAD_PANEL_DIM = 12,
+    UCAD_PANEL_FILE = 13
 };
 
 enum {
@@ -610,6 +638,35 @@ enum { UCAD_DIM_OPEN_APPEAR = 1, UCAD_DIM_OPEN_LAYER = 2 };
 enum { UCAD_DIM_MENU_LAYER = 1, UCAD_DIM_MENU_UNITS = 2 };
 
 enum {
+    UCAD_FILE_PROJECT = 1,
+    UCAD_FILE_FILE = 2,
+    UCAD_FILE_OPEN = 3,
+    UCAD_FILE_OPEN_BROWSE = 4,
+    UCAD_FILE_SAVE = 5,
+    UCAD_FILE_SAVE_BROWSE = 6,
+    UCAD_FILE_FORMAT = 7,
+    UCAD_FILE_TAGS = 8,
+    UCAD_FILE_CHOICE = 9,
+    UCAD_FILE_DISMISS = 10
+};
+
+enum { UCAD_FILE_OPEN_FILE = 1 };
+
+enum { UCAD_FILE_MENU_FORMAT = 1 };
+
+/* Binary DXF value tags. 280-289 are 16-bit, the same width as 270-279. */
+enum {
+    UCAD_DXF_UNKNOWN = 0,
+    UCAD_DXF_STRING = 1,
+    UCAD_DXF_DOUBLE = 2,
+    UCAD_DXF_INT16 = 3,
+    UCAD_DXF_INT32 = 4,
+    UCAD_DXF_INT64 = 5,
+    UCAD_DXF_BYTE = 6,
+    UCAD_DXF_CHUNK = 7
+};
+
+enum {
     UCAD_TEXT_PHASE_START = 1,
     UCAD_TEXT_PHASE_SECOND = 2,
     UCAD_TEXT_PHASE_LINE = 3,
@@ -694,6 +751,7 @@ typedef struct UcadUnitsBoxes {
     float indent;
     float box_x, box_w, box_h;
     float arrow;
+    float browse_w;
     float width;
 } UcadUnitsBoxes;
 
@@ -1115,6 +1173,7 @@ struct UcadDrawing {
     int untitled; /* "Drawing N" while name is empty. 0 is shown as Drawing 1. */
     char name[256];
     char path[512];
+    int dxf_binary; /* 0 ASCII, 1 binary. Not a header variable. */
 };
 
 #define UCAD_DOC_MAX 32
@@ -1141,6 +1200,23 @@ void ucad_docs_close(UcadDocs *docs, int index);
 int ucad_dxf_load(UcadDrawing *drawing, const char *path, char *error, size_t error_n);
 int ucad_dxf_save(const UcadDrawing *drawing, const char *path, int *unwritten, char *error,
                   size_t error_n);
+/* binary 1 writes AutoCAD binary DXF. The caller records that choice on the drawing. */
+int ucad_dxf_save_fmt(const UcadDrawing *drawing, const char *path, int binary, int *unwritten,
+                      char *error, size_t error_n);
+/* 1 when the file opened. binary is 1 only for a sentinel at byte 0. A missing file returns 0. */
+int ucad_dxf_is_binary(const char *path, int *binary);
+int ucad_dxf_value_kind(int code);
+/* 1 pair, 0 clean EOF, -1 a short or unknown value. The payload is consumed either way. */
+int ucad_dxf_read_binary_text(FILE *fp, int wide, int *code, char *value, size_t value_n);
+/* Position fp on the first pair. 1 when the seek works. */
+int ucad_dxf_prepare(FILE *fp, int *binary, int *wide);
+/* 1 when the typed pairs match. check 1 also converts the output back. comments may be NULL. */
+int ucad_dxf_convert(const char *src, const char *dst, int to_binary, int check, int *comments,
+                     char *error, size_t error_n);
+int ucad_dxf_write_code(FILE *fp, int code);
+int ucad_dxf_write_string(FILE *fp, int code, const char *text);
+int ucad_dxf_write_int(FILE *fp, int code, long long value);
+int ucad_dxf_write_real(FILE *fp, int code, double value);
 int ucad_drawing_model_count(const UcadDrawing *drawing);
 int ucad_drawing_bounds(const UcadDrawing *drawing, double *min_x, double *min_y, double *max_x,
                         double *max_y);
@@ -1458,6 +1534,30 @@ int ucad_dim_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned tex
 void ucad_dim_scroll(UcadShell *shell, const UcadDrawing *drawing, double dy);
 /* `dstyle` opens the Dimensions card. */
 void ucad_dstyle_command(UcadShell *shell, UcadDrawing *drawing);
+/* Expand a leading ~ to the home directory. The rest of the path is copied as typed. */
+int ucad_path_expand(const char *input, char *out, size_t out_n);
+int ucad_file_row_count(int open_mask);
+int ucad_file_row_kind(int open_mask, int row);
+const char *ucad_file_row_label(int kind);
+void ucad_file_value_text(const UcadShell *shell, int kind, char *out, size_t out_n);
+int ucad_file_menu_for(int kind);
+int ucad_file_choice_count(const UcadShell *shell, int menu);
+void ucad_file_choice_text(int menu, int choice, char *out, size_t out_n);
+int ucad_file_choice_selected(const UcadShell *shell, int menu);
+void ucad_file_apply_choice(UcadShell *shell, int menu, int choice);
+void ucad_file_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+void ucad_file_browse_rect(const UcadUnitsBoxes *boxes, float row_y, float scale, float *x, float *y, float *w,
+                           float *h);
+/* focus 0 is the Open field and 1 is Save as. An already-open card keeps the other field. */
+void ucad_shell_show_file(UcadShell *shell, const UcadDrawing *drawing, int focus_save);
+void ucad_file_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
+/* 1 when the path field or an open dropdown consumed the key or text. */
+int ucad_file_input(UcadShell *shell, UcadDrawing *drawing, UcadView *view, UcadTuning *tune, float view_w,
+                    float view_h, int key, unsigned text, int is_text);
+/* Enter in the path field. 1 when the file was opened or saved. */
+int ucad_file_commit(UcadShell *shell, UcadDrawing *drawing, UcadView *view, UcadTuning *tune, float view_w,
+                     float view_h);
+void ucad_file_scroll(UcadShell *shell, double dy);
 void ucad_switch_geom(float box_x, float box_y, float box_w, float box_h, float scale, int on,
                       UcadSwitchGeom *out);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
@@ -1477,6 +1577,11 @@ int ucad_shell_activity_at(const UcadLayout *layout, float x, float y);
 int ucad_tab_rect(const UcadShell *shell, const UcadLayout *layout, int index, float *x, float *y,
                   float *w, float *h);
 int ucad_tab_at(const UcadShell *shell, const UcadLayout *layout, float x, float y);
+int ucad_tab_close_rect(const UcadShell *shell, const UcadLayout *layout, int index, float *x, float *y,
+                        float *w, float *h);
+int ucad_tab_close_at(const UcadShell *shell, const UcadLayout *layout, float x, float y);
+/* Close that tab the same way `bd <n>` does. */
+void ucad_shell_close_tab(UcadShell *shell, UcadDrawing *drawing, int index);
 
 typedef struct UcadFrame {
     UcadRect *rects;
