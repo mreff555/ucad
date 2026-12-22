@@ -219,7 +219,7 @@ void ucad_shell_show_osnap(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }

@@ -21,6 +21,7 @@ struct UcadPlatform {
     int running;
     HWND window;
     HINSTANCE instance;
+    HMENU view_menu;
     int buttons;
     int cursor;
 };
@@ -246,6 +247,19 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
         }
         return 0;
     }
+    case WM_COMMAND:
+        if (HIWORD(wparam) == 0) {
+            int id = LOWORD(wparam);
+            if (id >= UCAD_CARD_STYLE && id <= UCAD_CARD_FILE) {
+                UcadEvent event;
+                memset(&event, 0, sizeof event);
+                event.kind = UCAD_EVENT_MENU;
+                event.key = id;
+                push_event(platform, event);
+                return 0;
+            }
+        }
+        break;
     case WM_CLOSE:
         platform->running = 0;
         {
@@ -274,6 +288,44 @@ double ucad_time_sec(void)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return (double)now.QuadPart / (double)freq.QuadPart;
+}
+
+static HMENU build_menu(HMENU *view_out)
+{
+    HMENU bar = CreateMenu();
+    HMENU file_menu = CreatePopupMenu();
+    HMENU edit_menu = CreatePopupMenu();
+    HMENU view_menu = CreatePopupMenu();
+    if (!bar || !file_menu || !edit_menu || !view_menu) {
+        if (bar) {
+            DestroyMenu(bar);
+        }
+        if (file_menu) {
+            DestroyMenu(file_menu);
+        }
+        if (edit_menu) {
+            DestroyMenu(edit_menu);
+        }
+        if (view_menu) {
+            DestroyMenu(view_menu);
+        }
+        if (view_out) {
+            *view_out = NULL;
+        }
+        return NULL;
+    }
+    AppendMenuA(bar, MF_POPUP, (UINT_PTR)file_menu, "File");
+    AppendMenuA(bar, MF_POPUP, (UINT_PTR)edit_menu, "Edit");
+    AppendMenuA(view_menu, MF_DISABLED | MF_GRAYED, 0, "Cards");
+    int count = ucad_card_menu_count();
+    for (int i = 0; i < count; i++) {
+        AppendMenuA(view_menu, MF_STRING, (UINT_PTR)ucad_card_menu_kind(i), ucad_card_menu_title(i));
+    }
+    AppendMenuA(bar, MF_POPUP, (UINT_PTR)view_menu, "View");
+    if (view_out) {
+        *view_out = view_menu;
+    }
+    return bar;
 }
 
 int ucad_platform_open(UcadPlatform **out, int width_pt, int height_pt)
@@ -324,15 +376,19 @@ int ucad_platform_open(UcadPlatform **out, int width_pt, int height_pt)
         typedef BOOL(WINAPI * AdjustFn)(LPRECT, DWORD, BOOL, DWORD, UINT);
         AdjustFn adjust = (AdjustFn)GetProcAddress(user32, "AdjustWindowRectExForDpi");
         UINT dpi = (UINT)(scale * 96.0f + 0.5f);
-        if (!adjust || !adjust(&rect, style, FALSE, 0, dpi)) {
-            AdjustWindowRect(&rect, style, FALSE);
+        if (!adjust || !adjust(&rect, style, TRUE, 0, dpi)) {
+            AdjustWindowRect(&rect, style, TRUE);
         }
     } else {
-        AdjustWindowRect(&rect, style, FALSE);
+        AdjustWindowRect(&rect, style, TRUE);
     }
+    HMENU menu = build_menu(&platform->view_menu);
     HWND window = CreateWindowExA(0, "ucad", "ucad", style, CW_USEDEFAULT, CW_USEDEFAULT,
-                                  rect.right - rect.left, rect.bottom - rect.top, NULL, NULL, instance, NULL);
+                                  rect.right - rect.left, rect.bottom - rect.top, NULL, menu, instance, NULL);
     if (!window) {
+        if (menu) {
+            DestroyMenu(menu);
+        }
         free(platform);
         return 0;
     }
@@ -407,4 +463,24 @@ int ucad_platform_tag_text(const char *path, char *out, size_t out_n)
         out[0] = 0;
     }
     return 0;
+}
+
+void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    if (!platform || !platform->view_menu) {
+        return;
+    }
+    int count = ucad_card_menu_count();
+    for (int i = 0; i < count; i++) {
+        int kind = ucad_card_menu_kind(i);
+        int on = 0;
+        if (shown) {
+            for (int s = 0; s < shown_count; s++) {
+                if (shown[s] == kind) {
+                    on = 1;
+                }
+            }
+        }
+        CheckMenuItem(platform->view_menu, (UINT)kind, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+    }
 }

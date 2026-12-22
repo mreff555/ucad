@@ -1691,10 +1691,10 @@ void ucad_panel_geometry(const UcadShell *shell, const UcadLayout *layout, const
     }
     float content = 0.0f;
     int n = shell->card_count;
-    if (n > 4) {
-        n = 4;
+    if (n > UCAD_PANEL_CARDS) {
+        n = UCAD_PANEL_CARDS;
     }
-    float heights[4];
+    float heights[UCAD_PANEL_CARDS];
     for (int i = 0; i < n; i++) {
         PanelRows rows;
         int count = card_rows(shell, drawing, shell->cards[i], &rows);
@@ -2246,7 +2246,7 @@ void ucad_shell_show_style(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2267,7 +2267,7 @@ void ucad_shell_show_layers(UcadShell *shell, const UcadDrawing *drawing)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2296,7 +2296,7 @@ void ucad_shell_show_units(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2320,7 +2320,7 @@ void ucad_shell_show_hatch(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2344,7 +2344,7 @@ void ucad_shell_show_text(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2368,7 +2368,7 @@ void ucad_shell_show_line(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2392,7 +2392,7 @@ void ucad_shell_show_dim(UcadShell *shell)
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2452,7 +2452,7 @@ void ucad_shell_show_file(UcadShell *shell, const UcadDrawing *drawing, int focu
             return;
         }
     }
-    if (shell->card_count >= 4) {
+    if (shell->card_count >= UCAD_PANEL_CARDS) {
         shell->panel_open = 1;
         return;
     }
@@ -2461,6 +2461,103 @@ void ucad_shell_show_file(UcadShell *shell, const UcadDrawing *drawing, int focu
     shell->panel_reveal = shell->card_count - 1;
     shell->file_scroll = 0;
     fill_file_fields(shell, drawing, focus_save);
+}
+
+static const struct {
+    int kind;
+    const char *title;
+} k_card_menu[] = {
+    {UCAD_CARD_STYLE, "Style"},
+    {UCAD_CARD_LAYERS, "Layers"},
+    {UCAD_CARD_UNITS, "Drawing Units"},
+    {UCAD_CARD_HATCH, "Hatch/Fill"},
+    {UCAD_CARD_SETTINGS, "Global settings"},
+    {UCAD_CARD_OSNAP, "Object Snaps"},
+    {UCAD_CARD_TEXT, "Text"},
+    {UCAD_CARD_LINE, "Line"},
+    {UCAD_CARD_DIM, "Dimensions"},
+    {UCAD_CARD_FILE, "Open/Save"},
+};
+
+int ucad_card_menu_count(void)
+{
+    return (int)(sizeof k_card_menu / sizeof k_card_menu[0]);
+}
+
+int ucad_card_menu_kind(int index)
+{
+    if (index < 0 || index >= ucad_card_menu_count()) {
+        return 0;
+    }
+    return k_card_menu[index].kind;
+}
+
+const char *ucad_card_menu_title(int index)
+{
+    if (index < 0 || index >= ucad_card_menu_count()) {
+        return "";
+    }
+    return k_card_menu[index].title;
+}
+
+int ucad_shell_card_shown(const UcadShell *shell, int kind)
+{
+    if (!shell) {
+        return 0;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == kind) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ucad_shell_toggle_card(UcadShell *shell, UcadDrawing *drawing, int kind)
+{
+    if (!shell) {
+        return;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == kind) {
+            ucad_panel_close_card(shell, i);
+            return;
+        }
+    }
+    switch (kind) {
+    case UCAD_CARD_STYLE:
+        ucad_shell_show_style(shell);
+        break;
+    case UCAD_CARD_LAYERS:
+        ucad_shell_show_layers(shell, drawing);
+        break;
+    case UCAD_CARD_UNITS:
+        ucad_shell_show_units(shell);
+        break;
+    case UCAD_CARD_HATCH:
+        ucad_shell_show_hatch(shell);
+        break;
+    case UCAD_CARD_SETTINGS:
+        ucad_shell_show_settings(shell);
+        break;
+    case UCAD_CARD_OSNAP:
+        ucad_shell_show_osnap(shell);
+        break;
+    case UCAD_CARD_TEXT:
+        ucad_shell_show_text(shell);
+        break;
+    case UCAD_CARD_LINE:
+        ucad_shell_show_line(shell);
+        break;
+    case UCAD_CARD_DIM:
+        ucad_shell_show_dim(shell);
+        break;
+    case UCAD_CARD_FILE:
+        ucad_shell_show_file(shell, drawing, 0);
+        break;
+    default:
+        break;
+    }
 }
 
 static void begin_units_edit(UcadShell *shell, const UcadDrawing *drawing)
@@ -5779,6 +5876,11 @@ static void begin_quit(UcadShell *shell, UcadDrawing *drawing, int force)
     shell->request_quit = 0;
     shell->quitting = 1;
     continue_quit(shell, drawing);
+}
+
+void ucad_shell_quit(UcadShell *shell, UcadDrawing *drawing)
+{
+    begin_quit(shell, drawing, 0);
 }
 
 static int quit_command(const char *token, const char *argument, int *force)

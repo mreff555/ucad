@@ -3252,14 +3252,14 @@ static void test_snap(void)
     ucad_shell_show_units(&shell);
     ucad_shell_show_hatch(&shell);
     ucad_shell_show_osnap(&shell);
-    expect(shell.card_count == 4, "a fifth card still waits");
+    expect(shell.card_count == 5, "osnap opens with the other cards");
     int saw_osnap = 0;
     for (int i = 0; i < shell.card_count; i++) {
         if (shell.cards[i] == UCAD_CARD_OSNAP) {
             saw_osnap = 1;
         }
     }
-    expect(!saw_osnap, "osnap does not replace a card that is already open");
+    expect(saw_osnap, "osnap does not replace a card that is already open");
 
     ucad_shell_init(&shell);
     submit_text(&shell, &view, &tune, &drawing, "help");
@@ -10006,14 +10006,14 @@ static void test_settings(void)
     ucad_shell_show_units(&shell);
     ucad_shell_show_hatch(&shell);
     ucad_shell_show_settings(&shell);
-    expect(shell.card_count == 4, "a fifth card waits until the column has room");
+    expect(shell.card_count == 5, "settings opens with the other cards");
     int saw_settings = 0;
     for (int i = 0; i < shell.card_count; i++) {
         if (shell.cards[i] == UCAD_CARD_SETTINGS) {
             saw_settings = 1;
         }
     }
-    expect(!saw_settings, "settings does not replace a card that is already open");
+    expect(saw_settings, "settings does not replace a card that is already open");
     ucad_drawing_free(&drawing);
 }
 
@@ -10382,14 +10382,14 @@ static void test_text(void)
     ucad_shell_show_units(&shell);
     ucad_shell_show_hatch(&shell);
     submit_text(&shell, &view, &tune, &drawing, "text");
-    expect(shell.card_count == 4 && shell.text_phase == UCAD_TEXT_PHASE_START, "a fifth card waits until the column has room");
+    expect(shell.card_count == 5 && shell.text_phase == UCAD_TEXT_PHASE_START, "text opens with the other cards");
     int saw_text = 0;
     for (int i = 0; i < shell.card_count; i++) {
         if (shell.cards[i] == UCAD_CARD_TEXT) {
             saw_text = 1;
         }
     }
-    expect(!saw_text, "text does not replace a card that is already open");
+    expect(saw_text, "text does not replace a card that is already open");
 
     UcadPanelHit edit_hit;
     memset(&edit_hit, 0, sizeof edit_hit);
@@ -10754,8 +10754,8 @@ static void test_text(void)
         ucad_shell_show_hatch(&shell);
         ucad_selection_clear(&drawing);
         click_world(&shell, &drawing, &view, viewport, 20.0 + 0.2, 7.5, 0);
-        expect(shell.card_count == 4 && !text_card_open(&shell) && drawing.entities[2].selected,
-               "highlighting text does not replace a card when the column is full");
+        expect(shell.card_count == 5 && text_card_open(&shell) && drawing.entities[2].selected,
+               "highlighting text opens the text card beside the others");
     }
 
     ucad_drawing_free(&drawing);
@@ -11171,8 +11171,8 @@ static void test_line_style(void)
     ucad_shell_show_hatch(&shell);
     ucad_selection_clear(&drawing);
     click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
-    expect(shell.card_count == 4 && !line_card_open(&shell) && drawing.entities[0].selected,
-           "highlighting a line does not replace a card when the column is full");
+    expect(shell.card_count == 5 && line_card_open(&shell) && drawing.entities[0].selected,
+           "highlighting a line opens the line card beside the others");
 
     ucad_shell_init(&shell);
     ucad_selection_clear(&drawing);
@@ -11755,8 +11755,8 @@ static void test_dimlinear(void)
     ucad_shell_show_units(&shell);
     ucad_shell_show_hatch(&shell);
     submit_text(&shell, &view, &tune, &drawing, "dstyle");
-    expect(shell.card_count == 4 && !dim_card_open(&shell) && strcmp(shell.status, "Dimensions") == 0,
-           "a fifth card waits until the column has room");
+    expect(shell.card_count == 5 && dim_card_open(&shell) && strcmp(shell.status, "Dimensions") == 0,
+           "dstyle opens with the other cards");
 
     ucad_shell_init(&shell);
     ucad_drawing_free(&drawing);
@@ -11774,17 +11774,18 @@ static void test_dimlinear(void)
     ucad_shell_show_style(&shell);
     ucad_shell_show_layers(&shell, &drawing);
     drag_world(&shell, &drawing, &view, viewport, 12.0, -1.0, -1.0, 12.0, 0);
-    expect(shell.card_count == 4 && text_card_open(&shell) && line_card_open(&shell) && !dim_card_open(&shell) &&
-               shell.cards[2] == UCAD_CARD_TEXT && shell.cards[3] == UCAD_CARD_LINE,
-           "two free slots stay with text and the line card");
+    expect(shell.card_count == 5 && text_card_open(&shell) && line_card_open(&shell) && dim_card_open(&shell) &&
+               shell.cards[2] == UCAD_CARD_TEXT && shell.cards[3] == UCAD_CARD_LINE &&
+               shell.cards[4] == UCAD_CARD_DIM,
+           "a selection opens text, then line, then dimensions");
 
     ucad_shell_init(&shell);
     ucad_shell_show_style(&shell);
     ucad_shell_show_layers(&shell, &drawing);
     ucad_shell_show_units(&shell);
     drag_world(&shell, &drawing, &view, viewport, 12.0, -1.0, -1.0, 12.0, 0);
-    expect(shell.card_count == 4 && text_card_open(&shell) && !line_card_open(&shell) && !dim_card_open(&shell),
-           "the last free slot stays with text");
+    expect(shell.card_count == 6 && text_card_open(&shell) && line_card_open(&shell) && dim_card_open(&shell),
+           "a selection opens text, line, and dimensions with other cards open");
 
     ucad_shell_init(&shell);
     ucad_selection_clear(&drawing);
@@ -12296,6 +12297,276 @@ static void test_dxfio(void)
     ucad_drawing_free(&drawing);
 }
 
+static int file_card_index(const UcadPanelGeom *geom)
+{
+    if (!geom) {
+        return -1;
+    }
+    for (int i = 0; i < geom->ncard; i++) {
+        if (geom->cards[i].kind == UCAD_CARD_FILE) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int file_row_of(const UcadShell *shell, int kind)
+{
+    if (!shell) {
+        return -1;
+    }
+    int n = ucad_file_row_count(shell->file_open);
+    for (int r = 0; r < n; r++) {
+        if (ucad_file_row_kind(shell->file_open, r) == kind) {
+            return r;
+        }
+    }
+    return -1;
+}
+
+static float file_box_top(const UcadCardGeom *card, const UcadUnitsBoxes *boxes, int row, float scale)
+{
+    float ry = card->y + boxes->pad + (float)row * boxes->row_h;
+    float box_y = ry + boxes->text_h - boxes->value_h - 2.0f * scale;
+    if (box_y < ry) {
+        box_y = ry;
+    }
+    return box_y;
+}
+
+/* 1 when a scrolled field outline, button, chevron, or letter leaves the column body. */
+static int column_ink_escapes(const UcadFrame *frame, float x0, float y0, float x1, float y1)
+{
+    const float slop = 0.75f;
+    if (!frame) {
+        return 1;
+    }
+    for (int i = 0; i < frame->line_count; i++) {
+        UcadLine line = frame->lines[i];
+        if (!same_rgb(line.color, 0x6A6A6A)) {
+            continue;
+        }
+        float min_x = line.x0 < line.x1 ? line.x0 : line.x1;
+        if (min_x < x0 - 1.0f) {
+            continue;
+        }
+        if (line.x0 < x0 - slop || line.x1 < x0 - slop || line.x0 > x1 + slop || line.x1 > x1 + slop ||
+            line.y0 < y0 - slop || line.y1 < y0 - slop || line.y0 > y1 + slop || line.y1 > y1 + slop) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < frame->rect_count; i++) {
+        UcadRect rect = frame->rects[i];
+        if (!same_rgb(rect.color, 0x333333) || rect.x + rect.w < x0 || rect.x > x1) {
+            continue;
+        }
+        if (rect.x < x0 - slop || rect.x + rect.w > x1 + slop || rect.y < y0 - slop || rect.y + rect.h > y1 + slop) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < frame->tri_count; i++) {
+        UcadTri tri = frame->tris[i];
+        float xs[3] = {tri.x0, tri.x1, tri.x2};
+        float ys[3] = {tri.y0, tri.y1, tri.y2};
+        float min_x = xs[0];
+        float max_x = xs[0];
+        for (int k = 1; k < 3; k++) {
+            if (xs[k] < min_x) {
+                min_x = xs[k];
+            }
+            if (xs[k] > max_x) {
+                max_x = xs[k];
+            }
+        }
+        if (min_x < x0 - 1.0f || max_x < x0 - 0.5f || min_x > x1 + 0.5f) {
+            continue;
+        }
+        for (int k = 0; k < 3; k++) {
+            if (xs[k] < x0 - slop || xs[k] > x1 + slop || ys[k] < y0 - slop || ys[k] > y1 + slop) {
+                return 1;
+            }
+        }
+    }
+    for (int i = 0; i < frame->glyph_count; i++) {
+        UcadGlyph glyph = frame->glyphs[i];
+        if (glyph.x + glyph.w < x0 - 0.5f || glyph.x > x1 + 0.5f) {
+            continue;
+        }
+        int hits = glyph.y + glyph.h > y0 + 0.5f && glyph.y < y1 - 0.5f;
+        int outside = glyph.x < x0 - 0.5f || glyph.x + glyph.w > x1 + 0.5f || glyph.y < y0 - 0.5f ||
+                      glyph.y + glyph.h > y1 + 0.5f;
+        if (hits && outside) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int column_cut(const UcadFrame *frame, float x0, float x1, float edge)
+{
+    if (!frame) {
+        return 0;
+    }
+    for (int i = 0; i < frame->line_count; i++) {
+        UcadLine line = frame->lines[i];
+        if (!same_rgb(line.color, 0x6A6A6A)) {
+            continue;
+        }
+        float min_x = line.x0 < line.x1 ? line.x0 : line.x1;
+        float max_x = line.x0 > line.x1 ? line.x0 : line.x1;
+        if (min_x < x0 - 1.0f || max_x > x1 + 1.0f) {
+            continue;
+        }
+        if (fabsf(line.y0 - edge) < 0.2f || fabsf(line.y1 - edge) < 0.2f) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_card_menu(void)
+{
+    static const char *titles[] = {"Style",         "Layers",     "Drawing Units", "Hatch/Fill", "Global settings",
+                                   "Object Snaps",  "Text",       "Line",          "Dimensions", "Open/Save"};
+    static const int kinds[] = {UCAD_CARD_STYLE, UCAD_CARD_LAYERS, UCAD_CARD_UNITS,    UCAD_CARD_HATCH, UCAD_CARD_SETTINGS,
+                                UCAD_CARD_OSNAP, UCAD_CARD_TEXT,   UCAD_CARD_LINE,     UCAD_CARD_DIM,   UCAD_CARD_FILE};
+    expect(ucad_card_menu_count() == 10, "view lists every card");
+    int listed = 1;
+    for (int i = 0; i < 10; i++) {
+        if (ucad_card_menu_kind(i) != kinds[i] || strcmp(ucad_card_menu_title(i), titles[i]) != 0) {
+            listed = 0;
+        }
+    }
+    expect(listed && ucad_card_menu_kind(10) == 0 && ucad_card_menu_title(-1)[0] == 0, "view names the cards in order");
+
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_STYLE);
+    expect(shell.card_count == 1 && shell.cards[0] == UCAD_CARD_STYLE && shell.panel_open &&
+               ucad_shell_card_shown(&shell, UCAD_CARD_STYLE),
+           "view shows style and checks it");
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_STYLE);
+    expect(shell.card_count == 0 && !shell.panel_open && !ucad_shell_card_shown(&shell, UCAD_CARD_STYLE),
+           "view closes style and clears the check");
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_units(&shell);
+    ucad_shell_show_hatch(&shell);
+    ucad_shell_show_settings(&shell);
+    expect(shell.card_count == 4, "four cards are open");
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_LINE);
+    expect(shell.card_count == 5 && ucad_shell_card_shown(&shell, UCAD_CARD_LINE), "view opens a fifth card");
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_UNITS);
+    expect(shell.card_count == 4 && !ucad_shell_card_shown(&shell, UCAD_CARD_UNITS) &&
+               ucad_shell_card_shown(&shell, UCAD_CARD_STYLE),
+           "view closes one open card");
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_FILE);
+    expect(ucad_shell_card_shown(&shell, UCAD_CARD_FILE) && shell.file_edit == UCAD_FILE_OPEN && shell.card_count == 5,
+           "view opens open/save");
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_FILE);
+    expect(!ucad_shell_card_shown(&shell, UCAD_CARD_FILE) && shell.card_count == 4, "view closes open/save");
+    ucad_panel_collapse(&shell);
+    for (int i = 0; i < ucad_card_menu_count(); i++) {
+        ucad_shell_toggle_card(&shell, &drawing, ucad_card_menu_kind(i));
+    }
+    expect(shell.card_count == ucad_card_menu_count(), "every card can be open");
+    UcadLayout menu_layout;
+    ucad_layout_build(&menu_layout, 900.0f, 360.0f, 1.0f, 0,
+                      ucad_panel_width(&shell, &drawing, 900.0f, 360.0f, 1.0f));
+    UcadPanelGeom menu_geom;
+    ucad_panel_geometry(&shell, &menu_layout, &drawing, &menu_geom);
+    float menu_view = menu_geom.y + menu_geom.h - menu_geom.body;
+    expect(menu_geom.ncard == shell.card_count && menu_geom.gutter > 1.0f && menu_geom.content_h > menu_view,
+           "a tall column draws a scrollbar");
+    int file_i = file_card_index(&menu_geom);
+    int format_row = file_row_of(&shell, UCAD_FILE_FORMAT);
+    int browse_row = file_row_of(&shell, UCAD_FILE_OPEN_BROWSE);
+    UcadUnitsBoxes file_boxes;
+    ucad_file_boxes(1.0f, file_i >= 0 ? menu_geom.cards[file_i].x : 0.0f, &file_boxes);
+    float view_top = menu_geom.body;
+    float view_bot = menu_geom.y + menu_geom.h;
+    float max_scroll = menu_geom.content_h - (view_bot - view_top);
+    if (max_scroll < 0.0f) {
+        max_scroll = 0.0f;
+    }
+    float format_at_rest = 0.0f;
+    if (file_i >= 0 && format_row >= 0) {
+        format_at_rest = file_box_top(&menu_geom.cards[file_i], &file_boxes, format_row, 1.0f);
+    }
+    shell.panel_scroll = format_at_rest - (view_bot - file_boxes.box_h * 0.45f);
+    if (shell.panel_scroll < 0.0f) {
+        shell.panel_scroll = 0.0f;
+    }
+    if (shell.panel_scroll > max_scroll) {
+        shell.panel_scroll = max_scroll;
+    }
+    ucad_panel_geometry(&shell, &menu_layout, &drawing, &menu_geom);
+    file_i = file_card_index(&menu_geom);
+    float format_y = file_i >= 0 && format_row >= 0
+                         ? file_box_top(&menu_geom.cards[file_i], &file_boxes, format_row, 1.0f)
+                         : 0.0f;
+    expect(file_i >= 0 && format_row >= 0 && format_y < view_bot - 1.0f &&
+               format_y + file_boxes.box_h > view_bot + 1.0f,
+           "the format field crosses the column bottom");
+    float clip_r = menu_geom.x + menu_geom.w - menu_geom.gutter;
+    UcadView menu_view_cam;
+    ucad_view_init(&menu_view_cam, 16.0);
+    UcadTuning menu_tune;
+    ucad_tuning_default(&menu_tune);
+    UcadFrame menu_frame;
+    memset(&menu_frame, 0, sizeof menu_frame);
+    UcadJobs *menu_jobs = ucad_jobs_create(0);
+    expect(menu_jobs != NULL, "column clip jobs");
+    if (menu_jobs) {
+        ucad_frame_reset(&menu_frame);
+        ucad_scene_build(&menu_frame, menu_jobs, &menu_view_cam, &menu_layout, &shell, &menu_tune, 0.0, 0.0, 0, 60.0,
+                         "test", &drawing);
+        expect(!column_ink_escapes(&menu_frame, menu_geom.x, view_top, clip_r, view_bot) &&
+                   column_cut(&menu_frame, menu_geom.x, clip_r, view_bot),
+               "a format field scrolled past the column stays inside it");
+        float browse_at = file_i >= 0 && browse_row >= 0
+                              ? file_box_top(&menu_geom.cards[file_i], &file_boxes, browse_row, 1.0f) + shell.panel_scroll
+                              : 0.0f;
+        shell.panel_scroll = browse_at - (view_bot - file_boxes.box_h * 0.45f);
+        if (shell.panel_scroll < 0.0f) {
+            shell.panel_scroll = 0.0f;
+        }
+        if (shell.panel_scroll > max_scroll) {
+            shell.panel_scroll = max_scroll;
+        }
+        ucad_panel_geometry(&shell, &menu_layout, &drawing, &menu_geom);
+        file_i = file_card_index(&menu_geom);
+        float browse_y = file_i >= 0 && browse_row >= 0
+                             ? file_box_top(&menu_geom.cards[file_i], &file_boxes, browse_row, 1.0f)
+                             : 0.0f;
+        expect(browse_row >= 0 && browse_y < view_bot - 1.0f && browse_y + file_boxes.box_h > view_bot + 1.0f,
+               "a browse button crosses the column bottom");
+        ucad_frame_reset(&menu_frame);
+        ucad_scene_build(&menu_frame, menu_jobs, &menu_view_cam, &menu_layout, &shell, &menu_tune, 0.0, 0.0, 0, 60.0,
+                         "test", &drawing);
+        int browse_cut = 0;
+        for (int i = 0; i < menu_frame.rect_count; i++) {
+            UcadRect rect = menu_frame.rects[i];
+            if (same_rgb(rect.color, 0x333333) && rect.x >= menu_geom.x - 1.0f && rect.x <= clip_r &&
+                fabsf(rect.y + rect.h - view_bot) < 0.2f) {
+                browse_cut = 1;
+            }
+        }
+        expect(!column_ink_escapes(&menu_frame, menu_geom.x, view_top, clip_r, view_bot) && browse_cut,
+               "a browse button scrolled past the column stays inside it");
+        ucad_frame_free(&menu_frame);
+        ucad_jobs_destroy(menu_jobs);
+    }
+    ucad_shell_quit(&shell, &drawing);
+    expect(shell.request_quit == 1 && shell.close_phase == 0, "quit from the menu leaves a clean drawing");
+    drawing.modified = 1;
+    shell.request_quit = 0;
+    ucad_shell_quit(&shell, &drawing);
+    expect(shell.request_quit == 0 && shell.close_phase == 1, "quit from the menu asks before discarding a change");
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -12329,6 +12600,7 @@ int ucad_self_test(void)
     test_rotate();
     test_dimlinear();
     test_dxfio();
+    test_card_menu();
     test_erase();
     test_trim();
     if (!ucad_gpu_self_test()) {

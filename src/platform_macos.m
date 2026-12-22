@@ -91,6 +91,7 @@ static int key_of(unsigned short code)
 
 @interface UcadDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (assign) UcadPlatform *platform;
+- (void)menuAction:(id)sender;
 @end
 
 @implementation UcadContentView
@@ -316,7 +317,68 @@ static int key_of(unsigned short code)
     }
 }
 
+- (void)menuAction:(id)sender
+{
+    if (!self.platform || ![sender isKindOfClass:[NSMenuItem class]]) {
+        return;
+    }
+    UcadEvent event;
+    memset(&event, 0, sizeof event);
+    event.kind = UCAD_EVENT_MENU;
+    event.key = (int)[(NSMenuItem *)sender tag];
+    push_event(self.platform, event);
+}
+
 @end
+
+static void top_menu(NSMenu *bar, NSMenu *menu)
+{
+    NSMenuItem *item = [[NSMenuItem alloc] init];
+    [item setSubmenu:menu];
+    [bar addItem:item];
+    [item release];
+    [menu release];
+}
+
+static void install_menu(UcadDelegate *delegate)
+{
+    NSMenu *bar = [[NSMenu alloc] init];
+
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"ucad"];
+    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit ucad"
+                                                  action:@selector(menuAction:)
+                                           keyEquivalent:@"q"];
+    [quit setTarget:delegate];
+    [quit setTag:UCAD_MENU_QUIT];
+    [appMenu addItem:quit];
+    [quit release];
+    top_menu(bar, appMenu);
+
+    top_menu(bar, [[NSMenu alloc] initWithTitle:@"File"]);
+    top_menu(bar, [[NSMenu alloc] initWithTitle:@"Edit"]);
+
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:@"Cards" action:NULL keyEquivalent:@""];
+    [header setEnabled:NO];
+    [viewMenu addItem:header];
+    [header release];
+    int count = ucad_card_menu_count();
+    for (int i = 0; i < count; i++) {
+        const char *utf = ucad_card_menu_title(i);
+        NSString *title = utf ? [NSString stringWithUTF8String:utf] : nil;
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title ? title : @""
+                                                      action:@selector(menuAction:)
+                                               keyEquivalent:@""];
+        [item setTarget:delegate];
+        [item setTag:ucad_card_menu_kind(i)];
+        [viewMenu addItem:item];
+        [item release];
+    }
+    top_menu(bar, viewMenu);
+
+    [NSApp setMainMenu:bar];
+    [bar release];
+}
 
 double ucad_time_sec(void)
 {
@@ -344,6 +406,7 @@ int ucad_platform_open(UcadPlatform **out, int width_pt, int height_pt)
     platform->delegate = delegate;
     app.delegate = delegate;
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    install_menu(delegate);
 
     NSRect frame = NSMakeRect(0, 0, width_pt, height_pt);
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -388,6 +451,13 @@ void ucad_platform_close(UcadPlatform *platform)
         return;
     }
     [platform->window orderOut:nil];
+    NSMenu *bar = [NSApp mainMenu];
+    for (NSInteger i = 0; bar && i < [bar numberOfItems]; i++) {
+        NSMenu *sub = [[bar itemAtIndex:i] submenu];
+        for (NSInteger j = 0; sub && j < [sub numberOfItems]; j++) {
+            [[sub itemAtIndex:j] setTarget:nil];
+        }
+    }
     [platform->window release];
     [platform->delegate release];
     free(platform);
@@ -506,5 +576,41 @@ int ucad_platform_tag_text(const char *path, char *out, size_t out_n)
         }
         snprintf(out, out_n, "%s", utf);
         return 1;
+    }
+}
+
+void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    (void)platform;
+    NSMenu *bar = [NSApp mainMenu];
+    if (!bar) {
+        return;
+    }
+    NSMenu *view = nil;
+    for (NSInteger i = 0; i < [bar numberOfItems]; i++) {
+        NSMenu *sub = [[bar itemAtIndex:i] submenu];
+        if (sub && [[sub title] isEqualToString:@"View"]) {
+            view = sub;
+            break;
+        }
+    }
+    if (!view) {
+        return;
+    }
+    for (NSInteger i = 0; i < [view numberOfItems]; i++) {
+        NSMenuItem *item = [view itemAtIndex:i];
+        NSInteger tag = [item tag];
+        if (tag < UCAD_CARD_STYLE || tag > UCAD_CARD_FILE) {
+            continue;
+        }
+        int on = 0;
+        if (shown) {
+            for (int s = 0; s < shown_count; s++) {
+                if (shown[s] == (int)tag) {
+                    on = 1;
+                }
+            }
+        }
+        [item setState:on ? NSControlStateValueOn : NSControlStateValueOff];
     }
 }

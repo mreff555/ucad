@@ -523,3 +523,11 @@ int ucad_platform_tag_text(const char *path, char *out, size_t out_n)
     }
     return 0;
 }
+
+void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    /* X11 has no menu bar. The shell still opens and closes cards. */
+    (void)platform;
+    (void)shown;
+    (void)shown_count;
+}

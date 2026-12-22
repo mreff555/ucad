@@ -111,8 +111,12 @@ typedef enum UcadEventKind {
     UCAD_EVENT_MOUSE_BUTTON,
     UCAD_EVENT_SCROLL,
     UCAD_EVENT_KEY,
-    UCAD_EVENT_TEXT
+    UCAD_EVENT_TEXT,
+    /* key is a card kind, or UCAD_MENU_QUIT. */
+    UCAD_EVENT_MENU
 } UcadEventKind;
+
+enum { UCAD_MENU_QUIT = 1000 };
 
 enum {
     UCAD_MOD_SHIFT = 1,
@@ -155,6 +159,8 @@ void ucad_platform_close(UcadPlatform *platform);
 int ucad_platform_poll(UcadPlatform *platform, UcadEvent *out, int max_events);
 UcadNative *ucad_platform_native(UcadPlatform *platform);
 void ucad_platform_set_cursor(UcadPlatform *platform, int cursor);
+/* Check marks on the View menu. shown holds the card kinds currently in the column. */
+void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count);
 /* Finder tags. An empty list leaves the file alone and returns 1.
    macOS stores a comma-separated list. Other platforms return 0 when it is not empty. */
 int ucad_platform_set_tags(const char *path, const char *csv);
@@ -289,6 +295,9 @@ enum {
 
 typedef struct UcadDocs UcadDocs;
 
+/* One of each card. The column scrolls when they do not fit. */
+enum { UCAD_PANEL_CARDS = 16 };
+
 typedef struct UcadShell {
     int activity;
     int command_open;
@@ -328,7 +337,7 @@ typedef struct UcadShell {
     float panel_scroll;
     int panel_drag;
     int panel_reveal;
-    int cards[4];
+    int cards[UCAD_PANEL_CARDS];
     int card_count;
     char last_command[512];
     int last_len;
@@ -773,7 +782,7 @@ typedef struct UcadPanelGeom {
     float content_h;
     float close_x, close_y, close_w, close_h;
     int ncard;
-    UcadCardGeom cards[4];
+    UcadCardGeom cards[UCAD_PANEL_CARDS];
     int palette;
     float pal_x, pal_y, pal_w, pal_h;
     float pal_cell, pal_gap;
@@ -1550,6 +1559,15 @@ void ucad_file_browse_rect(const UcadUnitsBoxes *boxes, float row_y, float scale
                            float *h);
 /* focus 0 is the Open field and 1 is Save as. An already-open card keeps the other field. */
 void ucad_shell_show_file(UcadShell *shell, const UcadDrawing *drawing, int focus_save);
+/* View menu order. A kind of 0 is past the list. */
+int ucad_card_menu_count(void);
+int ucad_card_menu_kind(int index);
+const char *ucad_card_menu_title(int index);
+int ucad_shell_card_shown(const UcadShell *shell, int kind);
+/* Shows the card, or closes it when it is already in the column. */
+void ucad_shell_toggle_card(UcadShell *shell, UcadDrawing *drawing, int kind);
+/* Same questions as the quit command. */
+void ucad_shell_quit(UcadShell *shell, UcadDrawing *drawing);
 void ucad_file_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
 /* 1 when the path field or an open dropdown consumed the key or text. */
 int ucad_file_input(UcadShell *shell, UcadDrawing *drawing, UcadView *view, UcadTuning *tune, float view_w,

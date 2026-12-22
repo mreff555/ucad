@@ -119,8 +119,63 @@ static UcadColor hex(unsigned rgb)
     return color;
 }
 
+/* Card rows move, and their strokes are ordinary lines. This keeps a field
+   that has scrolled to the column edge from painting past that edge. */
+static int g_ui_clip = 0;
+static float g_ui_x0 = 0.0f;
+static float g_ui_y0 = 0.0f;
+static float g_ui_x1 = 0.0f;
+static float g_ui_y1 = 0.0f;
+
+static void ui_clip_begin(float x0, float y0, float x1, float y1)
+{
+    if (x1 < x0) {
+        float swap = x0;
+        x0 = x1;
+        x1 = swap;
+    }
+    if (y1 < y0) {
+        float swap = y0;
+        y0 = y1;
+        y1 = swap;
+    }
+    g_ui_clip = 1;
+    g_ui_x0 = x0;
+    g_ui_y0 = y0;
+    g_ui_x1 = x1;
+    g_ui_y1 = y1;
+}
+
+static void ui_clip_end(void)
+{
+    g_ui_clip = 0;
+}
+
+static int ui_point_in(float x, float y)
+{
+    return x >= g_ui_x0 && x <= g_ui_x1 && y >= g_ui_y0 && y <= g_ui_y1;
+}
+
 static void fill(UcadFrame *frame, float x, float y, float w, float h, UcadColor color)
 {
+    if (g_ui_clip) {
+        float x1 = x + w;
+        float y1 = y + h;
+        if (x < g_ui_x0) {
+            x = g_ui_x0;
+        }
+        if (y < g_ui_y0) {
+            y = g_ui_y0;
+        }
+        if (x1 > g_ui_x1) {
+            x1 = g_ui_x1;
+        }
+        if (y1 > g_ui_y1) {
+            y1 = g_ui_y1;
+        }
+        w = x1 - x;
+        h = y1 - y;
+    }
     if (w <= 0.0f || h <= 0.0f) {
         return;
     }
@@ -171,7 +226,17 @@ void ucad_frame_text_rotated(UcadFrame *frame, float x, float y, float scale, fl
         glyph->angle = angle;
         glyph->shear = shear;
     }
-    frame->glyph_count += wrote;
+    int kept = 0;
+    for (int i = 0; i < wrote; i++) {
+        UcadGlyph glyph = frame->glyphs[frame->glyph_count + i];
+        if (g_ui_clip && (glyph.x < g_ui_x0 - 0.5f || glyph.x + glyph.w > g_ui_x1 + 0.5f ||
+                          glyph.y < g_ui_y0 - 0.5f || glyph.y + glyph.h > g_ui_y1 + 0.5f)) {
+            continue;
+        }
+        frame->glyphs[frame->glyph_count + kept] = glyph;
+        kept++;
+    }
+    frame->glyph_count += kept;
 }
 
 static void text(UcadFrame *frame, float x, float y, float scale, UcadColor color, const char *message)
@@ -721,7 +786,85 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     draw_dropdowns(frame, layout, shell, drawing, scale);
 }
 
-static void fill_tri(UcadFrame *frame, float x0, float y0, float x1, float y1, float x2, float y2, UcadColor color)
+typedef struct UiVert {
+    float x;
+    float y;
+} UiVert;
+
+static int ui_inside_edge(float x, float y, int edge)
+{
+    if (edge == 0) {
+        return x >= g_ui_x0;
+    }
+    if (edge == 1) {
+        return x <= g_ui_x1;
+    }
+    if (edge == 2) {
+        return y >= g_ui_y0;
+    }
+    return y <= g_ui_y1;
+}
+
+static void ui_cross_edge(float ax, float ay, float bx, float by, int edge, float *x, float *y)
+{
+    float dx = bx - ax;
+    float dy = by - ay;
+    float limit = g_ui_x0;
+    if (edge == 1) {
+        limit = g_ui_x1;
+    } else if (edge == 2) {
+        limit = g_ui_y0;
+    } else if (edge == 3) {
+        limit = g_ui_y1;
+    }
+    float denom = edge < 2 ? dx : dy;
+    float along = edge < 2 ? ax : ay;
+    float t = denom != 0.0f ? (limit - along) / denom : 0.0f;
+    if (t < 0.0f) {
+        t = 0.0f;
+    }
+    if (t > 1.0f) {
+        t = 1.0f;
+    }
+    if (edge < 2) {
+        *x = limit;
+        *y = ay + dy * t;
+    } else {
+        *y = limit;
+        *x = ax + dx * t;
+    }
+}
+
+static int ui_clip_edge(const UiVert *in, int n, UiVert *out, int edge)
+{
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        UiVert a = in[i];
+        UiVert b = in[(i + 1) % n];
+        int ain = ui_inside_edge(a.x, a.y, edge);
+        int bin = ui_inside_edge(b.x, b.y, edge);
+        if (ain && bin) {
+            if (m < 12) {
+                out[m++] = b;
+            }
+        } else if (ain && !bin) {
+            if (m < 12) {
+                ui_cross_edge(a.x, a.y, b.x, b.y, edge, &out[m].x, &out[m].y);
+                m++;
+            }
+        } else if (!ain && bin) {
+            if (m < 11) {
+                ui_cross_edge(a.x, a.y, b.x, b.y, edge, &out[m].x, &out[m].y);
+                m++;
+                out[m++] = b;
+            }
+        }
+    }
+    return m;
+}
+
+static void fill_tri_raw(UcadFrame *frame, float x0, float y0, float x1, float y1, float x2, float y2,
+                         UcadColor color)
 {
     UcadTri tri;
     tri.x0 = x0;
@@ -734,8 +877,65 @@ static void fill_tri(UcadFrame *frame, float x0, float y0, float x1, float y1, f
     ucad_frame_tri(frame, tri);
 }
 
+static void fill_tri(UcadFrame *frame, float x0, float y0, float x1, float y1, float x2, float y2, UcadColor color)
+{
+    if (!g_ui_clip) {
+        fill_tri_raw(frame, x0, y0, x1, y1, x2, y2, color);
+        return;
+    }
+    if (ui_point_in(x0, y0) && ui_point_in(x1, y1) && ui_point_in(x2, y2)) {
+        fill_tri_raw(frame, x0, y0, x1, y1, x2, y2, color);
+        return;
+    }
+    float min_x = x0;
+    float max_x = x0;
+    float min_y = y0;
+    float max_y = y0;
+    float xs[3] = {x0, x1, x2};
+    float ys[3] = {y0, y1, y2};
+    for (int i = 1; i < 3; i++) {
+        if (xs[i] < min_x) {
+            min_x = xs[i];
+        }
+        if (xs[i] > max_x) {
+            max_x = xs[i];
+        }
+        if (ys[i] < min_y) {
+            min_y = ys[i];
+        }
+        if (ys[i] > max_y) {
+            max_y = ys[i];
+        }
+    }
+    if (max_x < g_ui_x0 || min_x > g_ui_x1 || max_y < g_ui_y0 || min_y > g_ui_y1) {
+        return;
+    }
+    UiVert poly[12];
+    UiVert next[12];
+    poly[0].x = x0;
+    poly[0].y = y0;
+    poly[1].x = x1;
+    poly[1].y = y1;
+    poly[2].x = x2;
+    poly[2].y = y2;
+    int n = 3;
+    for (int edge = 0; edge < 4; edge++) {
+        n = ui_clip_edge(poly, n, next, edge);
+        if (n < 3) {
+            return;
+        }
+        memcpy(poly, next, (size_t)n * sizeof(UiVert));
+    }
+    for (int i = 1; i + 1 < n; i++) {
+        fill_tri_raw(frame, poly[0].x, poly[0].y, poly[i].x, poly[i].y, poly[i + 1].x, poly[i + 1].y, color);
+    }
+}
+
 static void ui_line(UcadFrame *frame, float x0, float y0, float x1, float y1, UcadColor color)
 {
+    if (g_ui_clip && !ucad_clip_line(&x0, &y0, &x1, &y1, g_ui_x0, g_ui_y0, g_ui_x1, g_ui_y1)) {
+        return;
+    }
     if (x0 == x1 && y0 == y1) {
         return;
     }
@@ -2418,6 +2618,12 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     float pad = 8.0f * scale;
     float arrow = text_h;
     UcadColor twistie = hex(0xC5C5C5);
+    float clip_r = geom.x + geom.w - geom.gutter;
+    if (clip_r < geom.x) {
+        clip_r = geom.x;
+    }
+    /* Scrolled fields stop at the column body and before the scrollbar. */
+    ui_clip_begin(geom.x, view_top, clip_r, view_bot);
     for (int i = 0; i < geom.ncard; i++) {
         const UcadCardGeom *card = &geom.cards[i];
         if (card->y + card->h <= view_top || card->y >= view_bot || card->w <= 0.0f) {
@@ -2538,6 +2744,7 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
                      view_bot);
         }
     }
+    ui_clip_end();
     if (geom.gutter > 1.0f && geom.content_h > geom.y + geom.h - geom.body) {
         float view_h = geom.y + geom.h - geom.body;
         float gutter_x = geom.x + geom.w - geom.gutter;
@@ -2930,6 +3137,7 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
                       int cursor_inside, double fps, const char *backend,
                       const UcadDrawing *drawing)
 {
+    ui_clip_end();
     if (frame) {
         frame->overlay_rect = -1;
         frame->overlay_line = -1;

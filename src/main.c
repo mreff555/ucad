@@ -226,6 +226,8 @@ int main(int argc, char **argv)
         }
     }
 
+    ucad_platform_sync_cards(platform, shell.cards, shell.card_count);
+
     int left = 0;
     int middle = 0;
     int space = 0;
@@ -249,6 +251,19 @@ int main(int argc, char **argv)
             if (event->kind == UCAD_EVENT_CLOSE) {
                 count = -1;
                 break;
+            }
+            if (event->kind == UCAD_EVENT_MENU) {
+                if (event->key == UCAD_MENU_QUIT) {
+                    ucad_shell_quit(&shell, drawing);
+                    bind_doc(&docs, &drawing, &view);
+                    if (shell.request_quit) {
+                        count = -1;
+                        break;
+                    }
+                } else {
+                    ucad_shell_toggle_card(&shell, drawing, event->key);
+                }
+                continue;
             }
             if (event->kind == UCAD_EVENT_RESIZE) {
                 if (scale > 0.0f && event->scale > 0.0f && event->scale != scale) {
@@ -634,6 +649,9 @@ int main(int argc, char **argv)
                     }
                 }
             }
+        }
+        if (count >= 0) {
+            ucad_platform_sync_cards(platform, shell.cards, shell.card_count);
         }
         if (count < 0) {
             break;
