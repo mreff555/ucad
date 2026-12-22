@@ -17,6 +17,7 @@ add_executable(ucad
     src/osnapcard.c
     src/textcard.c
     src/linecard.c
+    src/dimcard.c
     src/scene.c
     src/dxf.c
     src/dxf_write.c

@@ -645,6 +645,147 @@ static void write_line_label(Writer *w, const UcadDrawing *drawing, const UcadEn
     emit_real(w, 1040, entity->u2);
 }
 
+static int entity_index(const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    if (!drawing || !drawing->entities || !entity || entity < drawing->entities) {
+        return -1;
+    }
+    int index = (int)(entity - drawing->entities);
+    if (index < 0 || index >= drawing->ent_count) {
+        return -1;
+    }
+    return index;
+}
+
+static void dim_block_name(const UcadEntity *entity, const UcadDrawing *drawing, char *out, size_t out_n)
+{
+    int index = entity_index(drawing, entity);
+    if (index < 0) {
+        index = 0;
+    }
+    snprintf(out, out_n, "*D%d", index);
+}
+
+static UcadEntity dim_look(const UcadEntity *entity)
+{
+    UcadEntity look = *entity;
+    look.text0 = -1;
+    look.block = -1;
+    look.nx = 0.0;
+    look.ny = 0.0;
+    look.nz = 1.0;
+    look.z = 0.0;
+    look.z2 = 0.0;
+    look.flags = 0;
+    look.style = -1;
+    return look;
+}
+
+static void write_entity(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity);
+
+static void write_dim_line(Writer *w, const UcadDrawing *drawing, const UcadEntity *look, double x0, double y0,
+                           double x1, double y1)
+{
+    UcadEntity line = *look;
+    line.kind = UCAD_ENT_LINE;
+    line.x = x0;
+    line.y = y0;
+    line.x2 = x1;
+    line.y2 = y1;
+    write_entity(w, drawing, &line);
+}
+
+static void write_dim_solid(Writer *w, const UcadDrawing *drawing, const UcadEntity *look, const double *tri)
+{
+    emit_pair(w, 0, "SOLID");
+    UcadEntity face = *look;
+    face.kind = UCAD_ENT_SOLID;
+    emit_common(w, drawing, &face);
+    emit_real(w, 10, tri[0]);
+    emit_real(w, 20, tri[1]);
+    emit_real(w, 11, tri[2]);
+    emit_real(w, 21, tri[3]);
+    emit_real(w, 12, tri[4]);
+    emit_real(w, 22, tri[5]);
+    emit_real(w, 13, tri[4]);
+    emit_real(w, 23, tri[5]);
+}
+
+static void write_dim_text(Writer *w, const UcadDrawing *drawing, const UcadEntity *look, const UcadDimGeom *geom)
+{
+    if (!geom->text[0]) {
+        return;
+    }
+    double width = (double)ucad_text_width(geom->text, 1.0f) * geom->text_h / 8.0;
+    if (!(width > 0.0)) {
+        width = 0.6 * geom->text_h * (double)strlen(geom->text);
+    }
+    double left = geom->text_x - 0.5 * width;
+    double base = geom->text_y - 0.5 * geom->text_h;
+    emit_pair(w, 0, "TEXT");
+    UcadEntity text = *look;
+    text.kind = UCAD_ENT_TEXT;
+    emit_common(w, drawing, &text);
+    emit_xyz(w, 10, left, 20, base, 30, 0.0);
+    emit_real(w, 40, geom->text_h);
+    emit_pair(w, 1, geom->text);
+}
+
+static void write_dim_block(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity, const UcadDimGeom *geom)
+{
+    char name[32];
+    dim_block_name(entity, drawing, name, sizeof name);
+    UcadEntity look = dim_look(entity);
+    emit_pair(w, 0, "BLOCK");
+    emit_pair(w, 8, layer_name(drawing, entity->layer));
+    emit_pair(w, 2, name);
+    emit_int(w, 70, 1);
+    emit_real(w, 10, 0.0);
+    emit_real(w, 20, 0.0);
+    emit_pair(w, 3, name);
+    write_dim_line(w, drawing, &look, geom->ext0[0], geom->ext0[1], geom->ext0[2], geom->ext0[3]);
+    write_dim_line(w, drawing, &look, geom->ext1[0], geom->ext1[1], geom->ext1[2], geom->ext1[3]);
+    write_dim_line(w, drawing, &look, geom->dim[0], geom->dim[1], geom->dim[2], geom->dim[3]);
+    write_dim_solid(w, drawing, &look, geom->arrow0);
+    write_dim_solid(w, drawing, &look, geom->arrow1);
+    write_dim_text(w, drawing, &look, geom);
+    emit_pair(w, 0, "ENDBLK");
+}
+
+static void write_dimension(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity)
+{
+    UcadDimGeom geom;
+    if (!ucad_dim_geom(drawing, entity, &geom)) {
+        refuse(w);
+        return;
+    }
+    char name[32];
+    dim_block_name(entity, drawing, name, sizeof name);
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double x2 = 0.0;
+    double y2 = 0.0;
+    ucad_line_world(entity, &x1, &y1, &x2, &y2);
+    emit_pair(w, 0, "DIMENSION");
+    emit_common(w, drawing, entity);
+    emit_pair(w, 2, name);
+    emit_real(w, 10, (geom.dim[0] + geom.dim[2]) * 0.5);
+    emit_real(w, 20, (geom.dim[1] + geom.dim[3]) * 0.5);
+    emit_real(w, 11, geom.text_x);
+    emit_real(w, 21, geom.text_y);
+    emit_real(w, 13, x1);
+    emit_real(w, 23, y1);
+    emit_real(w, 14, x2);
+    emit_real(w, 24, y2);
+    emit_real(w, 50, entity->u2);
+    emit_int(w, 70, 0);
+    const char *over = ent_str(drawing, entity->text0);
+    if (over[0]) {
+        emit_pair(w, 1, over);
+    }
+    emit_pair(w, 3, "STANDARD");
+}
+
 static void write_entity(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity)
 {
     if (w->failed || entity->kind == UCAD_ENT_NONE) {
@@ -732,6 +873,9 @@ static void write_entity(Writer *w, const UcadDrawing *drawing, const UcadEntity
     case UCAD_ENT_TOLERANCE:
         write_tolerance(w, drawing, entity);
         break;
+    case UCAD_ENT_DIM:
+        write_dimension(w, drawing, entity);
+        break;
     default:
         refuse(w);
         break;
@@ -792,6 +936,8 @@ static void write_header(Writer *w, const UcadDrawing *drawing)
     emit_real(w, 40, drawing->dimtxt);
     emit_pair(w, 9, "$DIMSCALE");
     emit_real(w, 40, drawing->dimscale);
+    emit_pair(w, 9, "$DIMLAYER");
+    emit_pair(w, 1, drawing->dimlayer[0] ? drawing->dimlayer : ".");
     emit_endsec(w);
 }
 
@@ -946,6 +1092,19 @@ static void write_blocks(Writer *w, const UcadDrawing *drawing)
                 }
             }
             emit_pair(w, 0, "ENDBLK");
+        }
+    }
+    if (drawing->entities) {
+        for (int i = 0; i < drawing->ent_count; i++) {
+            const UcadEntity *entity = &drawing->entities[i];
+            if (entity->kind != UCAD_ENT_DIM) {
+                continue;
+            }
+            UcadDimGeom geom;
+            if (!ucad_dim_geom(drawing, entity, &geom)) {
+                continue;
+            }
+            write_dim_block(w, drawing, entity, &geom);
         }
     }
     emit_endsec(w);

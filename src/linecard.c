@@ -47,7 +47,8 @@ static int same_number(double a, double b)
 static int stroke_kind(int kind)
 {
     return kind == UCAD_ENT_LINE || kind == UCAD_ENT_POLY || kind == UCAD_ENT_CIRCLE || kind == UCAD_ENT_ARC ||
-           kind == UCAD_ENT_ELLIPSE || kind == UCAD_ENT_SPLINE || kind == UCAD_ENT_XLINE || kind == UCAD_ENT_RAY;
+           kind == UCAD_ENT_ELLIPSE || kind == UCAD_ENT_SPLINE || kind == UCAD_ENT_XLINE || kind == UCAD_ENT_RAY ||
+           kind == UCAD_ENT_DIM;
 }
 
 static int selected_stroke(const UcadEntity *entity)
@@ -1045,6 +1046,7 @@ static void open_line_menu(UcadShell *shell, const UcadDrawing *drawing, int men
     shell->units_menu = 0;
     shell->hatch_menu = 0;
     shell->text_menu = 0;
+    shell->dims_menu = 0;
     if (shell->line_menu == menu) {
         shell->line_menu = 0;
         return;

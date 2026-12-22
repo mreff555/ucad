@@ -910,6 +910,7 @@ static void open_text_menu(UcadShell *shell, const UcadDrawing *drawing, int men
     shell->units_menu = 0;
     shell->hatch_menu = 0;
     shell->line_menu = 0;
+    shell->dims_menu = 0;
     if (shell->text_menu == menu) {
         shell->text_menu = 0;
         return;

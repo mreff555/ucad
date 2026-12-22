@@ -249,7 +249,14 @@ enum {
     UCAD_PICK_ROTATE_REF2 = 32,
     UCAD_PICK_ROTATE_NEW = 33,
     UCAD_PICK_ROTATE_NEW1 = 34,
-    UCAD_PICK_ROTATE_NEW2 = 35
+    UCAD_PICK_ROTATE_NEW2 = 35,
+    UCAD_PICK_DIM_FIRST = 36,
+    UCAD_PICK_DIM_SECOND = 37,
+    UCAD_PICK_DIM_OBJECT = 38,
+    UCAD_PICK_DIM_PLACE = 39,
+    UCAD_PICK_DIM_ANGLE = 40,
+    UCAD_PICK_DIM_ANGLE2 = 41,
+    UCAD_PICK_DIM_TEXT = 42
 };
 
 enum {
@@ -388,6 +395,16 @@ typedef struct UcadShell {
     char line_text[32];
     int line_len;
     int line_caret;
+    /* Dimensions card. dims_open bits expand a section. dims_menu is the layer list.
+       dims_edit types text height, arrow size, or extension offset.
+       Defaults live on the drawing. $DIMLAYER is the layer of the next dimension. */
+    int dims_open;
+    int dims_menu;
+    int dims_scroll;
+    int dims_edit;
+    char dims_text[32];
+    int dims_len;
+    int dims_caret;
     /* Global settings. One copy for the window. A drawing does not store these.
        grid_intensity is 0 (grid hidden) through 100 (full major and minor color).
        menu_opacity is how solid an open list is, 0 through 100.
@@ -421,6 +438,13 @@ typedef struct UcadShell {
        rotate_ref is the reference angle in degrees. */
     int rotate_copy;
     double rotate_ref;
+    /* DIMLINEAR. dim_lock is -1 to follow the cursor, 0 horizontal, 1 vertical, 2 rotated.
+       dim_angle is that rotated angle in degrees. An empty dim_text uses the measured value.
+       dim_ax, dim_ay is the first point of a two-point dimension-line angle. */
+    int dim_lock;
+    double dim_angle;
+    char dim_text[64];
+    double dim_ax, dim_ay;
     /* QUIT. quitting walks each modified tab through the save prompt.
        request_quit asks the window loop to exit. */
     int quitting;
@@ -445,7 +469,8 @@ enum {
     UCAD_CARD_SETTINGS = 5,
     UCAD_CARD_OSNAP = 6,
     UCAD_CARD_TEXT = 7,
-    UCAD_CARD_LINE = 8
+    UCAD_CARD_LINE = 8,
+    UCAD_CARD_DIM = 9
 };
 
 enum {
@@ -460,7 +485,8 @@ enum {
     UCAD_PANEL_SETTINGS = 8,
     UCAD_PANEL_OSNAP = 9,
     UCAD_PANEL_TEXT = 10,
-    UCAD_PANEL_LINE = 11
+    UCAD_PANEL_LINE = 11,
+    UCAD_PANEL_DIM = 12
 };
 
 enum {
@@ -566,6 +592,22 @@ enum {
 enum { UCAD_LINE_OPEN_APPEAR = 1, UCAD_LINE_OPEN_SCALE = 2 };
 
 enum { UCAD_LINE_MENU_COLOR = 1, UCAD_LINE_MENU_LTYPE = 2, UCAD_LINE_MENU_WEIGHT = 3 };
+
+enum {
+    UCAD_DIM_APPEAR = 1,
+    UCAD_DIM_HEIGHT = 2,
+    UCAD_DIM_ARROW = 3,
+    UCAD_DIM_EXO = 4,
+    UCAD_DIM_UNITS = 5,
+    UCAD_DIM_LAYER = 6,
+    UCAD_DIM_DIMLAYER = 7,
+    UCAD_DIM_CHOICE = 8,
+    UCAD_DIM_DISMISS = 9
+};
+
+enum { UCAD_DIM_OPEN_APPEAR = 1, UCAD_DIM_OPEN_LAYER = 2 };
+
+enum { UCAD_DIM_MENU_LAYER = 1, UCAD_DIM_MENU_UNITS = 2 };
 
 enum {
     UCAD_TEXT_PHASE_START = 1,
@@ -852,6 +894,10 @@ void ucad_shell_escape(UcadShell *shell, UcadDrawing *drawing);
  * x,y and u0,u1 are the text insert, height, and rotation in degrees. u2 is the arrow size.
  * WIPEOUT: vert0/nvert is the mask polygon in the entity plane.
  * TOLERANCE: text0 is the plain frame, x,y the insert, u0 the height, u1 the rotation.
+ * DIM: linear dimension. (x,y) and (x2,y2) are the extension origins. (u0,u1) is a point
+ * on the dimension line. u2 is that line's angle in degrees. u3 is the text height and
+ * u4 the arrow size, both baked when the dimension is created. text0 is an override, or
+ * -1 when the text is the measured length.
  * (nx,ny,nz) is the extrusion axis, default (0,0,1). z and z2 are elevations.
  * color 256 is bylayer, 0 is byblock. truecolor is -1 or 0xRRGGBB.
  * ltype -1 is bylayer, -2 byblock, -3 continuous. weight -1 is bylayer, -2 byblock,
@@ -876,7 +922,8 @@ enum {
     UCAD_ENT_MLINE,
     UCAD_ENT_MLEADER,
     UCAD_ENT_WIPEOUT,
-    UCAD_ENT_TOLERANCE
+    UCAD_ENT_TOLERANCE,
+    UCAD_ENT_DIM
 };
 
 enum {
@@ -947,7 +994,7 @@ typedef struct UcadEntity {
     double x, y, x2, y2;
     double z, z2;
     double nx, ny, nz;
-    double u0, u1, u2, u3, u4;
+    double u0, u1, u2, u3, u4, u5;
     int extra0, extra1;
     int align_h, align_v;
     int vert0;
@@ -1056,6 +1103,13 @@ struct UcadDrawing {
     int line_ltype;
     int line_weight;
     double line_ltscale;
+    /* Next dimension. Height, arrow, and extension offset are not header variables.
+       dimlayer is $DIMLAYER. "." uses the current layer. A name places each new
+       dimension on that layer and leaves dimensions already drawn where they are. */
+    double dim_height;
+    double dim_arrow;
+    double dim_exo;
+    char dimlayer[256];
     int sel_seq; /* Next line pick order. Not written. */
     int modified; /* Differs from the last successful save or load. */
     int untitled; /* "Drawing N" while name is empty. 0 is shown as Drawing 1. */
@@ -1098,6 +1152,34 @@ int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1,
 int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
 int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
 int ucad_drawing_add_circle(UcadDrawing *drawing, double x, double y, double radius);
+/* Picture of one linear dimension. ext0 and ext1 are the extension lines. dim is the dimension line.
+   Each arrow is tip, left barb, right barb. text is the measured value or the override. */
+typedef struct UcadDimGeom {
+    double measure;
+    double ext0[4];
+    double ext1[4];
+    double dim[4];
+    double arrow0[6];
+    double arrow1[6];
+    double text_x, text_y, text_h;
+    char text[64];
+} UcadDimGeom;
+/* 1 when the dimension was added. 0 when a value is not finite or memory ran out.
+   text_override NULL or empty stores the measured length. Text height, arrow size, and
+   the extension offset are copied from the drawing and do not follow later changes.
+   A dimension layer other than "." places the new dimension on that layer. */
+int ucad_drawing_add_dim_linear(UcadDrawing *drawing, double x1, double y1, double x2, double y2, double qx,
+                                double qy, double angle_deg, const char *text_override);
+/* Dimension-line angle in degrees. lock -1 follows the cursor, 0 is horizontal, 1 is vertical,
+   and 2 uses rotated. An equal cursor offset prefers horizontal. */
+double ucad_dim_linear_angle(int lock, double rotated, double x1, double y1, double x2, double y2, double qx,
+                             double qy);
+/* 1 when entity is a dimension and out receives its world picture. */
+int ucad_dim_geom(const UcadDrawing *drawing, const UcadEntity *entity, UcadDimGeom *out);
+/* 1 and the endpoints of the nearest line or straight polyline edge within pad. A bulge is skipped.
+   pad 0 still hits a point on the segment. */
+int ucad_dim_segment_at(const UcadDrawing *drawing, double x, double y, double pad, double *x0, double *y0,
+                        double *x1, double *y1);
 /* 1 when the text was added. Height must be positive. mtext stores width in u2.
    style -1 uses the entity height. A newline in string is a paragraph break. */
 int ucad_drawing_add_text(UcadDrawing *drawing, double x, double y, double x2, double y2, double height,
@@ -1143,18 +1225,19 @@ int ucad_circle_world(const UcadEntity *entity, double *cx, double *cy, double *
 int ucad_arc_world(const UcadEntity *entity, double *cx, double *cy, double *radius, double *a0, double *a1);
 /* Selected model lines. Hidden and block-owned lines are not counted. */
 int ucad_selection_count(const UcadDrawing *drawing);
-/* Selected lines, polylines, circles, arcs, and text. Hidden and block-owned objects are not counted. */
+/* Selected lines, polylines, circles, arcs, text, and dimensions. Hidden and block-owned objects are not counted. */
 int ucad_selection_model_count(const UcadDrawing *drawing);
 /* The line index when exactly one line is selected, otherwise -1. */
 int ucad_selection_line(const UcadDrawing *drawing);
 void ucad_selection_clear(UcadDrawing *drawing);
 /* 1 added, 0 removed, -1 missed. Shift toggles. A miss clears only when clear_on_miss is set and Shift is up. */
 int ucad_line_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss);
-/* The same rules as a line click. A polyline edge, a circle stroke, an arc stroke, and text are targets.
+/* The same rules as a line click. A polyline edge, a circle stroke, an arc stroke, text, and a
+   dimension's extension lines, dimension line, and text are targets.
    The interior of a circle or an arc is empty paper. An arc hit stays on its sweep. Text hits its letters. */
 int ucad_entity_select_click(UcadDrawing *drawing, double x, double y, double pad, int shift, int clear_on_miss);
-/* Window keeps lines, polylines, circles, arcs, and text wholly inside. Crossing also keeps a stroke
-   that meets the box, and text whose box meets it. Shift removes. */
+/* Window keeps lines, polylines, circles, arcs, text, and dimensions wholly inside. Crossing also keeps a stroke
+   that meets the box, text whose box meets it, and a dimension whose picture meets it. Shift removes. */
 void ucad_lines_select_box(UcadDrawing *drawing, double x0, double y0, double x1, double y1, int crossing,
                            int shift);
 /* One drawn polyline segment, in order, including the closing edge. 1 is a line, 2 is a bulge arc,
@@ -1348,6 +1431,33 @@ int ucad_line_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned te
 void ucad_line_scroll(UcadShell *shell, const UcadDrawing *drawing, double dy);
 /* `lstyle` with no argument opens the card. A name sets the next stroke. */
 void ucad_lstyle_command(UcadShell *shell, UcadDrawing *drawing, const char *argument);
+/* Dimension defaults for the next dimension. Height, arrow, and extension offset
+   do not mark the drawing. $DIMLAYER does, and only when the name changes.
+   Editing highlighted dimensions marks the drawing. */
+void ucad_dim_reset(UcadDrawing *drawing);
+int ucad_dim_set_height(UcadDrawing *drawing, double height);
+int ucad_dim_set_arrow(UcadDrawing *drawing, double size);
+int ucad_dim_set_exo(UcadDrawing *drawing, double offset);
+int ucad_dim_set_layer(UcadDrawing *drawing, const char *name);
+int ucad_dim_row_count(int open_mask);
+int ucad_dim_row_kind(int open_mask, int row);
+const char *ucad_dim_row_label(int kind);
+void ucad_dim_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+int ucad_dim_menu_for(int kind);
+int ucad_dim_choice_count(const UcadDrawing *drawing, int menu);
+void ucad_dim_choice_text(const UcadDrawing *drawing, int menu, int choice, char *out, size_t out_n);
+int ucad_dim_choice_selected(const UcadDrawing *drawing, int menu);
+int ucad_dim_apply_choice(UcadDrawing *drawing, int menu, int choice);
+void ucad_dim_boxes(float scale, float card_x, UcadUnitsBoxes *out);
+void ucad_shell_show_dim(UcadShell *shell);
+/* Open the Dimensions card when the selection includes a dimension. A full column stays as it is. */
+void ucad_dim_reveal_selection(UcadShell *shell, const UcadDrawing *drawing);
+void ucad_dim_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);
+/* 1 when a typed field or an open dropdown consumed the key or text. */
+int ucad_dim_input(UcadShell *shell, UcadDrawing *drawing, int key, unsigned text, int is_text);
+void ucad_dim_scroll(UcadShell *shell, const UcadDrawing *drawing, double dy);
+/* `dstyle` opens the Dimensions card. */
+void ucad_dstyle_command(UcadShell *shell, UcadDrawing *drawing);
 void ucad_switch_geom(float box_x, float box_y, float box_w, float box_h, float scale, int on,
                       UcadSwitchGeom *out);
 void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, double pixels_per_unit,
@@ -1400,6 +1510,10 @@ typedef struct UcadFrame {
     int overlay_glyph;
 } UcadFrame;
 
+/* White picture of the dimension that a placement point would create. The user's drawing is left as it is. */
+void ucad_dim_preview(UcadFrame *frame, const UcadView *view, UcadViewport viewport, const UcadDrawing *drawing,
+                      double x1, double y1, double x2, double y2, double qx, double qy, int lock, double rotated,
+                      const char *text_override);
 void ucad_drawing_draw(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
                        const UcadDrawing *drawing);
 

@@ -1782,6 +1782,147 @@ static void draw_line_menu(UcadFrame *frame, const UcadPanelGeom *geom, const Uc
     stroke_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, outline);
 }
 
+static void draw_dim_card(UcadFrame *frame, const UcadCardGeom *card, const UcadShell *shell,
+                          const UcadDrawing *drawing, float scale, float view_top, float view_bot)
+{
+    if (!frame || !card || !shell) {
+        return;
+    }
+    UcadUnitsBoxes boxes;
+    ucad_dim_boxes(scale, card->x, &boxes);
+    UcadColor title_color = hex(0x9CDCFF);
+    UcadColor name_color = hex(0xCCCCCC);
+    UcadColor value_color = hex(0x8A8A8A);
+    UcadColor twistie = hex(0xC5C5C5);
+    UcadColor outline = hex(0x6A6A6A);
+    float radius = 3.0f * scale;
+    if (radius < 2.0f) {
+        radius = 2.0f;
+    }
+    int count = ucad_dim_row_count(shell->dims_open);
+    for (int r = 0; r < count; r++) {
+        float ry = card->y + boxes.pad + (float)r * boxes.row_h;
+        if (ry + boxes.text_h <= view_top || ry >= view_bot) {
+            continue;
+        }
+        float right = r == 0 ? card->x + card->w - card->close_w : card->x + card->w - boxes.pad;
+        int kind = ucad_dim_row_kind(shell->dims_open, r);
+        if (r == 0) {
+            text_box_bold(frame, card->x + boxes.pad, ry, boxes.text_scale, title_color, "Dimensions", card->x + 2.0f,
+                          view_top, right, view_bot);
+            continue;
+        }
+        int section = kind == UCAD_DIM_APPEAR || kind == UCAD_DIM_LAYER;
+        float text_x = card->x + boxes.pad;
+        if (section) {
+            int bit = kind == UCAD_DIM_APPEAR ? UCAD_DIM_OPEN_APPEAR : UCAD_DIM_OPEN_LAYER;
+            if (ry >= view_top && ry + boxes.text_h <= view_bot) {
+                draw_twistie(frame, text_x, ry, boxes.text_h, twistie, (shell->dims_open & bit) != 0);
+            }
+            text_x += boxes.indent;
+            text_box(frame, text_x, ry, boxes.text_scale, name_color, ucad_dim_row_label(kind), card->x + 2.0f,
+                     view_top, right, view_bot);
+            continue;
+        }
+        text_x += boxes.indent;
+        char label[48];
+        snprintf(label, sizeof label, "%s: ", ucad_dim_row_label(kind));
+        text_box(frame, text_x, ry, boxes.text_scale, name_color, label, card->x + 2.0f, view_top, boxes.box_x,
+                 view_bot);
+        float box_y = ry + boxes.text_h - boxes.value_h - 2.0f * scale;
+        if (box_y < ry) {
+            box_y = ry;
+        }
+        int dropdown = kind == UCAD_DIM_UNITS || kind == UCAD_DIM_DIMLAYER;
+        int editing = shell->dims_edit == kind;
+        float arrow_x = boxes.box_x + boxes.box_w - 3.0f * scale - boxes.arrow;
+        stroke_round_rect(frame, boxes.box_x, box_y, boxes.box_w, boxes.box_h, radius, outline);
+        if (dropdown) {
+            float ay = box_y + (boxes.box_h - boxes.arrow) * 0.5f;
+            draw_twistie(frame, arrow_x, ay, boxes.arrow, twistie, 1);
+        }
+        char value[96];
+        value[0] = 0;
+        float caret_x = 0.0f;
+        int show_caret = 0;
+        if (editing) {
+            snprintf(value, sizeof value, "%s", shell->dims_text);
+            int caret = shell->dims_caret;
+            if (caret < 0) {
+                caret = 0;
+            }
+            if (caret > shell->dims_len) {
+                caret = shell->dims_len;
+            }
+            char prefix[32];
+            int n = caret;
+            if (n > (int)sizeof prefix - 1) {
+                n = (int)sizeof prefix - 1;
+            }
+            memcpy(prefix, shell->dims_text, (size_t)n);
+            prefix[n] = 0;
+            caret_x = boxes.box_x + 4.0f * scale + ucad_text_width(prefix, boxes.value_scale);
+            show_caret = 1;
+        } else {
+            ucad_dim_value_text(drawing, kind, value, sizeof value);
+        }
+        float text_left = boxes.box_x + 4.0f * scale;
+        float value_right = dropdown ? arrow_x - 2.0f * scale : boxes.box_x + boxes.box_w - 4.0f * scale;
+        float value_y = ry + boxes.text_h - boxes.value_h;
+        text_box(frame, text_left, value_y, boxes.value_scale, value_color, value, boxes.box_x + 2.0f, view_top,
+                 value_right, view_bot);
+        if (show_caret && caret_x >= boxes.box_x && caret_x <= value_right) {
+            ui_line(frame, caret_x, box_y + 2.0f * scale, caret_x, box_y + boxes.box_h - 2.0f * scale, name_color);
+        }
+    }
+}
+
+static void draw_dim_menu(UcadFrame *frame, const UcadPanelGeom *geom, const UcadShell *shell,
+                          const UcadDrawing *drawing, float scale)
+{
+    if (!frame || !geom || !geom->units_menu || !shell || !shell->dims_menu) {
+        return;
+    }
+    float radius = 4.0f * scale;
+    if (radius < 2.0f) {
+        radius = 2.0f;
+    }
+    UcadColor veil = hex(0x1E1E1E);
+    veil.a = dropdown_alpha(shell);
+    UcadColor outline = hex(0x6A6A6A);
+    UcadColor text_fg = hex(0xCCCCCC);
+    UcadColor accent = hex(0x007ACC);
+    fill_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, veil);
+    int selected = ucad_dim_choice_selected(drawing, shell->dims_menu);
+    float text_scale = 2.0f * scale;
+    if (text_scale < 1.0f) {
+        text_scale = 1.0f;
+    }
+    float text_h = 8.0f * text_scale;
+    for (int i = 0; i < geom->menu_rows; i++) {
+        int choice = geom->menu_first + i;
+        float ry = geom->menu_list_y + (float)i * geom->menu_row_h;
+        if (choice == selected) {
+            float inset = 3.0f * scale;
+            float x0 = geom->menu_x + inset;
+            float y0 = ry + 1.0f * scale;
+            float x1 = geom->menu_x + geom->menu_w - inset;
+            float y1 = ry + geom->menu_row_h - 1.0f * scale;
+            ui_line(frame, x0, y0, x1, y0, accent);
+            ui_line(frame, x1, y0, x1, y1, accent);
+            ui_line(frame, x1, y1, x0, y1, accent);
+            ui_line(frame, x0, y1, x0, y0, accent);
+        }
+        char label[96];
+        ucad_dim_choice_text(drawing, shell->dims_menu, choice, label, sizeof label);
+        float tx = geom->menu_x + 6.0f * scale;
+        float ty = ry + (geom->menu_row_h - text_h) * 0.5f;
+        text_box(frame, tx, ty, text_scale, text_fg, label, geom->menu_x + 2.0f, geom->menu_y,
+                 geom->menu_x + geom->menu_w - 4.0f * scale, geom->menu_y + geom->menu_h);
+    }
+    stroke_round_rect(frame, geom->menu_x, geom->menu_y, geom->menu_w, geom->menu_h, radius, outline);
+}
+
 static const char *settings_row_label(int kind)
 {
     if (kind == UCAD_SETTINGS_APPEAR) {
@@ -2133,6 +2274,10 @@ static void draw_panel(UcadFrame *frame, const UcadLayout *layout, const UcadShe
             draw_line_card(frame, card, shell, drawing, scale, view_top, view_bot);
             continue;
         }
+        if (card->kind == UCAD_CARD_DIM) {
+            draw_dim_card(frame, card, shell, drawing, scale, view_top, view_bot);
+            continue;
+        }
         if (card->kind != UCAD_CARD_STYLE || !shell) {
             continue;
         }
@@ -2240,7 +2385,9 @@ static void draw_dropdowns(UcadFrame *frame, const UcadLayout *layout, const Uca
         frame->overlay_glyph = frame->glyph_count;
     }
     draw_palette(frame, &geom, shell, drawing, scale);
-    if (shell && shell->line_menu) {
+    if (shell && shell->dims_menu) {
+        draw_dim_menu(frame, &geom, shell, drawing, scale);
+    } else if (shell && shell->line_menu) {
         draw_line_menu(frame, &geom, shell, drawing, scale);
     } else if (shell && shell->text_menu) {
         draw_text_menu(frame, &geom, shell, drawing, scale);
@@ -2341,6 +2488,23 @@ static void draw_selected_lines(UcadFrame *frame, const UcadView *view, UcadView
             if (ucad_text_anchor(drawing, entity, &ax, &ay)) {
                 accent_grip(frame, view, viewport, ax, ay, accent);
             }
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_DIM) {
+            UcadDimGeom geom;
+            double x0 = 0.0;
+            double y0 = 0.0;
+            double x1 = 0.0;
+            double y1 = 0.0;
+            if (!ucad_dim_geom(drawing, entity, &geom) || !ucad_line_world(entity, &x0, &y0, &x1, &y1)) {
+                continue;
+            }
+            draw_accent_line(frame, view, viewport, geom.ext0[0], geom.ext0[1], geom.ext0[2], geom.ext0[3], accent);
+            draw_accent_line(frame, view, viewport, geom.ext1[0], geom.ext1[1], geom.ext1[2], geom.ext1[3], accent);
+            draw_accent_line(frame, view, viewport, geom.dim[0], geom.dim[1], geom.dim[2], geom.dim[3], accent);
+            accent_grip(frame, view, viewport, x0, y0, accent);
+            accent_grip(frame, view, viewport, x1, y1, accent);
+            accent_grip(frame, view, viewport, geom.text_x, geom.text_y, accent);
             continue;
         }
         if (entity->kind != UCAD_ENT_POLY) {
@@ -2696,6 +2860,46 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
         }
         UcadViewport viewport = layout->viewport;
         if (second) {
+            world_segment(frame, view, viewport, from_x, from_y, aim_x, aim_y, hex(0xFFFFFF));
+        }
+        if (snap.use && (snap.marker || snap.grid)) {
+            draw_osnap_marker(frame, view, viewport, snap);
+        }
+    }
+    if (shell && drawing && cursor_inside &&
+        (shell->pick_phase == UCAD_PICK_DIM_FIRST || shell->pick_phase == UCAD_PICK_DIM_SECOND ||
+         shell->pick_phase == UCAD_PICK_DIM_PLACE || shell->pick_phase == UCAD_PICK_DIM_ANGLE ||
+         shell->pick_phase == UCAD_PICK_DIM_ANGLE2)) {
+        int phase = shell->pick_phase;
+        double from_x = shell->pick_x;
+        double from_y = shell->pick_y;
+        int second = 0;
+        if (phase == UCAD_PICK_DIM_SECOND) {
+            second = 1;
+        } else if (phase == UCAD_PICK_DIM_PLACE) {
+            from_x = shell->circle_x;
+            from_y = shell->circle_y;
+            second = 1;
+        } else if (phase == UCAD_PICK_DIM_ANGLE2) {
+            from_x = shell->dim_ax;
+            from_y = shell->dim_ay;
+            second = 1;
+        }
+        double aim_x = cursor_wx;
+        double aim_y = cursor_wy;
+        UcadSnap snap;
+        ucad_snap_resolve(drawing, shell, view->pixels_per_unit, from_x, from_y, second, cursor_wx, cursor_wy,
+                          &snap);
+        if (snap.use) {
+            aim_x = snap.x;
+            aim_y = snap.y;
+        }
+        UcadViewport viewport = layout->viewport;
+        if (phase == UCAD_PICK_DIM_PLACE) {
+            ucad_dim_preview(frame, view, viewport, drawing, shell->pick_x, shell->pick_y, shell->circle_x,
+                             shell->circle_y, aim_x, aim_y, shell->dim_lock, shell->dim_angle,
+                             shell->dim_text[0] ? shell->dim_text : NULL);
+        } else if (phase == UCAD_PICK_DIM_ANGLE2) {
             world_segment(frame, view, viewport, from_x, from_y, aim_x, aim_y, hex(0xFFFFFF));
         }
         if (snap.use && (snap.marker || snap.grid)) {

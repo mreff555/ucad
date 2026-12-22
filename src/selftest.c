@@ -353,7 +353,7 @@ static void test_shell(void)
     ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     ucad_shell_text(&shell, 'd');
     ucad_shell_completion(&shell, &view, &tune, 2.0f, NULL, ghost, sizeof ghost);
-    expect(ghost[0] == 0, "d completes to nothing");
+    expect(strcmp(ghost, "imlinear") == 0, "d completes to dimlinear");
     ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
     ucad_shell_text(&shell, 'b');
     ucad_shell_text(&shell, 'd');
@@ -10697,6 +10697,44 @@ static void test_text(void)
     ucad_drawing_free(&drawing);
 }
 
+static int dim_card_open(const UcadShell *shell)
+{
+    if (!shell) {
+        return 0;
+    }
+    for (int i = 0; i < shell->card_count; i++) {
+        if (shell->cards[i] == UCAD_CARD_DIM) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void commit_dim_field(UcadShell *shell, UcadDrawing *drawing, int part, const char *text)
+{
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    hit.part = part;
+    ucad_dim_click(shell, drawing, &hit);
+    snprintf(shell->dims_text, sizeof shell->dims_text, "%s", text ? text : "");
+    shell->dims_len = (int)strlen(shell->dims_text);
+    shell->dims_caret = shell->dims_len;
+    ucad_dim_input(shell, drawing, UCAD_KEY_RETURN, 0, 0);
+}
+
+static int dim_text_is(int lunits, int prec, double length, const char *want)
+{
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    ucad_units_set_lunits(&drawing, lunits);
+    ucad_units_set_luprec(&drawing, prec);
+    int added = ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, length, 0.0, length * 0.5, 2.0, 0.0, NULL);
+    UcadDimGeom geom;
+    int ok = added && ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, want) == 0;
+    ucad_drawing_free(&drawing);
+    return ok;
+}
+
 static int line_card_open(const UcadShell *shell)
 {
     if (!shell) {
@@ -11103,6 +11141,614 @@ static void test_line_style(void)
     ucad_shell_init(&shell);
 }
 
+static void test_dimlinear(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadViewport viewport = {0.0f, 0.0f, 400.0f, 300.0f};
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    UcadDimGeom geom;
+
+    expect(shell.dim_lock == -1, "a new shell follows the dimension cursor");
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "horizontal dimension");
+    expect(drawing.entities[0].kind == UCAD_ENT_DIM && drawing.entities[0].color == 256 &&
+               drawing.entities[0].truecolor < 0 && drawing.modified,
+           "a dimension is bylayer and marks the drawing");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom), "horizontal picture");
+    expect(near(geom.measure, 10.0) && strcmp(geom.text, "10.0000") == 0, "horizontal measures 10.0000");
+    expect(near(geom.dim[0], 0.0) && near(geom.dim[1], 2.0) && near(geom.dim[2], 10.0) && near(geom.dim[3], 2.0),
+           "the dimension line sits on y=2");
+    expect(near(geom.ext0[0], 0.0) && near(geom.ext0[1], 0.35) && near(geom.ext0[2], 0.0) && near(geom.ext0[3], 2.5),
+           "the first extension starts past the origin and overshoots the foot");
+    expect(near(geom.ext1[0], 10.0) && near(geom.ext1[1], 0.35) && near(geom.ext1[2], 10.0) && near(geom.ext1[3], 2.5),
+           "the second extension matches");
+    expect(near(geom.text_x, 5.0) && near(geom.text_y, 2.75) && near(geom.text_h, 1.0),
+           "the text sits above the dimension line");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(near(ucad_dim_linear_angle(-1, 0.0, 0.0, 0.0, 10.0, 0.0, 12.0, 0.0), 90.0),
+           "a point beside the origins is vertical");
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 12.0, 0.0, 90.0, NULL), "vertical dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 0.0) && near(geom.dim[0], 12.0) &&
+               near(geom.dim[1], 0.0) && near(geom.dim[2], 12.0) && near(geom.dim[3], 0.0),
+           "a vertical placement of a horizontal span measures 0");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(near(ucad_dim_linear_angle(-1, 0.0, 0.0, 0.0, 10.0, 10.0, 5.0, 12.0), 0.0),
+           "a point above a diagonal is horizontal");
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 10.0, 5.0, 12.0, 0.0, NULL), "diagonal dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0) && near(geom.dim[1], 12.0) &&
+               near(geom.dim[3], 12.0),
+           "a diagonal placed horizontal measures the X component");
+
+    expect(near(ucad_dim_linear_angle(0, 45.0, 0.0, 0.0, 10.0, 0.0, 12.0, 0.0), 0.0), "horizontal lock ignores the cursor");
+    expect(near(ucad_dim_linear_angle(1, 0.0, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0), 90.0), "vertical lock ignores the cursor");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 45.0, NULL), "rotated dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0 / sqrt(2.0)),
+           "a 45 degree dimension measures 10 over square root 2");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, "AB"), "override dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "AB") == 0,
+           "an override replaces the measured text");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, NULL), "coincident dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 0.0), "coincident origins measure 0");
+
+    ucad_drawing_free(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    expect(strcmp(shell.status, "Specify first extension line origin or <select object>:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_FIRST && shell.card_count == 1 && shell.cards[0] == UCAD_CARD_DIM,
+           "dimlinear asks for the first origin and opens the dimensions card");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "Specify second extension line origin:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_SECOND,
+           "the first point asks for the second");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               count_kind(&drawing, UCAD_ENT_DIM) == 0,
+           "enter at the second origin ends the command");
+
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify dimension line location or [Text/Horizontal/Vertical/Rotated]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_PLACE,
+           "two origins ask for the dimension line");
+    submit_text(&shell, &view, &tune, &drawing, "90");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.pick_phase == UCAD_PICK_DIM_PLACE,
+           "a bare number is not an angle");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(strcmp(shell.status, "Dimlinear") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               count_kind(&drawing, UCAD_ENT_DIM) == 1,
+           "a placement point creates one dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0) &&
+               near(drawing.entities[0].u2, 0.0) && strcmp(geom.text, "10.0000") == 0,
+           "the command measures the horizontal distance");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "h");
+    expect(shell.dim_lock == 0 && shell.pick_phase == UCAD_PICK_DIM_PLACE, "horizontal stays on the placement prompt");
+    submit_text(&shell, &view, &tune, &drawing, "12,0");
+    expect(strcmp(shell.status, "Dimlinear") == 0 && near(drawing.entities[0].u2, 0.0),
+           "horizontal forces a horizontal line beside the origins");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0),
+           "a forced horizontal dimension still measures X");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "v");
+    expect(shell.dim_lock == 1, "vertical is remembered");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(strcmp(shell.status, "Dimlinear") == 0 && near(drawing.entities[0].u2, 90.0),
+           "vertical forces a vertical line above the origins");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 0.0),
+           "a forced vertical dimension of a horizontal span measures 0");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "r");
+    expect(strcmp(shell.status, "Specify angle of dimension line <0>:") == 0 && shell.pick_phase == UCAD_PICK_DIM_ANGLE,
+           "rotated asks for an angle");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.dim_lock == 2 && near(shell.dim_angle, 0.0) && shell.pick_phase == UCAD_PICK_DIM_PLACE,
+           "enter at the angle is 0");
+    submit_text(&shell, &view, &tune, &drawing, "r");
+    submit_text(&shell, &view, &tune, &drawing, "1,0");
+    expect(shell.pick_phase == UCAD_PICK_DIM_ANGLE2, "a point asks for the second angle point");
+    submit_text(&shell, &view, &tune, &drawing, "1,0");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && shell.pick_phase == UCAD_PICK_DIM_ANGLE2,
+           "coincident angle points stay");
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    expect(shell.dim_lock == 2 && near(shell.dim_angle, 90.0) && shell.pick_phase == UCAD_PICK_DIM_PLACE,
+           "the two points set the dimension-line angle");
+    submit_text(&shell, &view, &tune, &drawing, "r");
+    submit_text(&shell, &view, &tune, &drawing, "45");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(strcmp(shell.status, "Dimlinear") == 0 && near(drawing.entities[0].u2, 45.0), "a typed angle is stored");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0 / sqrt(2.0)),
+           "the rotated command measures along that angle");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "t");
+    expect(strcmp(shell.status, "Enter dimension text <measured>:") == 0 && shell.pick_phase == UCAD_PICK_DIM_TEXT,
+           "text asks for the override");
+    submit_text(&shell, &view, &tune, &drawing, "A B");
+    expect(strcmp(shell.dim_text, "A B") == 0 && shell.pick_phase == UCAD_PICK_DIM_PLACE, "the override keeps its space");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "A B") == 0,
+           "the placed dimension shows the override");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "dimension object line");
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Select object to dimension:") == 0 && shell.pick_phase == UCAD_PICK_DIM_OBJECT,
+           "enter selects an object");
+    submit_text(&shell, &view, &tune, &drawing, "5,5");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_DIM_OBJECT &&
+               count_kind(&drawing, UCAD_ENT_DIM) == 0,
+           "a miss reports No object.");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    expect(shell.pick_phase == UCAD_PICK_DIM_PLACE, "a point on the line is the object");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(strcmp(shell.status, "Dimlinear") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 1, "the object dimension is placed");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[1], &geom) && near(geom.measure, 10.0) &&
+               near(drawing.entities[1].u2, 0.0),
+           "the selected line is measured horizontally");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_rect(&drawing, 0.0, 0.0, 10.0, 4.0), "dimension object rectangle");
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    submit_text(&shell, &view, &tune, &drawing, "5,2");
+    expect(strcmp(shell.status, "Dimlinear") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 1, "a straight edge can be dimensioned");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[drawing.ent_count - 1], &geom) && near(geom.measure, 10.0),
+           "the rectangle edge measures its X component");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0), "click dimension line");
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 0.0, 0);
+    expect(shell.pick_phase == UCAD_PICK_DIM_PLACE, "a click selects the line");
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(strcmp(shell.status, "Dimlinear") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 1, "a click places the dimension");
+
+    ucad_selection_clear(&drawing);
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(drawing.ent_count > 1 && drawing.entities[1].selected && drawing.entities[1].color == 256 &&
+               line_card_open(&shell),
+           "a click on the dimension opens the line card");
+    {
+        UcadLayout layout;
+        UcadFrame frame;
+        UcadJobs *jobs = ucad_jobs_create(0);
+        float sx = 0.0f;
+        float sy = 0.0f;
+        ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+        layout.viewport = viewport;
+        memset(&frame, 0, sizeof frame);
+        expect(jobs != NULL, "dimension highlight job pool");
+        if (jobs) {
+            ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test", &drawing);
+            screen_point(&view, viewport, 5.0, 2.0, &sx, &sy);
+            expect(accent_through(&frame, sx, sy) && drawing.entities[1].color == 256,
+                   "a selected dimension is drawn in accent blue");
+            ucad_frame_free(&frame);
+            ucad_jobs_destroy(jobs);
+        }
+    }
+
+    drawing.entities[1].selected = 1;
+    expect(ucad_entities_move(&drawing, 1.0, 2.0) == 1 && near(drawing.entities[1].x, 1.0) &&
+               near(drawing.entities[1].y, 2.0) && near(drawing.entities[1].x2, 11.0) &&
+               near(drawing.entities[1].y2, 2.0) && near(drawing.entities[1].u0, 6.0) && near(drawing.entities[1].u1, 4.0),
+           "move shifts both origins and the placement point");
+    expect(ucad_entities_copy(&drawing, 3.0, 1.0, NULL, NULL) == 1 && count_kind(&drawing, UCAD_ENT_DIM) == 2,
+           "copy adds a dimension");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "rotate dimension");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1 && near(drawing.entities[0].x, 0.0) &&
+               near(drawing.entities[0].y, 0.0) && near(drawing.entities[0].x2, 0.0) && near(drawing.entities[0].y2, 10.0) &&
+               near(drawing.entities[0].u0, -2.0) && near(drawing.entities[0].u1, 5.0) && near(drawing.entities[0].u2, 90.0),
+           "rotate 90 turns the origins, the placement, and the angle");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 0.0, 10.0, 2.0, 5.0, 90.0, NULL), "mirror dimension");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 1.0, 0.0, 0) == 1 && near(drawing.entities[0].y2, -10.0) &&
+               near(drawing.entities[0].u0, 2.0) && near(drawing.entities[0].u1, -5.0) &&
+               (near(drawing.entities[0].u2, 90.0) || near(drawing.entities[0].u2, 270.0)),
+           "a vertical dimension mirrored across X stays vertical");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "arrow dimension");
+    {
+        UcadFrame frame;
+        memset(&frame, 0, sizeof frame);
+        ucad_drawing_draw(&frame, &view, viewport, &drawing);
+        expect(frame.tri_count >= 2 && frame.line_count >= 3, "arrows are triangles and the lines stay hairlines");
+        ucad_frame_free(&frame);
+    }
+    shell.osnap_on = 1;
+    shell.osnap_modes = UCAD_OSNAP_END;
+    shell.osnap_override = 0;
+    expect_snap(&drawing, &shell, 0.2, 2.0, 0, 0.0, 0.0, 1, 0, 0, 0.2, 2.0, "a dimension is not an endpoint snap");
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    ucad_shell_text(&shell, 'd');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "imlinear") == 0, "d completes to dimlinear");
+    }
+    ucad_shell_text(&shell, 'i');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "mlinear") == 0, "di completes to dimlinear");
+    }
+    ucad_shell_text(&shell, 'm');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "linear") == 0, "dim completes to dimlinear");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "dimlinear") == NULL && strstr(shell.status, "dstyle") == NULL &&
+               strlen(shell.status) + 1 < sizeof shell.status,
+           "help omits dimlinear and dstyle");
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               shell.card_count == 0,
+           "dimlinear during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    submit_text(&shell, &view, &tune, &drawing, "dimlinear");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "h");
+    expect(shell.dim_lock == 0, "horizontal sets the lock");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.pick_phase == UCAD_PICK_NONE && shell.dim_lock == -1,
+           "escape clears the dimension lock");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "save dimension");
+    char error[128];
+    int unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimlinear.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "a dimension writes");
+    UcadDrawing back;
+    ucad_drawing_init(&back);
+    expect(ucad_dxf_load(&back, "/tmp/ucad-dimlinear.dxf", error, sizeof error), "a dimension reloads");
+    expect(ucad_drawing_model_count(&back) == 1 && nth_kind(&back, UCAD_ENT_INSERT, 0) && !nth_kind(&back, UCAD_ENT_DIM, 0),
+           "a saved dimension comes back as an insert");
+    double minx = 0.0;
+    double miny = 0.0;
+    double maxx = 0.0;
+    double maxy = 0.0;
+    expect(ucad_drawing_bounds(&back, &minx, &miny, &maxx, &maxy) && minx <= 0.05 && maxx >= 9.95 && miny <= 0.4 &&
+               maxy >= 2.4,
+           "the reloaded picture covers the dimension");
+    expect(strcmp(back.dimlayer, ".") == 0, "a new drawing reloads the current dimension layer");
+    remove("/tmp/ucad-dimlinear.dxf");
+    ucad_drawing_free(&back);
+    ucad_drawing_free(&drawing);
+
+    expect(dim_text_is(1, 4, 10.0, "1.0000E+01"), "scientific formats 10");
+    expect(dim_text_is(1, 4, 0.0, "0.0000E+00"), "scientific formats 0");
+    expect(dim_text_is(1, 2, 0.00125, "1.25E-03"), "scientific formats a small length");
+    expect(dim_text_is(3, 4, 10.0, "10.0000\""), "engineering formats inches");
+    expect(dim_text_is(3, 4, 15.0, "1'-3.0000\""), "engineering formats feet and inches");
+    expect(dim_text_is(3, 4, 12.0, "1'"), "engineering omits a zero inch");
+    expect(dim_text_is(3, 4, 0.0, "0\""), "engineering formats zero");
+    expect(dim_text_is(4, 4, 10.0, "10\""), "architectural formats whole inches");
+    expect(dim_text_is(4, 4, 10.5, "10 1/2\""), "architectural reduces a fraction");
+    expect(dim_text_is(4, 4, 15.0, "1'-3\""), "architectural formats feet and inches");
+    expect(dim_text_is(4, 4, 12.0, "1'"), "architectural omits a zero inch");
+    expect(dim_text_is(4, 4, 0.5, "1/2\""), "architectural formats a fraction of an inch");
+    expect(dim_text_is(4, 4, 12.5, "1'-0 1/2\""), "architectural keeps a zero inch beside a fraction");
+    expect(dim_text_is(4, 4, 0.0, "0\""), "architectural formats zero");
+    expect(dim_text_is(5, 4, 10.5, "10 1/2"), "fractional formats a mixed number");
+    expect(dim_text_is(5, 4, 0.5, "1/2"), "fractional formats a proper fraction");
+    expect(dim_text_is(5, 4, 10.0, "10"), "fractional formats a whole number");
+    expect(dim_text_is(5, 4, 0.0, "0"), "fractional formats zero");
+
+    ucad_drawing_init(&drawing);
+    ucad_units_set_lunits(&drawing, 4);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, "AB") &&
+               ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "AB") == 0,
+           "an override stays literal in architectural units");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "unit change dimension");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "10.0000") == 0,
+           "a new dimension starts in decimal");
+    ucad_units_set_lunits(&drawing, 4);
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "10\"") == 0,
+           "changing units reformats a measured dimension");
+    drawing.text_height = 3.0;
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 6.0, 10.0, 6.0, 5.0, 8.0, 0.0, NULL) &&
+               near(drawing.entities[1].u3, 1.0) && near(drawing.text_height, 3.0),
+           "text height does not size a dimension");
+    drawing.modified = 0;
+    expect(ucad_dim_set_height(&drawing, 2.0) && near(drawing.dim_height, 2.0) && near(drawing.text_height, 3.0) &&
+               near(drawing.entities[0].u3, 1.0) && near(drawing.entities[1].u3, 1.0) && !drawing.modified,
+           "the next dimension height does not restyle an old dimension");
+    expect(ucad_dim_set_arrow(&drawing, 0.4) && ucad_dim_set_exo(&drawing, 0.0) && near(drawing.entities[0].u4, 1.0) &&
+               near(drawing.entities[0].u5, 0.35) && !drawing.modified,
+           "arrow size and extension offset do not restyle an old dimension");
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 12.0, 10.0, 12.0, 5.0, 14.0, 0.0, NULL), "sized dimension");
+    expect(near(drawing.entities[2].u3, 2.0) && near(drawing.entities[2].u4, 0.4) && near(drawing.entities[2].u5, 0.0) &&
+               near(drawing.text_height, 3.0),
+           "a new dimension bakes the dimension sizes");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[2], &geom) && near(geom.ext0[1], 12.0) && near(geom.ext0[3], 15.0) &&
+               near(geom.text_h, 2.0),
+           "a zero offset starts at the origin and the overshoot follows the baked height");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_dim_set_exo(&drawing, 5.0);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL) &&
+               ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(drawing.entities[0].u5, 5.0) &&
+               near(geom.ext0[1], 1.0) && near(geom.ext0[3], 2.5),
+           "a large extension offset stops halfway to the dimension line");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    char shown[64];
+    char arrow_shown[64];
+    char exo_shown[64];
+    char units_shown[64];
+    char layer_shown[64];
+    ucad_dim_value_text(&drawing, UCAD_DIM_HEIGHT, shown, sizeof shown);
+    ucad_dim_value_text(&drawing, UCAD_DIM_ARROW, arrow_shown, sizeof arrow_shown);
+    ucad_dim_value_text(&drawing, UCAD_DIM_EXO, exo_shown, sizeof exo_shown);
+    ucad_dim_value_text(&drawing, UCAD_DIM_UNITS, units_shown, sizeof units_shown);
+    ucad_dim_value_text(&drawing, UCAD_DIM_DIMLAYER, layer_shown, sizeof layer_shown);
+    expect(near(drawing.dim_height, 1.0) && near(drawing.dim_arrow, 1.0) && near(drawing.dim_exo, 0.35) &&
+               strcmp(drawing.dimlayer, ".") == 0 && strcmp(shown, "1") == 0 && strcmp(arrow_shown, "1") == 0 &&
+               strcmp(exo_shown, "0.35") == 0 && strcmp(units_shown, "Decimal") == 0 &&
+               strcmp(layer_shown, "Current") == 0 && ucad_dim_row_count(shell.dims_open) == 8 &&
+               ucad_dim_menu_for(UCAD_DIM_UNITS) == UCAD_DIM_MENU_UNITS,
+           "a new drawing shows dimension defaults and decimal units");
+    drawing.modified = 0;
+    submit_text(&shell, &view, &tune, &drawing, "dstyle");
+    expect(strcmp(shell.status, "Dimensions") == 0 && dim_card_open(&shell) && shell.card_count == 1 &&
+               !drawing.modified,
+           "dstyle opens the dimensions card");
+    ucad_dstyle_command(&shell, NULL);
+    expect(strcmp(shell.status, "No drawing") == 0, "dstyle without a drawing reports that");
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "dstyle");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_HEIGHT, "");
+    expect(strcmp(shell.status, "Enter a number") == 0, "an empty dimension field asks for a number");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_HEIGHT, "0");
+    expect(strcmp(shell.status, "Text height must be positive") == 0 && near(drawing.dim_height, 1.0),
+           "text height must be positive");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_ARROW, "-1");
+    expect(strcmp(shell.status, "Arrow size must be positive") == 0 && near(drawing.dim_arrow, 1.0),
+           "arrow size must be positive");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_EXO, "-1");
+    expect(strcmp(shell.status, "Extension offset must be 0 or greater") == 0 && near(drawing.dim_exo, 0.35),
+           "extension offset must be 0 or greater");
+    drawing.modified = 0;
+    commit_dim_field(&shell, &drawing, UCAD_DIM_EXO, "0");
+    expect(near(drawing.dim_exo, 0.0) && !drawing.modified, "a zero extension offset is a default");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_HEIGHT, "2.5");
+    expect(near(drawing.dim_height, 2.5) && near(drawing.text_height, 1.0) && !drawing.modified,
+           "the card sets the next dimension height");
+
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL) &&
+               ucad_drawing_add_dim_linear(&drawing, 0.0, 4.0, 10.0, 4.0, 5.0, 6.0, 0.0, NULL),
+           "two dimensions for the card");
+    drawing.entities[0].u3 = 1.2;
+    drawing.entities[1].u3 = 1.8;
+    drawing.entities[0].selected = 1;
+    drawing.entities[1].selected = 1;
+    ucad_dim_value_text(&drawing, UCAD_DIM_HEIGHT, shown, sizeof shown);
+    expect(strcmp(shown, "*VARIES*") == 0, "mixed dimension heights read *VARIES*");
+    drawing.modified = 0;
+    commit_dim_field(&shell, &drawing, UCAD_DIM_HEIGHT, "3");
+    expect(near(drawing.entities[0].u3, 3.0) && near(drawing.entities[1].u3, 3.0) && near(drawing.dim_height, 2.5) &&
+               drawing.modified,
+           "editing a selection writes those dimensions");
+    drawing.entities[1].selected = 0;
+    drawing.modified = 0;
+    commit_dim_field(&shell, &drawing, UCAD_DIM_HEIGHT, "3");
+    expect(near(drawing.entities[0].u3, 3.0) && near(drawing.entities[1].u3, 3.0) && !drawing.modified,
+           "the same dimension height does not mark the drawing");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_ARROW, "0.5");
+    commit_dim_field(&shell, &drawing, UCAD_DIM_EXO, "0.1");
+    expect(near(drawing.entities[0].u4, 0.5) && near(drawing.entities[0].u5, 0.1) && near(drawing.entities[1].u4, 1.0) &&
+               near(drawing.entities[1].u5, 0.0) && near(drawing.dim_arrow, 1.0) && near(drawing.dim_exo, 0.0),
+           "a selected dimension keeps its own arrow and offset");
+
+    int dims = ucad_layer_add(&drawing);
+    expect(dims > 0 && ucad_layer_rename(&drawing, dims, "DIMS") == 1, "a dimension layer can be named");
+    drawing.modified = 0;
+    UcadPanelHit hit;
+    memset(&hit, 0, sizeof hit);
+    shell.units_menu = 1;
+    shell.hatch_menu = 1;
+    shell.text_menu = 1;
+    shell.line_menu = 1;
+    hit.part = UCAD_DIM_DIMLAYER;
+    ucad_dim_click(&shell, &drawing, &hit);
+    expect(shell.dims_menu == UCAD_DIM_MENU_LAYER && shell.units_menu == 0 && shell.hatch_menu == 0 &&
+               shell.text_menu == 0 && shell.line_menu == 0,
+           "the dimension layer list closes the other lists");
+    ucad_dim_choice_text(&drawing, UCAD_DIM_MENU_LAYER, 0, shown, sizeof shown);
+    char layer_choice[64];
+    ucad_dim_choice_text(&drawing, UCAD_DIM_MENU_LAYER, dims + 1, layer_choice, sizeof layer_choice);
+    expect(strcmp(shown, "Current") == 0 && strcmp(layer_choice, "DIMS") == 0, "the list offers Current and DIMS");
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_DIM_CHOICE;
+    hit.value = dims + 1;
+    ucad_dim_click(&shell, &drawing, &hit);
+    ucad_dim_value_text(&drawing, UCAD_DIM_DIMLAYER, shown, sizeof shown);
+    expect(strcmp(drawing.dimlayer, "DIMS") == 0 && strcmp(shown, "DIMS") == 0 && drawing.entities[0].layer == 0 &&
+               drawing.modified && shell.dims_menu == 0,
+           "dimension layer is the next dimension, not the selection");
+    int before = drawing.ent_count;
+    expect(ucad_drawing_add_dim_linear(&drawing, 20.0, 0.0, 30.0, 0.0, 25.0, 2.0, 0.0, NULL) &&
+               drawing.entities[before].layer == dims && drawing.entities[0].layer == 0,
+           "a named dimension layer receives only the new dimension");
+    ucad_layer_set_off(&drawing, dims, 1);
+    drawing.layers[dims].frozen = 1;
+    int off_at = drawing.ent_count;
+    expect(ucad_drawing_add_dim_linear(&drawing, 40.0, 0.0, 50.0, 0.0, 45.0, 2.0, 0.0, NULL) &&
+               drawing.entities[off_at].layer == dims,
+           "an off frozen dimension layer still receives the dimension");
+    ucad_layer_set_current(&drawing, dims);
+    ucad_dim_set_layer(&drawing, "Missing");
+    int miss_at = drawing.ent_count;
+    expect(ucad_drawing_add_dim_linear(&drawing, 60.0, 0.0, 70.0, 0.0, 65.0, 2.0, 0.0, NULL) &&
+               drawing.entities[miss_at].layer == dims && strcmp(drawing.dimlayer, "Missing") == 0 &&
+               ucad_dim_choice_selected(&drawing, UCAD_DIM_MENU_LAYER) < 0,
+           "a missing dimension layer keeps the name and uses the current layer");
+
+    char error2[128];
+    int unwritten2 = -1;
+    ucad_dim_set_layer(&drawing, "DIMS");
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimlayer.dxf", &unwritten2, error2, sizeof error2),
+           "dimension layer writes");
+    UcadDrawing layer_back;
+    ucad_drawing_init(&layer_back);
+    expect(ucad_dxf_load(&layer_back, "/tmp/ucad-dimlayer.dxf", error2, sizeof error2) &&
+               strcmp(layer_back.dimlayer, "DIMS") == 0,
+           "dimension layer reloads");
+    remove("/tmp/ucad-dimlayer.dxf");
+    ucad_drawing_free(&layer_back);
+
+    ucad_shell_init(&shell);
+    ucad_shell_text(&shell, 'd');
+    ucad_shell_text(&shell, 's');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "tyle") == 0, "ds completes to dstyle");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "dstyle");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               !dim_card_open(&shell),
+           "dstyle during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_shell_show_units(&shell);
+    ucad_shell_show_hatch(&shell);
+    submit_text(&shell, &view, &tune, &drawing, "dstyle");
+    expect(shell.card_count == 4 && !dim_card_open(&shell) && strcmp(shell.status, "Dimensions") == 0,
+           "a fifth card waits until the column has room");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_text(&drawing, 0.0, 8.0, 0.0, 8.0, 1.0, 0.0, 0, 0, -1, 0, 0.0, "Hi") &&
+               ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) &&
+               ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL),
+           "text, a line, and a dimension");
+    drag_world(&shell, &drawing, &view, viewport, 12.0, -1.0, -1.0, 12.0, 0);
+    expect(shell.card_count == 3 && shell.cards[0] == UCAD_CARD_TEXT && shell.cards[1] == UCAD_CARD_LINE &&
+               shell.cards[2] == UCAD_CARD_DIM,
+           "a selection opens text, then line, then dimensions");
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    drag_world(&shell, &drawing, &view, viewport, 12.0, -1.0, -1.0, 12.0, 0);
+    expect(shell.card_count == 4 && text_card_open(&shell) && line_card_open(&shell) && !dim_card_open(&shell) &&
+               shell.cards[2] == UCAD_CARD_TEXT && shell.cards[3] == UCAD_CARD_LINE,
+           "two free slots stay with text and the line card");
+
+    ucad_shell_init(&shell);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    ucad_shell_show_units(&shell);
+    drag_world(&shell, &drawing, &view, viewport, 12.0, -1.0, -1.0, 12.0, 0);
+    expect(shell.card_count == 4 && text_card_open(&shell) && !line_card_open(&shell) && !dim_card_open(&shell),
+           "the last free slot stays with text");
+
+    ucad_shell_init(&shell);
+    ucad_selection_clear(&drawing);
+    ucad_shell_show_style(&shell);
+    ucad_shell_show_layers(&shell, &drawing);
+    click_world(&shell, &drawing, &view, viewport, 5.0, 2.0, 0);
+    expect(shell.card_count == 4 && !text_card_open(&shell) && line_card_open(&shell) && dim_card_open(&shell) &&
+               shell.cards[2] == UCAD_CARD_LINE && shell.cards[3] == UCAD_CARD_DIM,
+           "a dimension opens the line card and then the dimensions card");
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_DIM_UNITS;
+    ucad_dim_click(&shell, &drawing, &hit);
+    expect(shell.dims_menu == UCAD_DIM_MENU_UNITS && ucad_dim_choice_count(&drawing, shell.dims_menu) == 5 &&
+               ucad_dim_choice_selected(&drawing, shell.dims_menu) == 1,
+           "the units row opens the length types");
+    ucad_dim_choice_text(&drawing, UCAD_DIM_MENU_UNITS, 0, shown, sizeof shown);
+    expect(strcmp(shown, "Architectural") == 0, "architectural is the first length type");
+    memset(&hit, 0, sizeof hit);
+    hit.part = UCAD_DIM_CHOICE;
+    hit.value = 0;
+    ucad_dim_click(&shell, &drawing, &hit);
+    expect(drawing.lunits == 4 && shell.dims_menu == 0 &&
+               ucad_dim_geom(&drawing, &drawing.entities[2], &geom) && strcmp(geom.text, "10\"") == 0,
+           "choosing a length type reformats the measured dimension");
+
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -11134,6 +11780,7 @@ int ucad_self_test(void)
     test_copy();
     test_mirror();
     test_rotate();
+    test_dimlinear();
     test_erase();
     test_trim();
     if (!ucad_gpu_self_test()) {

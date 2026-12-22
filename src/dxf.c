@@ -313,6 +313,7 @@ void ucad_drawing_init(UcadDrawing *drawing)
     ucad_hatch_reset(drawing);
     ucad_text_reset(drawing);
     ucad_line_reset(drawing);
+    ucad_dim_reset(drawing);
 }
 
 static int units_set_int(UcadDrawing *drawing, int *field, int value, int lo, int hi)
@@ -5950,6 +5951,11 @@ static int parse_header(DxfIn *in, UcadDrawing *drawing)
             drawing->dimtxt = num(in->value);
         } else if (same_text(name, "$DIMSCALE") && in->code == 40) {
             drawing->dimscale = num(in->value);
+        } else if (same_text(name, "$DIMLAYER") && in->code == 1) {
+            copy_str(drawing->dimlayer, sizeof drawing->dimlayer, in->value);
+            if (!drawing->dimlayer[0]) {
+                copy_str(drawing->dimlayer, sizeof drawing->dimlayer, ".");
+            }
         } else if (same_text(name, "$INSUNITS") && in->code == 70) {
             drawing->insunits = atoi(in->value);
         } else if (same_text(name, "$LUNITS") && in->code == 70) {
@@ -7294,7 +7300,7 @@ static int entity_pickable(const UcadDrawing *drawing, const UcadEntity *entity)
         return 0;
     }
     if (entity->kind != UCAD_ENT_LINE && entity->kind != UCAD_ENT_POLY && entity->kind != UCAD_ENT_CIRCLE &&
-        entity->kind != UCAD_ENT_ARC && entity->kind != UCAD_ENT_TEXT) {
+        entity->kind != UCAD_ENT_ARC && entity->kind != UCAD_ENT_TEXT && entity->kind != UCAD_ENT_DIM) {
         return 0;
     }
     return !label_skipped(drawing, entity);
@@ -7853,6 +7859,9 @@ static double dist2_bulge(double x, double y, double x0, double y0, double x1, d
 static int text_hits_point(const UcadDrawing *drawing, const UcadEntity *entity, double wx, double wy, double pad);
 static int text_in_box(const UcadDrawing *drawing, const UcadEntity *entity, double min_x, double min_y, double max_x,
                        double max_y, int crossing);
+static int dim_hits_point(const UcadDrawing *drawing, const UcadEntity *entity, double wx, double wy, double pad);
+static int dim_in_box(const UcadDrawing *drawing, const UcadEntity *entity, double min_x, double min_y, double max_x,
+                      double max_y, int crossing);
 
 static int entity_at(const UcadDrawing *drawing, double wx, double wy, double pad)
 {
@@ -7924,6 +7933,12 @@ static int entity_at(const UcadDrawing *drawing, double wx, double wy, double pa
         }
         if (entity->kind == UCAD_ENT_TEXT) {
             if (text_hits_point(drawing, entity, wx, wy, pad)) {
+                found = i;
+            }
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_DIM) {
+            if (dim_hits_point(drawing, entity, wx, wy, pad)) {
                 found = i;
             }
             continue;
@@ -8134,6 +8149,8 @@ void ucad_lines_select_box(UcadDrawing *drawing, double x0, double y0, double x1
             hit = arc_in_box(entity, min_x, min_y, max_x, max_y, crossing);
         } else if (entity->kind == UCAD_ENT_TEXT) {
             hit = text_in_box(drawing, entity, min_x, min_y, max_x, max_y, crossing);
+        } else if (entity->kind == UCAD_ENT_DIM) {
+            hit = dim_in_box(drawing, entity, min_x, min_y, max_x, max_y, crossing);
         } else {
             double ax = 0.0;
             double ay = 0.0;
@@ -10152,6 +10169,7 @@ static int move_capable(const UcadEntity *entity)
     case UCAD_ENT_RAY:
     case UCAD_ENT_TOLERANCE:
     case UCAD_ENT_MLEADER:
+    case UCAD_ENT_DIM:
         return 1;
     case UCAD_ENT_POLY:
     case UCAD_ENT_SPLINE:
@@ -10191,6 +10209,11 @@ static int move_entity(UcadDrawing *drawing, UcadEntity *entity, double dx, doub
     case UCAD_ENT_TEXT:
         move_point(&entity->x, &entity->y, ox, oy);
         move_point(&entity->x2, &entity->y2, ox, oy);
+        return 1;
+    case UCAD_ENT_DIM:
+        move_point(&entity->x, &entity->y, ox, oy);
+        move_point(&entity->x2, &entity->y2, ox, oy);
+        move_point(&entity->u0, &entity->u1, ox, oy);
         return 1;
     case UCAD_ENT_MLEADER:
         if (entity->nvert > 0 && !move_verts(drawing, entity, ox, oy)) {
@@ -10303,6 +10326,585 @@ static double readable_deg(double deg)
         deg = wrap_deg(deg + 180.0);
     }
     return deg;
+}
+
+static int length_prec(int prec)
+{
+    if (prec < 0) {
+        return 0;
+    }
+    if (prec > 8) {
+        return 8;
+    }
+    return prec;
+}
+
+static void format_fixed(char *out, size_t out_n, long long scaled, int prec)
+{
+    if (prec <= 0) {
+        snprintf(out, out_n, "%lld", scaled);
+        return;
+    }
+    long long scale = 1;
+    for (int i = 0; i < prec; i++) {
+        scale *= 10;
+    }
+    long long whole = scaled / scale;
+    long long frac = scaled % scale;
+    if (frac < 0) {
+        frac = -frac;
+    }
+    snprintf(out, out_n, "%lld.%0*lld", whole, prec, frac);
+}
+
+static int gcd_positive(int a, int b)
+{
+    if (a < 0) {
+        a = -a;
+    }
+    if (b < 0) {
+        b = -b;
+    }
+    while (b) {
+        int t = a % b;
+        a = b;
+        b = t;
+    }
+    return a > 0 ? a : 1;
+}
+
+/* Architectural and engineering treat one drawing unit as one inch.
+   Zero feet and a precisely zero inch are left off. A blank result becomes 0". */
+static void format_feet_decimal(int prec, double inches, char *out, size_t out_n)
+{
+    prec = length_prec(prec);
+    double mag = fabs(inches);
+    double scale = 1.0;
+    for (int i = 0; i < prec; i++) {
+        scale *= 10.0;
+    }
+    double scaled_d = floor(mag * scale + 0.5);
+    if (!(scaled_d < 9.0e15)) {
+        snprintf(out, out_n, "%.*f\"", prec, mag);
+        return;
+    }
+    long long scaled = (long long)scaled_d;
+    long long per_foot = 12;
+    for (int i = 0; i < prec; i++) {
+        per_foot *= 10;
+    }
+    long long feet = scaled / per_foot;
+    long long inch_s = scaled % per_foot;
+    if (feet == 0 && inch_s == 0) {
+        snprintf(out, out_n, "0\"");
+        return;
+    }
+    if (feet == 0) {
+        char inches_text[40];
+        format_fixed(inches_text, sizeof inches_text, inch_s, prec);
+        snprintf(out, out_n, "%s\"", inches_text);
+        return;
+    }
+    if (inch_s == 0) {
+        snprintf(out, out_n, "%lld'", feet);
+        return;
+    }
+    char inches_text[40];
+    format_fixed(inches_text, sizeof inches_text, inch_s, prec);
+    snprintf(out, out_n, "%lld'-%s\"", feet, inches_text);
+}
+
+static void format_fraction_parts(long long whole, int numer, int denom, int feet, int inch_mark, char *out,
+                                  size_t out_n)
+{
+    if (numer > 0 && denom > 0) {
+        int g = gcd_positive(numer, denom);
+        numer /= g;
+        denom /= g;
+    }
+    int zero_inches = whole == 0 && numer == 0;
+    const char *mark = inch_mark ? "\"" : "";
+    if (feet == 0 && zero_inches) {
+        snprintf(out, out_n, inch_mark ? "0\"" : "0");
+        return;
+    }
+    if (feet == 0) {
+        if (numer == 0) {
+            snprintf(out, out_n, "%lld%s", whole, mark);
+        } else if (whole == 0) {
+            snprintf(out, out_n, "%d/%d%s", numer, denom, mark);
+        } else {
+            snprintf(out, out_n, "%lld %d/%d%s", whole, numer, denom, mark);
+        }
+        return;
+    }
+    if (zero_inches) {
+        snprintf(out, out_n, "%d'", feet);
+        return;
+    }
+    if (numer == 0) {
+        snprintf(out, out_n, "%d'-%lld\"", feet, whole);
+    } else if (whole == 0) {
+        snprintf(out, out_n, "%d'-0 %d/%d\"", feet, numer, denom);
+    } else {
+        snprintf(out, out_n, "%d'-%lld %d/%d\"", feet, whole, numer, denom);
+    }
+}
+
+static void format_architectural(int prec, double inches, char *out, size_t out_n)
+{
+    prec = length_prec(prec);
+    int den = prec <= 0 ? 1 : (1 << prec);
+    double mag = fabs(inches);
+    double quanta_d = floor(mag * (double)den + 0.5);
+    if (!(quanta_d < 9.0e15)) {
+        snprintf(out, out_n, "%.0f\"", mag);
+        return;
+    }
+    long long quanta = (long long)quanta_d;
+    long long per_foot = 12LL * (long long)den;
+    long long feet = quanta / per_foot;
+    long long inch_q = quanta % per_foot;
+    long long whole = inch_q / den;
+    int numer = (int)(inch_q % den);
+    if (feet > 2147483647LL) {
+        snprintf(out, out_n, "%.0f\"", mag);
+        return;
+    }
+    format_fraction_parts(whole, numer, den, (int)feet, 1, out, out_n);
+}
+
+static void format_fractional(int prec, double value, char *out, size_t out_n)
+{
+    prec = length_prec(prec);
+    int den = prec <= 0 ? 1 : (1 << prec);
+    double mag = fabs(value);
+    double quanta_d = floor(mag * (double)den + 0.5);
+    if (!(quanta_d < 9.0e15)) {
+        snprintf(out, out_n, "%.0f", mag);
+        return;
+    }
+    long long quanta = (long long)quanta_d;
+    long long whole = quanta / den;
+    int numer = (int)(quanta % den);
+    format_fraction_parts(whole, numer, den, 0, 0, out, out_n);
+}
+
+static void format_length(int lunits, int prec, double value, char *out, size_t out_n)
+{
+    prec = length_prec(prec);
+    if (!isfinite(value)) {
+        snprintf(out, out_n, "%s", "0");
+        return;
+    }
+    if (lunits == 1) {
+        snprintf(out, out_n, "%.*E", prec, value);
+        return;
+    }
+    if (lunits == 3) {
+        format_feet_decimal(prec, value, out, out_n);
+        return;
+    }
+    if (lunits == 4) {
+        format_architectural(prec, value, out, out_n);
+        return;
+    }
+    if (lunits == 5) {
+        format_fractional(prec, value, out, out_n);
+        return;
+    }
+    snprintf(out, out_n, "%.*f", prec, value);
+}
+
+static void dim_format(const UcadDrawing *drawing, const UcadEntity *entity, double measure, char *out, size_t out_n)
+{
+    if (!out || out_n == 0) {
+        return;
+    }
+    const char *over = entity ? entity_string(drawing, entity->text0) : "";
+    if (over[0]) {
+        snprintf(out, out_n, "%s", over);
+        return;
+    }
+    int lunits = 2;
+    int prec = 4;
+    if (drawing) {
+        if (drawing->lunits >= 1 && drawing->lunits <= 5) {
+            lunits = drawing->lunits;
+        }
+        if (drawing->luprec >= 0 && drawing->luprec <= 8) {
+            prec = drawing->luprec;
+        }
+    }
+    format_length(lunits, prec, measure, out, out_n);
+}
+
+static void dim_arrow(double tip_x, double tip_y, double dir_x, double dir_y, double length, double *out)
+{
+    double half = 0.18 * length;
+    double px = -dir_y;
+    double py = dir_x;
+    double bx = tip_x + dir_x * length;
+    double by = tip_y + dir_y * length;
+    out[0] = tip_x;
+    out[1] = tip_y;
+    out[2] = bx + px * half;
+    out[3] = by + py * half;
+    out[4] = bx - px * half;
+    out[5] = by - py * half;
+}
+
+static void dim_extension(double px, double py, double fx, double fy, double nx, double ny, double off, double gap,
+                          double height, double *out)
+{
+    double sign = off < 0.0 ? -1.0 : 1.0;
+    double inset = gap;
+    if (!isfinite(inset) || inset < 0.0) {
+        inset = 0.35 * height;
+    }
+    double half = fabs(off) * 0.5;
+    if (inset > half) {
+        inset = half;
+    }
+    out[0] = px + nx * sign * inset;
+    out[1] = py + ny * sign * inset;
+    out[2] = fx + nx * sign * (0.5 * height);
+    out[3] = fy + ny * sign * (0.5 * height);
+}
+
+double ucad_dim_linear_angle(int lock, double rotated, double x1, double y1, double x2, double y2, double qx,
+                             double qy)
+{
+    if (lock == 0) {
+        return 0.0;
+    }
+    if (lock == 1) {
+        return 90.0;
+    }
+    if (lock == 2) {
+        return rotated;
+    }
+    double mx = (x1 + x2) * 0.5;
+    double my = (y1 + y2) * 0.5;
+    if (fabs(qx - mx) > fabs(qy - my)) {
+        return 90.0;
+    }
+    return 0.0;
+}
+
+int ucad_dim_geom(const UcadDrawing *drawing, const UcadEntity *entity, UcadDimGeom *out)
+{
+    if (!entity || entity->kind != UCAD_ENT_DIM || !out) {
+        return 0;
+    }
+    memset(out, 0, sizeof *out);
+    double p1x = 0.0;
+    double p1y = 0.0;
+    double p2x = 0.0;
+    double p2y = 0.0;
+    double qx = 0.0;
+    double qy = 0.0;
+    world_xy(entity, entity->x, entity->y, entity->z, &p1x, &p1y);
+    world_xy(entity, entity->x2, entity->y2, entity->z2, &p2x, &p2y);
+    world_xy(entity, entity->u0, entity->u1, entity->z, &qx, &qy);
+    if (!isfinite(p1x) || !isfinite(p1y) || !isfinite(p2x) || !isfinite(p2y) || !isfinite(qx) || !isfinite(qy)) {
+        return 0;
+    }
+    double rad = entity->u2 * (k_pi / 180.0);
+    double ox = 0.0;
+    double oy = 0.0;
+    double tx = 0.0;
+    double ty = 0.0;
+    world_xy(entity, 0.0, 0.0, entity->z, &ox, &oy);
+    world_xy(entity, cos(rad), sin(rad), entity->z, &tx, &ty);
+    double dx = tx - ox;
+    double dy = ty - oy;
+    double dlen = hypot(dx, dy);
+    if (!(dlen > 1.0e-18)) {
+        dx = 1.0;
+        dy = 0.0;
+    } else {
+        dx /= dlen;
+        dy /= dlen;
+    }
+    double nx = -dy;
+    double ny = dx;
+    double nq = qx * nx + qy * ny;
+    double n1 = p1x * nx + p1y * ny;
+    double n2 = p2x * nx + p2y * ny;
+    double f1x = p1x + nx * (nq - n1);
+    double f1y = p1y + ny * (nq - n1);
+    double f2x = p2x + nx * (nq - n2);
+    double f2y = p2y + ny * (nq - n2);
+    out->measure = fabs((p2x - p1x) * dx + (p2y - p1y) * dy);
+    double height = entity->u3 > 0.0 && isfinite(entity->u3) ? entity->u3 : 1.0;
+    double arrow = entity->u4 > 0.0 && isfinite(entity->u4) ? entity->u4 : height;
+    double gap = entity->u5;
+    if (!isfinite(gap) || gap < 0.0) {
+        gap = 0.35 * height;
+    }
+    dim_extension(p1x, p1y, f1x, f1y, nx, ny, nq - n1, gap, height, out->ext0);
+    dim_extension(p2x, p2y, f2x, f2y, nx, ny, nq - n2, gap, height, out->ext1);
+    out->dim[0] = f1x;
+    out->dim[1] = f1y;
+    out->dim[2] = f2x;
+    out->dim[3] = f2y;
+    double ux = f2x - f1x;
+    double uy = f2y - f1y;
+    double span = hypot(ux, uy);
+    if (span > 1.0e-12) {
+        ux /= span;
+        uy /= span;
+    } else {
+        ux = dx;
+        uy = dy;
+    }
+    double sense = span < 2.5 * arrow ? -1.0 : 1.0;
+    dim_arrow(f1x, f1y, sense * ux, sense * uy, arrow, out->arrow0);
+    dim_arrow(f2x, f2y, -sense * ux, -sense * uy, arrow, out->arrow1);
+    double side = (nq - (n1 + n2) * 0.5) >= 0.0 ? 1.0 : -1.0;
+    double lift = height * 0.75;
+    out->text_x = (f1x + f2x) * 0.5 + nx * side * lift;
+    out->text_y = (f1y + f2y) * 0.5 + ny * side * lift;
+    out->text_h = height;
+    dim_format(drawing, entity, out->measure, out->text, sizeof out->text);
+    return 1;
+}
+
+int ucad_drawing_add_dim_linear(UcadDrawing *drawing, double x1, double y1, double x2, double y2, double qx,
+                                double qy, double angle_deg, const char *text_override)
+{
+    if (!drawing || !isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) || !isfinite(qx) ||
+        !isfinite(qy) || !isfinite(angle_deg)) {
+        return 0;
+    }
+    UcadEntity *entity = new_model_entity(drawing);
+    if (!entity) {
+        return 0;
+    }
+    int at = -1;
+    if (text_override && text_override[0]) {
+        at = intern_text(drawing, text_override);
+        if (at < 0) {
+            drawing->ent_count--;
+            return 0;
+        }
+    }
+    double height = 1.0;
+    if (isfinite(drawing->dim_height) && drawing->dim_height > 0.0) {
+        height = drawing->dim_height;
+    }
+    double arrow = height;
+    if (isfinite(drawing->dim_arrow) && drawing->dim_arrow > 0.0) {
+        arrow = drawing->dim_arrow;
+    }
+    double gap = 0.35;
+    if (isfinite(drawing->dim_exo) && drawing->dim_exo >= 0.0) {
+        gap = drawing->dim_exo;
+    }
+    entity->kind = UCAD_ENT_DIM;
+    entity->x = x1;
+    entity->y = y1;
+    entity->x2 = x2;
+    entity->y2 = y2;
+    entity->u0 = qx;
+    entity->u1 = qy;
+    entity->u2 = wrap_deg(angle_deg);
+    entity->u3 = height;
+    entity->u4 = arrow;
+    entity->u5 = gap;
+    entity->text0 = at;
+    stamp_line_style(drawing, entity);
+    if (drawing->dimlayer[0] && !(drawing->dimlayer[0] == '.' && drawing->dimlayer[1] == 0)) {
+        int layer = find_layer(drawing, drawing->dimlayer);
+        if (layer >= 0) {
+            entity->layer = layer;
+        }
+    }
+    drawing->modified = 1;
+    return 1;
+}
+
+static int dim_text_hit(const UcadDimGeom *geom, double wx, double wy, double pad)
+{
+    double width = (double)ucad_text_width(geom->text, 1.0f) * geom->text_h / 8.0;
+    if (!(width > 0.0)) {
+        width = geom->text[0] ? 0.6 * geom->text_h * (double)strlen(geom->text) : 0.0;
+    }
+    double left = geom->text_x - 0.5 * width;
+    double bottom = geom->text_y - 0.5 * geom->text_h;
+    return wx >= left - pad && wx <= left + width + pad && wy >= bottom - pad && wy <= bottom + geom->text_h + pad;
+}
+
+static int dim_hits_point(const UcadDrawing *drawing, const UcadEntity *entity, double wx, double wy, double pad)
+{
+    UcadDimGeom geom;
+    if (!ucad_dim_geom(drawing, entity, &geom)) {
+        return 0;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    double pad2 = pad * pad;
+    if (dist2_segment(wx, wy, geom.ext0[0], geom.ext0[1], geom.ext0[2], geom.ext0[3]) <= pad2 ||
+        dist2_segment(wx, wy, geom.ext1[0], geom.ext1[1], geom.ext1[2], geom.ext1[3]) <= pad2 ||
+        dist2_segment(wx, wy, geom.dim[0], geom.dim[1], geom.dim[2], geom.dim[3]) <= pad2) {
+        return 1;
+    }
+    return dim_text_hit(&geom, wx, wy, pad);
+}
+
+static int dim_in_box(const UcadDrawing *drawing, const UcadEntity *entity, double min_x, double min_y, double max_x,
+                      double max_y, int crossing)
+{
+    UcadDimGeom geom;
+    if (!ucad_dim_geom(drawing, entity, &geom)) {
+        return 0;
+    }
+    double x1 = 0.0;
+    double y1 = 0.0;
+    double x2 = 0.0;
+    double y2 = 0.0;
+    world_xy(entity, entity->x, entity->y, entity->z, &x1, &y1);
+    world_xy(entity, entity->x2, entity->y2, entity->z2, &x2, &y2);
+    if (!crossing) {
+        return point_in_box(x1, y1, min_x, min_y, max_x, max_y) &&
+               point_in_box(x2, y2, min_x, min_y, max_x, max_y) &&
+               point_in_box(geom.dim[0], geom.dim[1], min_x, min_y, max_x, max_y) &&
+               point_in_box(geom.dim[2], geom.dim[3], min_x, min_y, max_x, max_y) &&
+               point_in_box(geom.text_x, geom.text_y, min_x, min_y, max_x, max_y);
+    }
+    if (point_in_box(geom.text_x, geom.text_y, min_x, min_y, max_x, max_y)) {
+        return 1;
+    }
+    if (segment_hits_box(geom.ext0[0], geom.ext0[1], geom.ext0[2], geom.ext0[3], min_x, min_y, max_x, max_y) ||
+        segment_hits_box(geom.ext1[0], geom.ext1[1], geom.ext1[2], geom.ext1[3], min_x, min_y, max_x, max_y) ||
+        segment_hits_box(geom.dim[0], geom.dim[1], geom.dim[2], geom.dim[3], min_x, min_y, max_x, max_y)) {
+        return 1;
+    }
+    return 0;
+}
+
+int ucad_dim_segment_at(const UcadDrawing *drawing, double x, double y, double pad, double *x0, double *y0,
+                        double *x1, double *y1)
+{
+    if (!drawing || !isfinite(x) || !isfinite(y)) {
+        return 0;
+    }
+    if (!isfinite(pad) || pad < 0.0) {
+        pad = 0.0;
+    }
+    double pad2 = pad * pad;
+    int found = 0;
+    double best = 0.0;
+    double bx0 = 0.0;
+    double by0 = 0.0;
+    double bx1 = 0.0;
+    double by1 = 0.0;
+    for (int i = 0; i < drawing->ent_count; i++) {
+        const UcadEntity *entity = &drawing->entities[i];
+        if (!entity_pickable(drawing, entity)) {
+            continue;
+        }
+        if (entity->kind == UCAD_ENT_LINE) {
+            double ax = 0.0;
+            double ay = 0.0;
+            double bx = 0.0;
+            double by = 0.0;
+            if (!line_world(entity, &ax, &ay, &bx, &by)) {
+                continue;
+            }
+            double dist2 = dist2_segment(x, y, ax, ay, bx, by);
+            if (dist2 <= pad2 && (!found || dist2 <= best)) {
+                found = 1;
+                best = dist2;
+                bx0 = ax;
+                by0 = ay;
+                bx1 = bx;
+                by1 = by;
+            }
+            continue;
+        }
+        if (entity->kind != UCAD_ENT_POLY) {
+            continue;
+        }
+        int which = 0;
+        int arc = 0;
+        double ax = 0.0;
+        double ay = 0.0;
+        double bx = 0.0;
+        double by = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double a1 = 0.0;
+        while (poly_segment_at(drawing, entity, which, &arc, &ax, &ay, &bx, &by, &cx, &cy, &radius, &a0, &a1)) {
+            which++;
+            if (arc) {
+                continue;
+            }
+            double dist2 = dist2_segment(x, y, ax, ay, bx, by);
+            if (dist2 <= pad2 && (!found || dist2 <= best)) {
+                found = 1;
+                best = dist2;
+                bx0 = ax;
+                by0 = ay;
+                bx1 = bx;
+                by1 = by;
+            }
+        }
+    }
+    if (!found) {
+        return 0;
+    }
+    if (x0) {
+        *x0 = bx0;
+    }
+    if (y0) {
+        *y0 = by0;
+    }
+    if (x1) {
+        *x1 = bx1;
+    }
+    if (y1) {
+        *y1 = by1;
+    }
+    return 1;
+}
+
+void ucad_dim_preview(UcadFrame *frame, const UcadView *view, UcadViewport viewport, const UcadDrawing *drawing,
+                      double x1, double y1, double x2, double y2, double qx, double qy, int lock, double rotated,
+                      const char *text_override)
+{
+    if (!frame || !view) {
+        return;
+    }
+    double angle = ucad_dim_linear_angle(lock, rotated, x1, y1, x2, y2, qx, qy);
+    UcadDrawing temp;
+    ucad_drawing_init(&temp);
+    if (drawing) {
+        temp.lunits = drawing->lunits;
+        temp.luprec = drawing->luprec;
+        if (isfinite(drawing->dim_height)) {
+            temp.dim_height = drawing->dim_height;
+        }
+        if (isfinite(drawing->dim_arrow)) {
+            temp.dim_arrow = drawing->dim_arrow;
+        }
+        if (isfinite(drawing->dim_exo)) {
+            temp.dim_exo = drawing->dim_exo;
+        }
+    }
+    if (!ucad_drawing_add_dim_linear(&temp, x1, y1, x2, y2, qx, qy, angle, text_override)) {
+        ucad_drawing_free(&temp);
+        return;
+    }
+    if (temp.ent_count > 0) {
+        temp.entities[temp.ent_count - 1].truecolor = 0xFFFFFF;
+    }
+    ucad_drawing_draw(frame, view, viewport, &temp);
+    ucad_drawing_free(&temp);
 }
 
 static int reflect_dir(const UcadEntity *entity, double x, double y, double ax, double ay, double bx, double by,
@@ -10645,6 +11247,29 @@ static int mirror_entity(UcadDrawing *drawing, UcadEntity *entity, double ax, do
         entity->u1 = readable_deg(rot);
         return 1;
     }
+    case UCAD_ENT_DIM: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        double qx = 0.0;
+        double qy = 0.0;
+        double rot = 0.0;
+        if (!reflect_stored(entity, entity->x, entity->y, entity->z, ax, ay, bx, by, &x, &y) ||
+            !reflect_stored(entity, entity->x2, entity->y2, entity->z2, ax, ay, bx, by, &x2, &y2) ||
+            !reflect_stored(entity, entity->u0, entity->u1, entity->z, ax, ay, bx, by, &qx, &qy) ||
+            !reflect_degrees(entity, entity->u2, ax, ay, bx, by, &rot)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        entity->u0 = qx;
+        entity->u1 = qy;
+        entity->u2 = wrap_deg(rot);
+        return 1;
+    }
     case UCAD_ENT_POLY:
     case UCAD_ENT_SPLINE:
     case UCAD_ENT_SOLID:
@@ -10962,6 +11587,29 @@ static int rotate_entity(UcadDrawing *drawing, UcadEntity *entity, double bx, do
         entity->x2 = x2;
         entity->y2 = y2;
         entity->u1 = wrap_deg(rot);
+        return 1;
+    }
+    case UCAD_ENT_DIM: {
+        double x = 0.0;
+        double y = 0.0;
+        double x2 = 0.0;
+        double y2 = 0.0;
+        double qx = 0.0;
+        double qy = 0.0;
+        double rot = 0.0;
+        if (!rotate_stored(entity, entity->x, entity->y, entity->z, bx, by, c, s, &x, &y) ||
+            !rotate_stored(entity, entity->x2, entity->y2, entity->z2, bx, by, c, s, &x2, &y2) ||
+            !rotate_stored(entity, entity->u0, entity->u1, entity->z, bx, by, c, s, &qx, &qy) ||
+            !rotate_degrees(entity, entity->u2, c, s, &rot)) {
+            return 0;
+        }
+        entity->x = x;
+        entity->y = y;
+        entity->x2 = x2;
+        entity->y2 = y2;
+        entity->u0 = qx;
+        entity->u1 = qy;
+        entity->u2 = wrap_deg(rot);
         return 1;
     }
     case UCAD_ENT_XLINE:
@@ -12272,13 +12920,11 @@ static void emit_mtext(Walk *walk, const UcadEntity *entity, UcadColor color)
     }
 }
 
-static void emit_text(Walk *walk, const UcadEntity *entity, UcadColor color)
+static void emit_text_run(Walk *walk, const UcadEntity *entity, const char *text, UcadColor color)
 {
-    if ((entity->flags & UCAD_TEXT_MTEXT) != 0) {
-        emit_mtext(walk, entity, color);
-        return;
+    if (!text) {
+        text = "";
     }
-    const char *text = entity_string(walk->drawing, entity->text0);
     const UcadStyle *style = NULL;
     if (walk->drawing && entity->style >= 0 && entity->style < walk->drawing->style_count) {
         style = &walk->drawing->styles[entity->style];
@@ -12399,6 +13045,15 @@ static void emit_text(Walk *walk, const UcadEntity *entity, UcadColor color)
     }
     ucad_frame_text_rotated(walk->frame, (float)sx, (float)(sy - pixel_h), (float)(pixel_h / 8.0),
                             (float)angle, (float)x_factor, (float)shear, color, text);
+}
+
+static void emit_text(Walk *walk, const UcadEntity *entity, UcadColor color)
+{
+    if ((entity->flags & UCAD_TEXT_MTEXT) != 0) {
+        emit_mtext(walk, entity, color);
+        return;
+    }
+    emit_text_run(walk, entity, entity_string(walk->drawing, entity->text0), color);
 }
 
 /* Corners match the boxes emit_text and emit_mtext note, measured in the text plane. */
@@ -14333,6 +14988,35 @@ static void emit_line_label(Walk *walk, const UcadEntity *entity, UcadColor colo
     emit_text(walk, &text, color);
 }
 
+static void emit_dim(Walk *walk, const UcadEntity *entity, UcadColor color)
+{
+    UcadDimGeom geom;
+    if (!ucad_dim_geom(walk->drawing, entity, &geom)) {
+        return;
+    }
+    stroke(walk, geom.ext0[0], geom.ext0[1], geom.ext0[2], geom.ext0[3], color);
+    stroke(walk, geom.ext1[0], geom.ext1[1], geom.ext1[2], geom.ext1[3], color);
+    stroke(walk, geom.dim[0], geom.dim[1], geom.dim[2], geom.dim[3], color);
+    paint_world_tri(walk, geom.arrow0[0], geom.arrow0[1], geom.arrow0[2], geom.arrow0[3], geom.arrow0[4],
+                    geom.arrow0[5], color);
+    paint_world_tri(walk, geom.arrow1[0], geom.arrow1[1], geom.arrow1[2], geom.arrow1[3], geom.arrow1[4],
+                    geom.arrow1[5], color);
+    UcadEntity text = *entity;
+    text.kind = UCAD_ENT_TEXT;
+    text.flags = 0;
+    text.style = -1;
+    text.text0 = -1;
+    text.align_h = 1;
+    text.align_v = 2;
+    text.x = geom.text_x;
+    text.y = geom.text_y;
+    text.x2 = geom.text_x;
+    text.y2 = geom.text_y;
+    text.u0 = geom.text_h;
+    text.u1 = 0.0;
+    emit_text_run(walk, &text, geom.text, color);
+}
+
 static void emit_entity(Walk *walk, const UcadEntity *entity)
 {
     if (!entity || entity->kind == UCAD_ENT_NONE) {
@@ -14357,8 +15041,14 @@ static void emit_entity(Walk *walk, const UcadEntity *entity)
     if (entity->selected &&
         (entity->kind == UCAD_ENT_LINE || entity->kind == UCAD_ENT_POLY || entity->kind == UCAD_ENT_XLINE ||
          entity->kind == UCAD_ENT_RAY || entity->kind == UCAD_ENT_CIRCLE || entity->kind == UCAD_ENT_ARC ||
-         entity->kind == UCAD_ENT_ELLIPSE || entity->kind == UCAD_ENT_SPLINE)) {
+         entity->kind == UCAD_ENT_ELLIPSE || entity->kind == UCAD_ENT_SPLINE || entity->kind == UCAD_ENT_DIM)) {
         stroke_color = rgb_color(0x00, 0x7A, 0xCC);
+    }
+    if (entity->kind == UCAD_ENT_DIM) {
+        if (!walk->snap) {
+            emit_dim(walk, entity, stroke_color);
+        }
+        return;
     }
     if (entity->kind == UCAD_ENT_LINE) {
         double ax = 0.0;
