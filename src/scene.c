@@ -498,6 +498,228 @@ static void preview_circle(UcadFrame *frame, const UcadView *view, UcadViewport 
     world_circle(frame, view, viewport, cx, cy, radius, color);
 }
 
+static double wrap_arc(double angle)
+{
+    const double turn = 2.0 * 3.141592653589793;
+    if (!isfinite(angle)) {
+        return 0.0;
+    }
+    angle = fmod(angle, turn);
+    if (angle < 0.0) {
+        angle += turn;
+    }
+    if (!(angle < turn)) {
+        angle = 0.0;
+    }
+    return angle;
+}
+
+static void world_arc(UcadFrame *frame, const UcadView *view, UcadViewport viewport, double cx, double cy,
+                      double radius, double a0, double a1, UcadColor color)
+{
+    const double turn = 2.0 * 3.141592653589793;
+    double sweep = a1 - a0;
+    int steps = 8;
+    if (!(radius > 0.0) || !isfinite(radius) || !isfinite(cx) || !isfinite(cy) || !isfinite(a0) || !isfinite(a1)) {
+        return;
+    }
+    sweep = fmod(sweep, turn);
+    if (sweep < 0.0) {
+        sweep += turn;
+    }
+    if (!(sweep > 1.0e-6)) {
+        return;
+    }
+    steps = (int)(48.0 * sweep / turn);
+    if (steps < 8) {
+        steps = 8;
+    }
+    if (steps > 48) {
+        steps = 48;
+    }
+    double prev_x = cx + cos(a0) * radius;
+    double prev_y = cy + sin(a0) * radius;
+    for (int i = 1; i <= steps; i++) {
+        double ang = a0 + sweep * ((double)i / (double)steps);
+        double x = cx + cos(ang) * radius;
+        double y = cy + sin(ang) * radius;
+        world_segment(frame, view, viewport, prev_x, prev_y, x, y, color);
+        prev_x = x;
+        prev_y = y;
+    }
+}
+
+static void preview_arc(UcadFrame *frame, const UcadView *view, UcadViewport viewport, const UcadShell *shell,
+                        double aim_x, double aim_y, UcadColor color)
+{
+    if (!shell || shell->draw_points < 1) {
+        return;
+    }
+    if (shell->circle_kind == UCAD_ARC_3P) {
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double a0 = 0.0;
+        double amid = 0.0;
+        double a2 = 0.0;
+        double start = 0.0;
+        double end = 0.0;
+        if (shell->draw_points == 1) {
+            world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, color);
+            return;
+        }
+        if (!ucad_circle_through(shell->draw_x0, shell->draw_y0, shell->circle_x, shell->circle_y, aim_x, aim_y, &cx,
+                                 &cy, &radius)) {
+            return;
+        }
+        a0 = atan2(shell->draw_y0 - cy, shell->draw_x0 - cx);
+        amid = atan2(shell->circle_y - cy, shell->circle_x - cx);
+        a2 = atan2(aim_y - cy, aim_x - cx);
+        start = a0;
+        end = a2;
+        if (wrap_arc(amid - a0) > wrap_arc(a2 - a0)) {
+            start = a2;
+            end = a0;
+        }
+        world_arc(frame, view, viewport, cx, cy, radius, start, end, color);
+        return;
+    }
+    if (shell->circle_kind == UCAD_ARC_CSE && shell->draw_points == 1) {
+        world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, color);
+        return;
+    }
+    if (shell->circle_kind == UCAD_ARC_SCE && shell->draw_points <= 1) {
+        world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, color);
+        return;
+    }
+    {
+        double cx = shell->circle_x;
+        double cy = shell->circle_y;
+        double sx = shell->draw_x0;
+        double sy = shell->draw_y0;
+        double radius = 0.0;
+        if (shell->circle_kind == UCAD_ARC_CSE) {
+            cx = shell->draw_x0;
+            cy = shell->draw_y0;
+            sx = shell->circle_x;
+            sy = shell->circle_y;
+        }
+        radius = hypot(sx - cx, sy - cy);
+        if (!(radius > 0.0)) {
+            return;
+        }
+        world_arc(frame, view, viewport, cx, cy, radius, atan2(sy - cy, sx - cx), atan2(aim_y - cy, aim_x - cx),
+                  color);
+    }
+}
+
+/* Snap an arc dimension's placement onto the nearer end of the sweep. */
+static void clamp_radial_aim(const UcadShell *shell, double *x, double *y)
+{
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    double ang = 0.0;
+    double span = 0.0;
+    double d0 = 0.0;
+    double d1 = 0.0;
+    double use = 0.0;
+    const double turn = 2.0 * 3.141592653589793;
+    if (!shell || (shell->dim_radial != 1 && shell->dim_radial != 2) || shell->dim_lock != 1) {
+        return;
+    }
+    cx = shell->pick_x;
+    cy = shell->pick_y;
+    radius = hypot(shell->circle_x - cx, shell->circle_y - cy);
+    if (!(radius > 0.0) || !isfinite(*x) || !isfinite(*y)) {
+        return;
+    }
+    ang = atan2(*y - cy, *x - cx);
+    span = shell->dim_ay - shell->dim_ax;
+    if (!(span > 0.0) || wrap_arc(ang - shell->dim_ax) <= span + 1.0e-9) {
+        return;
+    }
+    d0 = wrap_arc(ang - shell->dim_ax);
+    if (d0 > turn * 0.5) {
+        d0 = turn - d0;
+    }
+    d1 = wrap_arc(ang - shell->dim_ay);
+    if (d1 > turn * 0.5) {
+        d1 = turn - d1;
+    }
+    use = d0 <= d1 ? shell->dim_ax : shell->dim_ay;
+    *x = cx + cos(use) * radius;
+    *y = cy + sin(use) * radius;
+}
+
+static void draw_band_label(UcadFrame *frame, const UcadView *view, UcadViewport viewport, double x0, double y0,
+                            double x1, double y1, const char *message, float ui_scale)
+{
+    if (!frame || !view || !message || !message[0]) {
+        return;
+    }
+    double sx0 = 0.0;
+    double sy0 = 0.0;
+    double sx1 = 0.0;
+    double sy1 = 0.0;
+    ucad_view_world_to_screen(view, viewport, x0, y0, &sx0, &sy0);
+    ucad_view_world_to_screen(view, viewport, x1, y1, &sx1, &sy1);
+    double dx = sx1 - sx0;
+    double dy = sy1 - sy0;
+    double span = hypot(dx, dy);
+    if (!(ui_scale > 0.0f)) {
+        ui_scale = 1.0f;
+    }
+    /* Same size as the status line. */
+    float scale = 2.0f * ui_scale;
+    float tw = ucad_text_width(message, scale);
+    float th = 8.0f * scale;
+    double gap = (double)th * 0.5 + 4.0 * (double)ui_scale;
+    double ox = 0.0;
+    double oy = -gap;
+    if (span >= 1.0) {
+        ox = dy / span * gap;
+        oy = -dx / span * gap;
+    }
+    float tx = (float)((sx0 + sx1) * 0.5 + ox) - tw * 0.5f;
+    float ty = (float)((sy0 + sy1) * 0.5 + oy) - th * 0.5f;
+    if (tx < viewport.x || ty < viewport.y || tx + tw > viewport.x + viewport.w ||
+        ty + th > viewport.y + viewport.h) {
+        tx = (float)((sx0 + sx1) * 0.5 - ox) - tw * 0.5f;
+        ty = (float)((sy0 + sy1) * 0.5 - oy) - th * 0.5f;
+    }
+    ucad_frame_text(frame, tx, ty, scale, hex(0xFFFFFF), message);
+}
+
+static void length_angle_label(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                               const UcadDrawing *drawing, double x0, double y0, double x1, double y1, int angle_only,
+                               float ui_scale)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double dist = hypot(dx, dy);
+    double deg = dist > 1e-12 ? atan2(dy, dx) * (180.0 / 3.141592653589793) : 0.0;
+    char message[160];
+    if (angle_only) {
+        ucad_format_angle(drawing, deg, message, sizeof message);
+    } else {
+        char len[64];
+        char ang[64];
+        ucad_format_length(drawing, dist, len, sizeof len);
+        ucad_format_angle(drawing, deg, ang, sizeof ang);
+        snprintf(message, sizeof message, "%s  %s", len, ang);
+    }
+    draw_band_label(frame, view, viewport, x0, y0, x1, y1, message, ui_scale);
+}
+
+static void length_label(UcadFrame *frame, const UcadView *view, UcadViewport viewport, const UcadDrawing *drawing,
+                         double x0, double y0, double x1, double y1, float ui_scale)
+{
+    char message[64];
+    ucad_format_length(drawing, hypot(x1 - x0, y1 - y0), message, sizeof message);
+    draw_band_label(frame, view, viewport, x0, y0, x1, y1, message, ui_scale);
+}
+
 static void draw_label_box(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
                            const UcadDrawing *drawing, int index)
 {
@@ -1334,8 +1556,15 @@ static void draw_palette(UcadFrame *frame, const UcadPanelGeom *geom, const Ucad
     draw_mark(frame, geom->pal_x + geom->pal_w - geom->pal_header, geom->pal_y, geom->pal_header, geom->pal_header,
               scale, mark);
     int current = 7;
-    if (drawing && shell && shell->palette_layer >= 0 && shell->palette_layer < drawing->layer_count &&
-        drawing->layers) {
+    int picked = -1;
+    if (shell && shell->palette_on == 4) {
+        picked = ucad_line_choice_selected(drawing, UCAD_LINE_MENU_COLOR);
+        current = picked >= 2 && picked <= 256 ? picked - 1 : 0;
+    } else if (shell && shell->palette_on == 5) {
+        picked = ucad_hatch_choice_selected(drawing, UCAD_HATCH_MENU_COLOR);
+        current = picked >= 1 && picked <= 255 ? picked : 0;
+    } else if (drawing && shell && shell->palette_layer >= 0 && shell->palette_layer < drawing->layer_count &&
+               drawing->layers) {
         current = drawing->layers[shell->palette_layer].color;
     }
     if (geom->pal_kind == 2 || geom->pal_kind == 3) {
@@ -1366,6 +1595,31 @@ static void draw_palette(UcadFrame *frame, const UcadPanelGeom *geom, const Ucad
         }
         stroke_round_rect(frame, geom->pal_x, geom->pal_y, geom->pal_w, geom->pal_h, radius, outline);
         return;
+    }
+    if (geom->pal_extra > 0 && geom->pal_extra_h > 0.0f) {
+        UcadColor item = hex(0xCCCCCC);
+        float top = geom->pal_grid_y - (float)geom->pal_extra * geom->pal_extra_h;
+        for (int row = 0; row < geom->pal_extra; row++) {
+            const char *label = "";
+            if (shell && shell->palette_on == 4) {
+                label = row == 0 ? "ByLayer" : "ByBlock";
+            } else if (shell && shell->palette_on == 5) {
+                label = "None";
+            }
+            float y = top + (float)row * geom->pal_extra_h;
+            text_box(frame, geom->pal_grid_x, y + 2.0f * scale, text_scale, item, label, geom->pal_grid_x, y,
+                     geom->pal_x + geom->pal_w - 8.0f * scale, y + geom->pal_extra_h);
+            if (row == picked) {
+                float x0 = geom->pal_x + 4.0f * scale;
+                float x1 = geom->pal_x + geom->pal_w - 4.0f * scale;
+                float y0 = y + 1.0f;
+                float y1 = y + geom->pal_extra_h - 1.0f;
+                ui_line(frame, x0, y0, x1, y0, accent);
+                ui_line(frame, x1, y0, x1, y1, accent);
+                ui_line(frame, x1, y1, x0, y1, accent);
+                ui_line(frame, x0, y1, x0, y0, accent);
+            }
+        }
     }
     for (int aci = 1; aci <= 255; aci++) {
         float x = 0.0f;
@@ -2792,11 +3046,11 @@ static void draw_dropdowns(UcadFrame *frame, const UcadLayout *layout, const Uca
         draw_file_menu(frame, &geom, shell, scale);
     } else if (shell && shell->dims_menu) {
         draw_dim_menu(frame, &geom, shell, drawing, scale);
-    } else if (shell && shell->line_menu) {
+    } else if (shell && shell->line_menu && shell->line_menu != UCAD_LINE_MENU_COLOR) {
         draw_line_menu(frame, &geom, shell, drawing, scale);
     } else if (shell && shell->text_menu) {
         draw_text_menu(frame, &geom, shell, drawing, scale);
-    } else if (shell && shell->hatch_menu) {
+    } else if (shell && shell->hatch_menu && shell->hatch_menu != UCAD_HATCH_MENU_COLOR) {
         draw_hatch_menu(frame, &geom, shell, drawing, scale);
     } else {
         draw_units_menu(frame, &geom, shell, drawing, scale);
@@ -3205,7 +3459,7 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
     }
     if (shell && cursor_inside &&
         (shell->draw_mode == UCAD_DRAW_LINE || shell->draw_mode == UCAD_DRAW_RECT ||
-         shell->draw_mode == UCAD_DRAW_CIRCLE)) {
+         shell->draw_mode == UCAD_DRAW_CIRCLE || shell->draw_mode == UCAD_DRAW_ARC)) {
         double aim_x = cursor_wx;
         double aim_y = cursor_wy;
         UcadSnap snap;
@@ -3216,12 +3470,32 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
             aim_y = snap.y;
         }
         UcadViewport viewport = layout->viewport;
-        if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
+        if (shell->draw_mode == UCAD_DRAW_ARC) {
+            preview_arc(frame, view, viewport, shell, aim_x, aim_y, hex(0xFFFFFF));
+        } else if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
             preview_circle(frame, view, viewport, drawing, shell, aim_x, aim_y, hex(0xFFFFFF));
+            int show_radius = shell->circle_kind == UCAD_CIRCLE_CENTER ||
+                              shell->circle_kind == UCAD_CIRCLE_DIAMETER || shell->circle_kind == UCAD_CIRCLE_2P ||
+                              (shell->circle_kind == UCAD_CIRCLE_TTR && shell->draw_points >= 2);
+            if (shell->draw_points >= 1 && show_radius) {
+                double radius = shell->circle_kind == UCAD_CIRCLE_2P
+                                    ? hypot(aim_x - shell->draw_x0, aim_y - shell->draw_y0) * 0.5
+                                    : hypot(aim_x - shell->draw_x, aim_y - shell->draw_y);
+                if (shell->circle_kind == UCAD_CIRCLE_DIAMETER) {
+                    radius *= 0.5;
+                }
+                char message[64];
+                ucad_format_length(drawing, radius, message, sizeof message);
+                double lx = shell->circle_kind == UCAD_CIRCLE_2P ? shell->draw_x0 : shell->draw_x;
+                double ly = shell->circle_kind == UCAD_CIRCLE_2P ? shell->draw_y0 : shell->draw_y;
+                draw_band_label(frame, view, viewport, lx, ly, aim_x, aim_y, message, layout->scale);
+            }
         } else if (shell->draw_points >= 1) {
             UcadColor preview = hex(0xFFFFFF);
             if (shell->draw_mode == UCAD_DRAW_LINE) {
                 world_segment(frame, view, viewport, shell->draw_x, shell->draw_y, aim_x, aim_y, preview);
+                length_angle_label(frame, view, viewport, drawing, shell->draw_x, shell->draw_y, aim_x, aim_y, 0,
+                                   layout->scale);
             } else {
                 world_segment(frame, view, viewport, shell->draw_x0, shell->draw_y0, aim_x, shell->draw_y0,
                               preview);
@@ -3229,6 +3503,9 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
                 world_segment(frame, view, viewport, aim_x, aim_y, shell->draw_x0, aim_y, preview);
                 world_segment(frame, view, viewport, shell->draw_x0, aim_y, shell->draw_x0, shell->draw_y0,
                               preview);
+                length_label(frame, view, viewport, drawing, shell->draw_x0, shell->draw_y0, aim_x, shell->draw_y0,
+                             layout->scale);
+                length_label(frame, view, viewport, drawing, aim_x, shell->draw_y0, aim_x, aim_y, layout->scale);
             }
         }
         if (snap.use && (snap.marker || snap.grid)) {
@@ -3267,6 +3544,10 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
         UcadViewport viewport = layout->viewport;
         if (second) {
             world_segment(frame, view, viewport, from_x, from_y, aim_x, aim_y, hex(0xFFFFFF));
+            int angle_only = phase == UCAD_PICK_ROTATE_ANGLE || phase == UCAD_PICK_ROTATE_REF2 ||
+                             phase == UCAD_PICK_ROTATE_NEW || phase == UCAD_PICK_ROTATE_NEW2;
+            length_angle_label(frame, view, viewport, drawing, from_x, from_y, aim_x, aim_y, angle_only,
+                               layout->scale);
         }
         if (snap.use && (snap.marker || snap.grid)) {
             draw_osnap_marker(frame, view, viewport, snap);
@@ -3275,12 +3556,17 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
     if (shell && drawing && cursor_inside &&
         (shell->pick_phase == UCAD_PICK_DIM_FIRST || shell->pick_phase == UCAD_PICK_DIM_SECOND ||
          shell->pick_phase == UCAD_PICK_DIM_PLACE || shell->pick_phase == UCAD_PICK_DIM_ANGLE ||
-         shell->pick_phase == UCAD_PICK_DIM_ANGLE2)) {
+         shell->pick_phase == UCAD_PICK_DIM_ANGLE2 || shell->pick_phase == UCAD_PICK_DIM_RADIUS_PLACE ||
+         shell->pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_VERTEX ||
+         shell->pick_phase == UCAD_PICK_DIM_ANGULAR_FIRST || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_SECOND ||
+         shell->pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE)) {
         int phase = shell->pick_phase;
         double from_x = shell->pick_x;
         double from_y = shell->pick_y;
         int second = 0;
-        if (phase == UCAD_PICK_DIM_SECOND) {
+        if (phase == UCAD_PICK_DIM_SECOND || phase == UCAD_PICK_DIM_RADIUS_PLACE ||
+            phase == UCAD_PICK_DIM_DIAMETER_PLACE || phase == UCAD_PICK_DIM_ANGULAR_FIRST ||
+            phase == UCAD_PICK_DIM_ANGULAR_PLACE) {
             second = 1;
         } else if (phase == UCAD_PICK_DIM_PLACE) {
             from_x = shell->circle_x;
@@ -3289,6 +3575,10 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
         } else if (phase == UCAD_PICK_DIM_ANGLE2) {
             from_x = shell->dim_ax;
             from_y = shell->dim_ay;
+            second = 1;
+        } else if (phase == UCAD_PICK_DIM_ANGULAR_SECOND) {
+            from_x = shell->circle_x;
+            from_y = shell->circle_y;
             second = 1;
         }
         double aim_x = cursor_wx;
@@ -3305,7 +3595,24 @@ void ucad_scene_build(UcadFrame *frame, UcadJobs *jobs, const UcadView *view,
             ucad_dim_preview(frame, view, viewport, drawing, shell->pick_x, shell->pick_y, shell->circle_x,
                              shell->circle_y, aim_x, aim_y, shell->dim_lock, shell->dim_angle,
                              shell->dim_text[0] ? shell->dim_text : NULL);
-        } else if (phase == UCAD_PICK_DIM_ANGLE2) {
+        } else if (phase == UCAD_PICK_DIM_RADIUS_PLACE || phase == UCAD_PICK_DIM_DIAMETER_PLACE) {
+            double qx = aim_x;
+            double qy = aim_y;
+            double radius = hypot(shell->circle_x - shell->pick_x, shell->circle_y - shell->pick_y);
+            clamp_radial_aim(shell, &qx, &qy);
+            if (phase == UCAD_PICK_DIM_DIAMETER_PLACE) {
+                ucad_dim_diameter_preview(frame, view, viewport, drawing, shell->pick_x, shell->pick_y, radius, qx,
+                                          qy, shell->dim_text[0] ? shell->dim_text : NULL);
+            } else {
+                ucad_dim_radius_preview(frame, view, viewport, drawing, shell->pick_x, shell->pick_y, radius, qx, qy,
+                                        shell->dim_text[0] ? shell->dim_text : NULL);
+            }
+        } else if (phase == UCAD_PICK_DIM_ANGULAR_PLACE) {
+            ucad_dim_angular_preview(frame, view, viewport, drawing, shell->pick_x, shell->pick_y, shell->circle_x,
+                                     shell->circle_y, shell->dim_ax, shell->dim_ay, aim_x, aim_y, shell->dim_lock,
+                                     shell->dim_text[0] ? shell->dim_text : NULL);
+        } else if (phase == UCAD_PICK_DIM_ANGLE2 || phase == UCAD_PICK_DIM_ANGULAR_FIRST ||
+                   phase == UCAD_PICK_DIM_ANGULAR_SECOND) {
             world_segment(frame, view, viewport, from_x, from_y, aim_x, aim_y, hex(0xFFFFFF));
         }
         if (snap.use && (snap.marker || snap.grid)) {

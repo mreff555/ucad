@@ -211,7 +211,8 @@ enum {
     UCAD_DRAW_NONE = 0,
     UCAD_DRAW_LINE = 1,
     UCAD_DRAW_RECT = 2,
-    UCAD_DRAW_CIRCLE = 3
+    UCAD_DRAW_CIRCLE = 3,
+    UCAD_DRAW_ARC = 4
 };
 
 /* Pick-first commands. 0 is idle selection. Join asks for lines. Break asks for one line, then two points.
@@ -267,7 +268,17 @@ enum {
     UCAD_PICK_DIM_PLACE = 39,
     UCAD_PICK_DIM_ANGLE = 40,
     UCAD_PICK_DIM_ANGLE2 = 41,
-    UCAD_PICK_DIM_TEXT = 42
+    UCAD_PICK_DIM_TEXT = 42,
+    UCAD_PICK_DIM_RADIUS = 43,
+    UCAD_PICK_DIM_RADIUS_PLACE = 44,
+    UCAD_PICK_DIM_DIAMETER = 45,
+    UCAD_PICK_DIM_DIAMETER_PLACE = 46,
+    UCAD_PICK_DIM_ANGULAR = 47,
+    UCAD_PICK_DIM_ANGULAR_LINE = 48,
+    UCAD_PICK_DIM_ANGULAR_VERTEX = 49,
+    UCAD_PICK_DIM_ANGULAR_FIRST = 50,
+    UCAD_PICK_DIM_ANGULAR_SECOND = 51,
+    UCAD_PICK_DIM_ANGULAR_PLACE = 52
 };
 
 enum {
@@ -276,6 +287,15 @@ enum {
     UCAD_CIRCLE_2P = 2,
     UCAD_CIRCLE_3P = 3,
     UCAD_CIRCLE_TTR = 4
+};
+
+/* ARC reuses circle_kind while draw_mode is ARC. begin_draw forces CENTER, so these
+   values stay clear of the circle kinds and are set after that. */
+enum {
+    UCAD_ARC_3P = 10,
+    UCAD_ARC_SCE = 11,
+    UCAD_ARC_CSE = 12,
+    UCAD_ARC_SCA = 13
 };
 
 enum {
@@ -305,13 +325,14 @@ typedef struct UcadShell {
     int command_len;
     int caret;
     char status[320];
-    /* Active LINE, RECT, or CIRCLE. Segments already accepted stay on Escape. */
+    /* Active LINE, RECT, CIRCLE, or ARC. Segments already accepted stay on Escape. */
     int draw_mode;
     int draw_points;
     int draw_anchor;
     double draw_x0, draw_y0;
     double draw_x, draw_y;
     /* CIRCLE. circle_kind is center, diameter, 2P, 3P, or TTR.
+       During ARC it is 3P, SCE, CSE, or the included-angle prompt.
        circle_radius is the last radius and stays 0 until a circle is drawn.
        circle_x, circle_y is the extra construction point. */
     int circle_kind;
@@ -319,6 +340,12 @@ typedef struct UcadShell {
     double circle_x, circle_y;
     int have_last;
     double last_x, last_y;
+    /* Last pointer, unsnapped. A typed distance uses it. 0 sends that distance east.
+       travel_* is the last committed line segment, used when the pointer is nearly along it. */
+    int aim_valid;
+    double aim_x, aim_y;
+    int travel_valid;
+    double travel_x, travel_y;
     int saved_have_last;
     double saved_last_x, saved_last_y;
     int osnap_on;
@@ -352,6 +379,7 @@ typedef struct UcadShell {
     char layer_text[256];
     int layer_len;
     int layer_caret;
+    /* 1 layer color, 2 layer linetype, 3 layer lineweight, 4 line color, 5 hatch color. */
     int palette_on;
     int palette_layer;
     double layer_click_time;
@@ -446,6 +474,8 @@ typedef struct UcadShell {
        settings_open expands a section. settings_drag is the slider under the pointer. */
     int grid_intensity;
     int menu_opacity;
+    /* 1 after a project file is loaded, until that project closes or global settings reload. */
+    int project_settings;
     int settings_open;
     int settings_drag;
     /* Join, break, move, and fillet. pick_line is the line being broken, or the first fillet line.
@@ -473,10 +503,15 @@ typedef struct UcadShell {
        rotate_ref is the reference angle in degrees. */
     int rotate_copy;
     double rotate_ref;
-    /* DIMLINEAR. dim_lock is -1 to follow the cursor, 0 horizontal, 1 vertical, 2 rotated.
-       dim_angle is that rotated angle in degrees. An empty dim_text uses the measured value.
-       dim_ax, dim_ay is the first point of a two-point dimension-line angle. */
+    /* DIMLINEAR, DIMRADIUS, DIMDIAMETER, and DIMANGULAR. dim_lock is -1 to follow the cursor,
+       0 horizontal, 1 vertical, and 2 rotated. During a radius or diameter it is 1 when the
+       picked stroke is an arc. During an angular dimension, 1 keeps the arc's own sweep.
+       dim_angle is the rotated angle in degrees. An empty dim_text uses the measured value.
+       dim_radial is 1 for a radius, 2 for a diameter, and 3 for an angular dimension.
+       dim_ax, dim_ay is the first point of a two-point dimension-line angle, the arc sweep
+       in radians while a radius or diameter is placed, or the second leg of an angular dimension. */
     int dim_lock;
+    int dim_radial;
     double dim_angle;
     char dim_text[64];
     double dim_ax, dim_ay;
@@ -788,9 +823,12 @@ typedef struct UcadPanelGeom {
     float pal_cell, pal_gap;
     float pal_grid_x, pal_grid_y;
     float pal_header;
-    /* 1 is the color grid. 2 is the linetype list. 3 is the lineweight list. */
+    /* 1 is the color grid. 2 is the linetype list. 3 is the lineweight list.
+       Line and hatch color use that same grid. pal_extra is the labeled rows above it. */
     int pal_kind;
     int pal_rows;
+    int pal_extra;
+    float pal_extra_h;
     /* Units dropdown. menu_first is the first visible choice. */
     int units_menu;
     float menu_x, menu_y, menu_w, menu_h;
@@ -820,6 +858,7 @@ typedef struct UcadLayout {
 typedef struct UcadDrawing UcadDrawing;
 
 void ucad_shell_init(UcadShell *shell);
+void ucad_shell_set_aim(UcadShell *shell, double x, double y);
 /* Frees the in-command fillet undo list. The radius and trim mode stay. */
 void ucad_shell_drop_fillet(UcadShell *shell);
 /* Logical pixels between chrome windows, snapped to device pixels. */
@@ -961,10 +1000,15 @@ void ucad_shell_escape(UcadShell *shell, UcadDrawing *drawing);
  * x,y and u0,u1 are the text insert, height, and rotation in degrees. u2 is the arrow size.
  * WIPEOUT: vert0/nvert is the mask polygon in the entity plane.
  * TOLERANCE: text0 is the plain frame, x,y the insert, u0 the height, u1 the rotation.
- * DIM: linear dimension. (x,y) and (x2,y2) are the extension origins. (u0,u1) is a point
- * on the dimension line. u2 is that line's angle in degrees. u3 is the text height and
- * u4 the arrow size, both baked when the dimension is created. text0 is an override, or
- * -1 when the text is the measured length.
+ * DIM: linear dimension when flags is 0. (x,y) and (x2,y2) are the extension origins.
+ * (u0,u1) is a point on the dimension line. u2 is that line's angle in degrees.
+ * A radius (flags 1) or diameter (flags 2) stores the center in (x,y), the chord point
+ * in (x2,y2), and the placement in (u0,u1). u2 stays 0. An angular dimension (flags 3)
+ * stores the vertex in (x,y), one leg point in (x2,y2), the other in (u0,u1), and the
+ * dimension-arc radius in u2. extra0 is 0 for the CCW wedge from the first leg to the
+ * second, and 1 for the other wedge. u3 is the text height, u4 the arrow size, and u5
+ * the extension offset, baked when the dimension is created. text0 is an override, or
+ * -1 when the text is the measured value.
  * (nx,ny,nz) is the extrusion axis, default (0,0,1). z and z2 are elevations.
  * color 256 is bylayer, 0 is byblock. truecolor is -1 or 0xRRGGBB.
  * ltype -1 is bylayer, -2 byblock, -3 continuous. weight -1 is bylayer, -2 byblock,
@@ -1007,6 +1051,11 @@ enum {
 enum { UCAD_TEXT_MTEXT = 1, UCAD_TEXT_ATTRIB = 2 };
 
 enum { UCAD_HATCH_SOLID = 1 };
+
+/* 0 is a linear dimension. Radius, diameter, and angular keep these values. */
+enum { UCAD_DIM_RADIUS = 1, UCAD_DIM_DIAMETER = 2, UCAD_DIM_ANGULAR = 3 };
+
+enum { UCAD_ANG_LINE = 1, UCAD_ANG_ARC = 2, UCAD_ANG_CIRCLE = 3 };
 
 typedef struct UcadVertex {
     double x, y, z, bulge;
@@ -1237,8 +1286,15 @@ int ucad_drawing_add_line(UcadDrawing *drawing, double x0, double y0, double x1,
 int ucad_drawing_add_point(UcadDrawing *drawing, double x, double y);
 int ucad_drawing_add_rect(UcadDrawing *drawing, double x0, double y0, double x1, double y1);
 int ucad_drawing_add_circle(UcadDrawing *drawing, double x, double y, double radius);
-/* Picture of one linear dimension. ext0 and ext1 are the extension lines. dim is the dimension line.
-   Each arrow is tip, left barb, right barb. text is the measured value or the override. */
+/* 1 when the arc was added. Equal angles, a radius that is not positive, or a value that
+   is not finite adds nothing. Degrees are stored counterclockwise in [0, 360). */
+int ucad_drawing_add_arc(UcadDrawing *drawing, double x, double y, double radius, double start_deg,
+                         double end_deg);
+/* Picture of one dimension. ext0 and ext1 are the extension lines. A radius or diameter
+   leaves those at the arrow and sets radial. one_arrow skips the second arrow. arc_dim
+   draws the dimension line as an arc from arc_a0 to arc_a1, counterclockwise, in radians.
+   dim is the straight dimension line. Each arrow is tip, left barb, right barb. text is
+   the measured value or the override. A measured radius starts with R, a diameter with D. */
 typedef struct UcadDimGeom {
     double measure;
     double ext0[4];
@@ -1248,6 +1304,10 @@ typedef struct UcadDimGeom {
     double arrow1[6];
     double text_x, text_y, text_h;
     char text[64];
+    int radial;
+    int one_arrow;
+    int arc_dim;
+    double arc_cx, arc_cy, arc_r, arc_a0, arc_a1;
 } UcadDimGeom;
 /* 1 when the dimension was added. 0 when a value is not finite or memory ran out.
    text_override NULL or empty stores the measured length. Text height, arrow size, and
@@ -1255,6 +1315,24 @@ typedef struct UcadDimGeom {
    A dimension layer other than "." places the new dimension on that layer. */
 int ucad_drawing_add_dim_linear(UcadDrawing *drawing, double x1, double y1, double x2, double y2, double qx,
                                 double qy, double angle_deg, const char *text_override);
+/* 1 when the radius dimension was added. The arrow lands on the circle in the direction from
+   the center through qx,qy. A placement on the center, a radius that is not positive, or a
+   value that is not finite adds nothing. Text height and arrow size are copied from the drawing. */
+int ucad_drawing_add_dim_radius(UcadDrawing *drawing, double cx, double cy, double radius, double qx,
+                                double qy, const char *text_override);
+/* 1 when the diameter dimension was added. The chord runs through the center toward qx,qy.
+   A placement on the center, a radius that is not positive, or a value that is not finite
+   adds nothing. */
+int ucad_drawing_add_dim_diameter(UcadDrawing *drawing, double cx, double cy, double radius, double qx,
+                                  double qy, const char *text_override);
+/* 1 when the angular dimension was added. The arc is centered on the vertex at radius.
+   wedge 0 is counterclockwise from the first leg to the second. wedge 1 is the other way.
+   A radius that is not positive, a leg on the vertex, or a value that is not finite adds nothing. */
+int ucad_drawing_add_dim_angular(UcadDrawing *drawing, double vx, double vy, double x1, double y1, double x2,
+                                 double y2, double radius, int wedge, const char *text_override);
+/* 0 when the placement lies on the counterclockwise sweep from leg 1 to leg 2. 1 is the other sweep. */
+int ucad_dim_angular_wedge(double vx, double vy, double x1, double y1, double x2, double y2, double qx,
+                           double qy);
 /* Dimension-line angle in degrees. lock -1 follows the cursor, 0 is horizontal, 1 is vertical,
    and 2 uses rotated. An equal cursor offset prefers horizontal. */
 double ucad_dim_linear_angle(int lock, double rotated, double x1, double y1, double x2, double y2, double qx,
@@ -1265,6 +1343,22 @@ int ucad_dim_geom(const UcadDrawing *drawing, const UcadEntity *entity, UcadDimG
    pad 0 still hits a point on the segment. */
 int ucad_dim_segment_at(const UcadDrawing *drawing, double x, double y, double pad, double *x0, double *y0,
                         double *x1, double *y1);
+/* 1 and the world center and radius of the nearest circle or arc stroke within pad.
+   The open side of an arc misses, except a point within pad of an endpoint. pad 0 still
+   hits a point on the stroke. A line is not a target. */
+int ucad_dim_radius_at(const UcadDrawing *drawing, double x, double y, double pad, double *cx, double *cy,
+                       double *radius);
+/* Same stroke test as ucad_dim_radius_at. is_arc is 1 for an arc, and a0,a1 are that sweep in radians. */
+int ucad_dim_curve_at(const UcadDrawing *drawing, double x, double y, double pad, double *cx, double *cy,
+                      double *radius, double *a0, double *a1, int *is_arc);
+/* Nearest line, arc, or circle stroke. kind is UCAD_ANG_LINE, UCAD_ANG_ARC, or UCAD_ANG_CIRCLE. */
+typedef struct UcadAngularHit {
+    int kind;
+    double x0, y0, x1, y1;
+    double cx, cy, radius;
+    double a0, a1;
+} UcadAngularHit;
+int ucad_dim_angular_at(const UcadDrawing *drawing, double x, double y, double pad, UcadAngularHit *hit);
 /* 1 when the text was added. Height must be positive. mtext stores width in u2.
    style -1 uses the entity height. A newline in string is a paragraph break. */
 int ucad_drawing_add_text(UcadDrawing *drawing, double x, double y, double x2, double y2, double height,
@@ -1440,6 +1534,13 @@ void ucad_units_choice_text(int menu, int type, int choice, char *out, size_t ou
 int ucad_units_choice_selected(const UcadDrawing *drawing, int menu);
 int ucad_units_apply_choice(UcadDrawing *drawing, int menu, int choice);
 void ucad_units_value_text(const UcadDrawing *drawing, int kind, char *out, size_t out_n);
+/* Length and angle text in the drawing's $LUNITS / $AUNITS format. */
+void ucad_format_length(const UcadDrawing *drawing, double value, char *out, size_t out_n);
+void ucad_format_angle(const UcadDrawing *drawing, double degrees, char *out, size_t out_n);
+/* 1 when text starts with a length, converted into drawing units. *end is the first unused byte.
+   0 when text is not a length. -1 when a suffix needs a drawing unit and $INSUNITS is unitless. */
+int ucad_parse_measure(const UcadDrawing *drawing, const char *text, double *out, const char **end, char *error,
+                       size_t error_n);
 /* Hatch/Fill defaults. The same value does not mark the drawing changed. */
 void ucad_hatch_reset(UcadDrawing *drawing);
 int ucad_hatch_set_pattern(UcadDrawing *drawing, const char *name);
@@ -1493,6 +1594,8 @@ void ucad_text_scroll(UcadShell *shell, const UcadDrawing *drawing, double dy);
 void ucad_line_reset(UcadDrawing *drawing);
 int ucad_line_set_color(UcadDrawing *drawing, int color);
 int ucad_line_set_ltype(UcadDrawing *drawing, int ltype);
+/* ByLayer, ByBlock, Continuous, a built-in pattern, or a name already on the drawing. */
+int ucad_line_set_ltype_name(UcadDrawing *drawing, const char *name);
 int ucad_line_set_weight(UcadDrawing *drawing, int hundredths);
 int ucad_line_set_ltscale(UcadDrawing *drawing, double scale);
 int ucad_line_row_count(int open_mask);
@@ -1585,6 +1688,24 @@ void ucad_snap_resolve(const UcadDrawing *drawing, const UcadShell *shell, doubl
 void ucad_osnap_track(UcadShell *shell, const UcadDrawing *drawing, double pixels_per_unit, double from_x,
                       double from_y, int have_from, double x, double y);
 
+/* JSON settings. path NULL is ~/.ucad/global_settings.json (USERPROFILE on Windows).
+   apply_drawing writes units, hatch, line, and dimensions and does not mark the drawing.
+   1 applied, 0 missing, -1 unreadable. */
+int ucad_config_load(UcadShell *shell, UcadDrawing *drawing, const char *path, int apply_drawing);
+/* status receives a short result. 1 when the file is written. */
+int ucad_config_save_global(const UcadShell *shell, const UcadDrawing *drawing, const char *path,
+                            char *status, size_t status_n);
+int ucad_config_save_project(const UcadShell *shell, const UcadDrawing *drawing, char *status,
+                             size_t status_n);
+/* Force the home file onto the window and the drawing. A missing file restores startup defaults.
+   1 when startup settings are in effect. */
+int ucad_config_load_global(UcadShell *shell, UcadDrawing *drawing, char *status, size_t status_n);
+/* Overlay the .uprj beside the drawing. 1 when that file is applied. */
+int ucad_config_load_project(UcadShell *shell, UcadDrawing *drawing, char *status, size_t status_n);
+/* Drop a loaded project: home settings resume, and the Dimensions card closes.
+   1 when a project overlay was active. */
+int ucad_config_close_project(UcadShell *shell, UcadDrawing *drawing);
+
 void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float scale,
                        UcadDrawing *drawing, float view_w, float view_h);
 void ucad_shell_pick(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad);
@@ -1637,6 +1758,16 @@ typedef struct UcadFrame {
 void ucad_dim_preview(UcadFrame *frame, const UcadView *view, UcadViewport viewport, const UcadDrawing *drawing,
                       double x1, double y1, double x2, double y2, double qx, double qy, int lock, double rotated,
                       const char *text_override);
+void ucad_dim_radius_preview(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                             const UcadDrawing *drawing, double cx, double cy, double radius, double qx, double qy,
+                             const char *text_override);
+void ucad_dim_diameter_preview(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                               const UcadDrawing *drawing, double cx, double cy, double radius, double qx, double qy,
+                               const char *text_override);
+/* fixed 1 keeps the counterclockwise wedge from leg 1 to leg 2. The pick only sets the radius. */
+void ucad_dim_angular_preview(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
+                              const UcadDrawing *drawing, double vx, double vy, double x1, double y1, double x2,
+                              double y2, double qx, double qy, int fixed, const char *text_override);
 void ucad_drawing_draw(UcadFrame *frame, const UcadView *view, UcadViewport viewport,
                        const UcadDrawing *drawing);
 

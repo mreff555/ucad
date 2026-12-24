@@ -1040,6 +1040,23 @@ static int commit_line_edit(UcadShell *shell, UcadDrawing *drawing)
     return ok;
 }
 
+static void open_line_color(UcadShell *shell)
+{
+    shell->line_edit = 0;
+    shell->units_menu = 0;
+    shell->hatch_menu = 0;
+    shell->text_menu = 0;
+    shell->dims_menu = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
+    shell->line_menu = 0;
+    if (shell->palette_on == 4) {
+        shell->palette_on = 0;
+        return;
+    }
+    shell->palette_on = 4;
+}
+
 static void open_line_menu(UcadShell *shell, const UcadDrawing *drawing, int menu)
 {
     shell->line_edit = 0;
@@ -1049,6 +1066,9 @@ static void open_line_menu(UcadShell *shell, const UcadDrawing *drawing, int men
     shell->dims_menu = 0;
     shell->file_menu = 0;
     shell->file_edit = 0;
+    if (shell->palette_on == 4) {
+        shell->palette_on = 0;
+    }
     if (shell->line_menu == menu) {
         shell->line_menu = 0;
         return;
@@ -1091,8 +1111,14 @@ void ucad_line_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit 
     }
     if (hit->part == UCAD_LINE_CHOICE) {
         int menu = shell->line_menu;
+        if (shell->palette_on == 4) {
+            menu = UCAD_LINE_MENU_COLOR;
+        }
         if (ucad_line_apply_choice(drawing, menu, hit->value)) {
             shell->line_menu = 0;
+            if (shell->palette_on == 4) {
+                shell->palette_on = 0;
+            }
         }
         return;
     }
@@ -1117,6 +1143,9 @@ void ucad_line_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit 
         if (!(shell->line_open & bit) && line_menu_section(shell->line_menu) == bit) {
             shell->line_menu = 0;
         }
+        if (!(shell->line_open & bit) && bit == UCAD_LINE_OPEN_APPEAR && shell->palette_on == 4) {
+            shell->palette_on = 0;
+        }
         if (!(shell->line_open & bit) && line_edit_section(shell->line_edit) == bit) {
             shell->line_edit = 0;
         }
@@ -1127,6 +1156,10 @@ void ucad_line_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit 
         return;
     }
     int menu = ucad_line_menu_for(hit->part);
+    if (menu == UCAD_LINE_MENU_COLOR) {
+        open_line_color(shell);
+        return;
+    }
     if (menu) {
         open_line_menu(shell, drawing, menu);
         return;
@@ -1266,6 +1299,39 @@ static int builtin_pattern(const char *name, const char **stored, const double *
         return 1;
     }
     return 0;
+}
+
+int ucad_line_set_ltype_name(UcadDrawing *drawing, const char *name)
+{
+    if (!drawing || !name || !name[0]) {
+        return 0;
+    }
+    if (same_word(name, "bylayer")) {
+        return ucad_line_set_ltype(drawing, -1);
+    }
+    if (same_word(name, "byblock")) {
+        return ucad_line_set_ltype(drawing, -2);
+    }
+    if (same_word(name, "continuous") || same_word(name, "solid") || same_word(name, "cont")) {
+        return ucad_line_set_ltype(drawing, -3);
+    }
+    const char *stored = NULL;
+    const double *dash = NULL;
+    int ndash = 0;
+    const char *label = NULL;
+    if (builtin_pattern(name, &stored, &dash, &ndash, &label)) {
+        (void)label;
+        int at = ucad_ltype_ensure(drawing, stored, dash, ndash);
+        if (at < 0) {
+            return 0;
+        }
+        return ucad_line_set_ltype(drawing, at);
+    }
+    int at = ucad_ltype_find(drawing, name);
+    if (at < 0) {
+        return 0;
+    }
+    return ucad_line_set_ltype(drawing, at);
 }
 
 static int parse_pattern(const char *text, double *dash, int cap, int *ndash)

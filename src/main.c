@@ -36,7 +36,10 @@ static int snap_point_pending(const UcadShell *shell, double *from_x, double *fr
                 phase == UCAD_PICK_ROTATE_NEW || phase == UCAD_PICK_ROTATE_NEW1 ||
                 phase == UCAD_PICK_ROTATE_NEW2 || phase == UCAD_PICK_DIM_FIRST ||
                 phase == UCAD_PICK_DIM_SECOND || phase == UCAD_PICK_DIM_PLACE ||
-                phase == UCAD_PICK_DIM_ANGLE || phase == UCAD_PICK_DIM_ANGLE2;
+                phase == UCAD_PICK_DIM_ANGLE || phase == UCAD_PICK_DIM_ANGLE2 ||
+                phase == UCAD_PICK_DIM_RADIUS_PLACE || phase == UCAD_PICK_DIM_DIAMETER_PLACE ||
+                phase == UCAD_PICK_DIM_ANGULAR_VERTEX || phase == UCAD_PICK_DIM_ANGULAR_FIRST ||
+                phase == UCAD_PICK_DIM_ANGULAR_SECOND || phase == UCAD_PICK_DIM_ANGULAR_PLACE;
     if (!point) {
         return 0;
     }
@@ -49,6 +52,9 @@ static int snap_point_pending(const UcadShell *shell, double *from_x, double *fr
     } else if (phase == UCAD_PICK_DIM_ANGLE2) {
         *from_x = shell->dim_ax;
         *from_y = shell->dim_ay;
+    } else if (phase == UCAD_PICK_DIM_ANGULAR_SECOND) {
+        *from_x = shell->circle_x;
+        *from_y = shell->circle_y;
     } else {
         *from_x = shell->pick_x;
         *from_y = shell->pick_y;
@@ -58,7 +64,9 @@ static int snap_point_pending(const UcadShell *shell, double *from_x, double *fr
                  phase == UCAD_PICK_ROTATE_ANGLE || phase == UCAD_PICK_ROTATE_REF2 ||
                  phase == UCAD_PICK_ROTATE_NEW || phase == UCAD_PICK_ROTATE_NEW2 ||
                  phase == UCAD_PICK_DIM_SECOND || phase == UCAD_PICK_DIM_PLACE ||
-                 phase == UCAD_PICK_DIM_ANGLE2;
+                 phase == UCAD_PICK_DIM_ANGLE2 || phase == UCAD_PICK_DIM_RADIUS_PLACE ||
+                 phase == UCAD_PICK_DIM_DIAMETER_PLACE || phase == UCAD_PICK_DIM_ANGULAR_FIRST ||
+                 phase == UCAD_PICK_DIM_ANGULAR_SECOND || phase == UCAD_PICK_DIM_ANGULAR_PLACE;
     return 1;
 }
 
@@ -214,6 +222,7 @@ int main(int argc, char **argv)
     memset(&frame, 0, sizeof frame);
     UcadJobs *jobs = ucad_jobs_create(0);
     int need_extents = 0;
+    int loaded_dxf = 0;
     if (argc > 1) {
         char error[512];
         if (!ucad_dxf_load(drawing, argv[1], error, sizeof error)) {
@@ -223,7 +232,13 @@ int main(int argc, char **argv)
             ucad_drawing_status(drawing, shell.status, sizeof shell.status);
             ucad_shell_show_style(&shell);
             need_extents = 1;
+            loaded_dxf = 1;
         }
+    }
+    /* A saved DXF keeps its own units, hatch, line, and dimensions. Grid and dropdown
+       transparency always come from the home file. A missing file stays at the defaults. */
+    if (ucad_config_load(&shell, drawing, NULL, !loaded_dxf) < 0) {
+        fprintf(stderr, "ucad: cannot read global settings\n");
     }
 
     ucad_platform_sync_cards(platform, shell.cards, shell.card_count);
@@ -297,6 +312,20 @@ int main(int argc, char **argv)
                 cursor_x = x;
                 cursor_y = y;
                 have_cursor = 1;
+                if (cursor_inside(&layout, cursor_x, cursor_y)) {
+                    double from_x = 0.0;
+                    double from_y = 0.0;
+                    int have_from = 0;
+                    if (snap_point_pending(&shell, &from_x, &from_y, &have_from)) {
+                        double world_x = 0.0;
+                        double world_y = 0.0;
+                        ucad_view_screen_to_world(view, layout.viewport, cursor_x, cursor_y, &world_x, &world_y);
+                        UcadSnap snap;
+                        ucad_snap_resolve(drawing, &shell, view->pixels_per_unit, from_x, from_y, have_from, world_x,
+                                          world_y, &snap);
+                        ucad_shell_set_aim(&shell, world_x, world_y);
+                    }
+                }
             } else if (event->kind == UCAD_EVENT_MOUSE_BUTTON) {
                 if (event->button == 0) {
                     left = event->pressed;

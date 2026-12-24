@@ -1,10 +1,18 @@
 #include "ucad.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <dirent.h>
+#include <unistd.h>
+#endif
 
 static int g_failed;
 
@@ -2084,11 +2092,13 @@ static void test_dxf(void)
            "the drawn file keeps the default header");
     ucad_drawing_free(&back);
 
+    named.modified = 1;
     snprintf(save_shell.command, sizeof save_shell.command, "save");
     ucad_shell_submit(&save_shell, &save_view, &save_tune, 2.0f, &named, 800.0f, 600.0f);
-    expect(strcmp(save_shell.status, "Open/Save") == 0 && save_shell.file_edit == UCAD_FILE_SAVE &&
-               strcmp(save_shell.file_save_text, "/tmp/ucad-round.dxf") == 0 && !save_shell.file_binary,
-           "bare save opens the card for the current file");
+    expect(strcmp(save_shell.status, "Saved ucad-round.dxf") == 0 && save_shell.file_edit == UCAD_FILE_SAVE &&
+               strcmp(save_shell.file_save_text, "/tmp/ucad-round.dxf") == 0 && !save_shell.file_binary &&
+               !named.modified,
+           "bare save writes the current file and opens the card");
     ucad_panel_collapse(&save_shell);
     int kept_count = named.ent_count;
     snprintf(save_shell.command, sizeof save_shell.command, "save /tmp/ucad-missing-dir/nope.dxf");
@@ -3529,9 +3539,10 @@ static void test_tabs(void)
     snprintf(shell.command, sizeof shell.command, "save");
     ucad_shell_submit(&shell, &made.items[made.active].view, &tune, 2.0f, &made.items[made.active].drawing, 800.0f,
                       600.0f);
-    expect(strcmp(shell.status, "Open/Save") == 0 && shell.file_edit == UCAD_FILE_SAVE &&
-               strcmp(shell.file_save_text, "/tmp/ucad-new-noext.dxf") == 0 && !made.items[1].drawing.modified,
-           "save with no arguments opens the card and does not write");
+    expect(strcmp(shell.status, "Saved ucad-new-noext.dxf") == 0 && shell.file_edit == UCAD_FILE_SAVE &&
+               strcmp(shell.file_save_text, "/tmp/ucad-new-noext.dxf") == 0 && !made.items[1].drawing.modified &&
+               ascii_dxf("/tmp/ucad-new-noext.dxf"),
+           "save with no arguments writes the named file and opens the card");
     ucad_panel_collapse(&shell);
     int made_count = made.count;
     snprintf(shell.command, sizeof shell.command, "new /tmp/ucad-new-noext");
@@ -9499,6 +9510,45 @@ static void test_hatch(void)
     ucad_hatch_click(&shell, &drawing, &hit);
     expect(!shell.hatch_menu, "a click elsewhere closes the hatch list");
 
+    int alt_row = -1;
+    int alt_rows = ucad_hatch_row_count(shell.hatch_open);
+    for (int i = 0; i < alt_rows; i++) {
+        if (ucad_hatch_row_kind(shell.hatch_open, i) == UCAD_HATCH_COLOR) {
+            alt_row = i;
+        }
+    }
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    ucad_hatch_boxes(1.0f, geom.cards[0].x, &boxes);
+    float alt_y = geom.cards[0].y + boxes.pad + (float)alt_row * boxes.row_h;
+    expect(alt_row > 0 &&
+               ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 6.0f, alt_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_COLOR,
+           "the alt color box is a hit");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    float alt_x = 0.0f;
+    float alt_cell_y = 0.0f;
+    float alt_s = 0.0f;
+    expect(shell.palette_on == 5 && !shell.hatch_menu && geom.palette && geom.pal_kind == 1 && geom.pal_extra == 1 &&
+               !geom.units_menu && ucad_palette_cell(&geom, 5, &alt_x, &alt_cell_y, &alt_s),
+           "alt color opens the ACI grid");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, alt_x + alt_s * 0.5f, alt_cell_y + alt_s * 0.5f, &hit) &&
+               hit.action == UCAD_PANEL_HATCH && hit.part == UCAD_HATCH_CHOICE && hit.value == 5,
+           "an alt color swatch is a choice");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(drawing.hatch_bg == 5 && !shell.palette_on, "a swatch sets the alt color");
+    expect(ucad_panel_hit(&shell, &layout, &drawing, boxes.box_x + 6.0f, alt_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_COLOR,
+           "alt color opens again");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    ucad_panel_geometry(&shell, &layout, &drawing, &geom);
+    float none_y = geom.pal_grid_y - geom.pal_extra * geom.pal_extra_h;
+    expect(ucad_panel_hit(&shell, &layout, &drawing, geom.pal_x + 8.0f, none_y + 2.0f, &hit) &&
+               hit.part == UCAD_HATCH_CHOICE && hit.value == 0,
+           "None sits above the alt color swatches");
+    ucad_hatch_click(&shell, &drawing, &hit);
+    expect(drawing.hatch_bg == -1 && !shell.palette_on, "None clears the alt color");
+
     submit_text(&shell, &view, &tune, &drawing, "");
     expect(shell.pick_phase == UCAD_PICK_NONE && strcmp(shell.status, "Ready") == 0, "enter ends hatch when nothing was filled");
     submit_text(&shell, &view, &tune, &drawing, "help");
@@ -10015,6 +10065,578 @@ static void test_settings(void)
     }
     expect(saw_settings, "settings does not replace a card that is already open");
     ucad_drawing_free(&drawing);
+}
+
+static int make_dir(const char *path)
+{
+#ifdef _WIN32
+    if (_mkdir(path) == 0 || errno == EEXIST) {
+        return 1;
+    }
+#else
+    if (mkdir(path, 0700) == 0 || errno == EEXIST) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+static void remove_dir(const char *path)
+{
+#ifdef _WIN32
+    _rmdir(path);
+#else
+    rmdir(path);
+#endif
+}
+
+static int read_text(const char *path, char *out, size_t out_n)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp || out_n == 0) {
+        if (fp) {
+            fclose(fp);
+        }
+        return 0;
+    }
+    size_t got = fread(out, 1, out_n - 1, fp);
+    int extra = fgetc(fp) != EOF;
+    fclose(fp);
+    out[got] = 0;
+    return !extra;
+}
+
+static int join_test(char *out, size_t out_n, const char *dir, const char *name)
+{
+    int wrote = snprintf(out, out_n, "%s/%s", dir, name);
+    return wrote > 0 && (size_t)wrote < out_n;
+}
+
+static int dir_has_uprj(const char *dir)
+{
+#ifdef _WIN32
+    (void)dir;
+    return 1;
+#else
+    DIR *dp = opendir(dir);
+    if (!dp) {
+        return 1;
+    }
+    int found = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        size_t n = strlen(ent->d_name);
+        if (n < 6) {
+            continue;
+        }
+        const unsigned char *ext = (const unsigned char *)ent->d_name + n - 5;
+        if (tolower(ext[0]) == '.' && tolower(ext[1]) == 'u' && tolower(ext[2]) == 'p' &&
+            tolower(ext[3]) == 'r' && tolower(ext[4]) == 'j') {
+            found = 1;
+        }
+    }
+    closedir(dp);
+    return found;
+#endif
+}
+
+static void test_config(void)
+{
+    UcadView view;
+    UcadTuning tune;
+    ucad_view_init(&view, 16.0);
+    ucad_tuning_default(&tune);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    char ghost[80];
+
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "ave <->: ") == 0, "s still completes to save");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'e');
+    ucad_shell_text(&shell, 't');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tings") == 0, "set still completes to settings");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'g');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(ghost[0] == 0, "sg does not complete");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(ghost[0] == 0, "sp does not complete");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'n');
+    ucad_shell_text(&shell, 'a');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "p <off>: ") == 0, "sna still completes to snap");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'g');
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tingsglobalsave") == 0, "sgs ghosts the rest of settingsglobalsave");
+    ucad_shell_key(&shell, UCAD_KEY_TAB, 1);
+    expect(strcmp(shell.command, "settingsglobalsave ") == 0, "tab expands sgs");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'g');
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tingsglobalload") == 0, "sgl ghosts the rest of settingsglobalload");
+    ucad_shell_key(&shell, UCAD_KEY_TAB, 1);
+    expect(strcmp(shell.command, "settingsglobalload ") == 0, "tab expands sgl");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_text(&shell, 's');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tingsprojectsave") == 0, "sps ghosts the rest of settingsprojectsave");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 's');
+    ucad_shell_text(&shell, 'p');
+    ucad_shell_text(&shell, 'l');
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "tingsprojectload") == 0, "spl ghosts the rest of settingsprojectload");
+    ucad_shell_key(&shell, UCAD_KEY_TAB, 1);
+    expect(strcmp(shell.command, "settingsprojectload ") == 0, "tab expands spl");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    for (const char *prefix = "settingsg"; *prefix; ) {
+        ucad_shell_text(&shell, (unsigned char)*prefix++);
+    }
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "lobalload") == 0, "settingsg completes to settingsglobalload");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    for (const char *prefix = "settingsp"; *prefix; ) {
+        ucad_shell_text(&shell, (unsigned char)*prefix++);
+    }
+    ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+    expect(strcmp(ghost, "rojectload") == 0, "settingsp completes to settingsprojectload");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    submit_text(&shell, &view, &tune, NULL, "sgs");
+    expect(strcmp(shell.status, "No drawing") == 0, "sgs needs a drawing");
+    submit_text(&shell, &view, &tune, NULL, "sgl");
+    expect(strcmp(shell.status, "No drawing") == 0, "sgl needs a drawing");
+    submit_text(&shell, &view, &tune, NULL, "sps");
+    expect(strcmp(shell.status, "No drawing") == 0, "sps needs a drawing");
+    submit_text(&shell, &view, &tune, NULL, "spl");
+    expect(strcmp(shell.status, "No drawing") == 0, "spl needs a drawing");
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "sgs") == NULL && strstr(shell.status, "sgl") == NULL &&
+               strstr(shell.status, "spl") == NULL && strstr(shell.status, "settingsglobal") == NULL &&
+               strstr(shell.status, "settingsproject") == NULL,
+           "help does not list the settings file commands");
+
+    char root[768];
+#ifdef _WIN32
+    const char *temp = getenv("TEMP");
+    if (!temp || !temp[0]) {
+        temp = ".";
+    }
+    int root_n = snprintf(root, sizeof root, "%s/ucad-config-test", temp);
+    if (root_n < 0 || (size_t)root_n >= sizeof root || !make_dir(root)) {
+        expect(0, "config temp directory");
+        ucad_drawing_free(&drawing);
+        return;
+    }
+#else
+    int root_n = snprintf(root, sizeof root, "/tmp/ucad-config-XXXXXX");
+    if (root_n < 0 || (size_t)root_n >= sizeof root || !mkdtemp(root)) {
+        expect(0, "config temp directory");
+        ucad_drawing_free(&drawing);
+        return;
+    }
+#endif
+
+    char explicit_path[768];
+    char auth_path[768];
+    char version_path[768];
+    char partial_path[768];
+    char override_path[768];
+    char garbage_path[768];
+    char missing_path[768];
+    char job[768];
+    char plans[768];
+    char orphan[768];
+    char bad[768];
+    char alpha[768];
+    char zeta[768];
+    char bad_file[768];
+    expect(join_test(explicit_path, sizeof explicit_path, root, "explicit.json") &&
+               join_test(auth_path, sizeof auth_path, root, "auth.json") &&
+               join_test(version_path, sizeof version_path, root, "version.json") &&
+               join_test(partial_path, sizeof partial_path, root, "partial.json") &&
+               join_test(override_path, sizeof override_path, root, "override.json") &&
+               join_test(garbage_path, sizeof garbage_path, root, "garbage.json") &&
+               join_test(missing_path, sizeof missing_path, root, "missing.json") &&
+               join_test(job, sizeof job, root, "job") && join_test(plans, sizeof plans, job, "plans") &&
+               join_test(orphan, sizeof orphan, root, "orphan") && join_test(bad, sizeof bad, root, "bad") &&
+               join_test(alpha, sizeof alpha, job, "alpha_job.uprj") &&
+               join_test(zeta, sizeof zeta, job, "zeta_job.uprj") &&
+               join_test(bad_file, sizeof bad_file, bad, "bad_job.uprj") && make_dir(job) && make_dir(plans) &&
+               make_dir(orphan) && make_dir(bad),
+           "config test directories");
+
+    shell.grid_intensity = 0;
+    shell.menu_opacity = 40;
+    ucad_units_set_lunits(&drawing, 4);
+    ucad_units_set_luprec(&drawing, 1);
+    ucad_units_set_aunits(&drawing, 3);
+    ucad_units_set_auprec(&drawing, 2);
+    ucad_units_set_insunits(&drawing, 21);
+    ucad_units_set_angbase_deg(&drawing, 90.0);
+    ucad_units_set_angdir(&drawing, 1);
+    ucad_units_set_lighting(&drawing, 2);
+    ucad_hatch_set_pattern(&drawing, "ANSI32");
+    ucad_hatch_set_scale(&drawing, 2.5);
+    ucad_hatch_set_angle(&drawing, 45.0);
+    ucad_hatch_set_bg(&drawing, 5);
+    ucad_hatch_set_trans(&drawing, 30);
+    ucad_hatch_set_assoc(&drawing, 0);
+    ucad_hatch_set_island(&drawing, 0);
+    ucad_hatch_set_order(&drawing, 1);
+    ucad_hatch_set_gap(&drawing, 0.25);
+    ucad_dim_set_height(&drawing, 2.5);
+    ucad_dim_set_arrow(&drawing, 0.5);
+    ucad_dim_set_exo(&drawing, 0.1);
+    ucad_dim_set_layer(&drawing, "DIMS");
+    ucad_line_set_color(&drawing, 5);
+    ucad_line_set_ltype_name(&drawing, "Dashed");
+    ucad_line_set_weight(&drawing, 25);
+    ucad_line_set_ltscale(&drawing, 2.0);
+    drawing.modified = 1;
+    char status[320];
+    expect(ucad_config_save_global(&shell, &drawing, explicit_path, status, sizeof status) == 1 &&
+               strcmp(status, "Saved global_settings.json") == 0 && drawing.modified,
+           "global settings save");
+#ifndef _WIN32
+    struct stat st;
+    expect(stat(explicit_path, &st) == 0 && (st.st_mode & 0777) == 0600, "global settings are private to the user");
+#endif
+    char body[8192];
+    expect(read_text(explicit_path, body, sizeof body) && strstr(body, "\"version\": 1") &&
+               strstr(body, "\"auth\": {}") && strstr(body, "\"pattern\": \"ANSI32\"") &&
+               strstr(body, "\"layer\": \"DIMS\"") && strstr(body, "\"color\": 5") &&
+               strstr(body, "\"linetype\": \"DASHED\"") && strstr(body, "\"lineweight\": 25"),
+           "global settings json");
+
+    UcadShell loaded;
+    UcadDrawing back;
+    ucad_shell_init(&loaded);
+    ucad_drawing_init(&back);
+    expect(ucad_config_load(&loaded, &back, explicit_path, 1) == 1 && !back.modified, "settings reload leaves modified clear");
+    expect(loaded.grid_intensity == 0 && loaded.menu_opacity == 40, "grid 0 and dropdown transparency 40 reload");
+    expect(back.lunits == 4 && back.luprec == 1 && back.aunits == 3 && back.auprec == 2 && back.insunits == 21 &&
+               back.angdir == 1 && back.lightingunits == 2 && near(back.angbase, drawing.angbase),
+           "drawing units reload");
+    expect(strcmp(back.hatch_pattern, "ANSI32") == 0 && near(back.hatch_scale, 2.5) && near(back.hatch_angle, 45.0) &&
+               back.hatch_bg == 5 && back.hatch_trans == 30 && back.hatch_assoc == 0 && back.hatch_island == 0 &&
+               back.hatch_order == 1 && near(back.hatch_gap, 0.25),
+           "hatch defaults reload");
+    expect(near(back.dim_height, 2.5) && near(back.dim_arrow, 0.5) && near(back.dim_exo, 0.1) &&
+               strcmp(back.dimlayer, "DIMS") == 0,
+           "dimension defaults reload");
+    expect(back.line_color == 5 && back.line_weight == 25 && near(back.line_ltscale, 2.0) &&
+               back.line_ltype == ucad_ltype_find(&back, "DASHED") && back.line_ltype >= 0,
+           "line defaults reload");
+    ucad_drawing_free(&back);
+
+    ucad_shell_init(&loaded);
+    ucad_drawing_init(&back);
+    expect(ucad_config_load(&loaded, &back, explicit_path, 0) == 1 && loaded.grid_intensity == 0 &&
+               back.lunits == 2 && strcmp(back.hatch_pattern, "ANSI31") == 0 && strcmp(back.dimlayer, ".") == 0 &&
+               back.line_color == 256 && back.line_ltype == -1,
+           "a loaded drawing keeps its own units hatch line and dimensions");
+    ucad_drawing_free(&back);
+
+    expect(write_text(version_path, "{\"version\": 2, \"settings\": {\"grid_intensity\": 1, \"dropdown_transparency\": 1}}\n"),
+           "write a future settings version");
+    ucad_shell_init(&loaded);
+    expect(ucad_config_load(&loaded, NULL, version_path, 0) == -1 && loaded.grid_intensity == 100,
+           "a different settings version is left unread");
+    expect(ucad_config_load(&loaded, NULL, missing_path, 0) == 0 && loaded.grid_intensity == 100,
+           "a missing settings file keeps the defaults");
+    expect(write_text(partial_path, "{\"version\": 1, \"settings\": {\"grid_intensity\": 200, \"dropdown_transparency\": 40}}\n"),
+           "write an out-of-range grid");
+    ucad_shell_init(&loaded);
+    expect(ucad_config_load(&loaded, NULL, partial_path, 0) == 1 && loaded.grid_intensity == 100 &&
+               loaded.menu_opacity == 40,
+           "an out-of-range grid is ignored");
+    expect(write_text(override_path, "{\"version\": 1, \"units\": {\"length_type\": 2}, \"dimensions\": {\"units\": 5}}\n"),
+           "write diverging unit fields");
+    ucad_drawing_init(&back);
+    expect(ucad_config_load(NULL, &back, override_path, 1) == 1 && back.lunits == 5 && !back.modified,
+           "dimensions units is the same length type and wins");
+    ucad_drawing_free(&back);
+
+    expect(write_text(auth_path, "{\n  \"version\": 1,\n  \"auth\": {\"token\": \"secret-hash\"}\n}\n"),
+           "write a home auth object");
+    shell.grid_intensity = 15;
+    expect(ucad_config_save_global(&shell, &drawing, auth_path, status, sizeof status) == 1 &&
+               read_text(auth_path, body, sizeof body) && strstr(body, "\"token\": \"secret-hash\"") &&
+               strstr(body, "\"grid_intensity\": 15"),
+           "saving global settings keeps the auth object");
+    expect(write_text(garbage_path, "{"), "write a broken settings file");
+    expect(ucad_config_save_global(&shell, &drawing, garbage_path, status, sizeof status) == 1 &&
+               ucad_config_load(&loaded, NULL, garbage_path, 0) == 1,
+           "a broken global file is replaced");
+
+    const char *seed =
+        "{\n"
+        "  \"version\": 1,\n"
+        "  \"project\": {\n"
+        "    \"name\": \"wrong\",\n"
+        "    \"files\": [\"keep/one.dxf\"],\n"
+        "    \"repository\": {\"host\": \"github\"}\n"
+        "  },\n"
+        "  \"settings\": {\"grid_intensity\": 3, \"dropdown_transparency\": 95},\n"
+        "  \"units\": {\"length_type\": 2, \"length_precision\": 4, \"angle_type\": 0, "
+        "\"angle_precision\": 0, \"insertion_scale\": 0, \"base_angle\": 0, "
+        "\"angle_direction\": 0, \"lighting\": 0},\n"
+        "  \"hatch\": {\"pattern\": \"ANSI31\", \"scale\": 1, \"angle\": 0, \"alt_color\": -1, "
+        "\"transparency\": 0, \"associative\": true, \"island\": true, \"draw_order\": 3, \"gap\": 0},\n"
+        "  \"dimensions\": {\"text_height\": 1, \"arrow_size\": 1, \"extension_offset\": 0.35, "
+        "\"units\": 2, \"layer\": \".\"}\n"
+        "}\n";
+    expect(write_text(alpha, seed) && write_text(zeta, "zeta-marker\n") && write_text(bad_file, "{"),
+           "seed project files");
+    char zeta_before[64];
+    char alpha_before[8192];
+    expect(read_text(zeta, zeta_before, sizeof zeta_before) && read_text(alpha, alpha_before, sizeof alpha_before),
+           "read the seeded project");
+
+    shell.grid_intensity = 12;
+    shell.menu_opacity = 40;
+    int path_n = snprintf(drawing.path, sizeof drawing.path, "%s/floor.dxf", plans);
+    expect(path_n > 0 && (size_t)path_n < sizeof drawing.path, "nested drawing path fits");
+    expect(ucad_config_save_project(&shell, &drawing, status, sizeof status) == 0 &&
+               strcmp(status, "Drawing not associated with a product") == 0 &&
+               read_text(alpha, body, sizeof body) && strcmp(body, alpha_before) == 0,
+           "a drawing in a subfolder is not a project yet");
+    path_n = snprintf(drawing.path, sizeof drawing.path, "%s/floor.dxf", orphan);
+    expect(path_n > 0 && (size_t)path_n < sizeof drawing.path &&
+               ucad_config_save_project(&shell, &drawing, status, sizeof status) == 0 &&
+               strcmp(status, "Drawing not associated with a product") == 0,
+           "no project file reports the product error");
+    path_n = snprintf(drawing.path, sizeof drawing.path, "%s/floor.dxf", bad);
+    expect(path_n > 0 && (size_t)path_n < sizeof drawing.path &&
+               ucad_config_save_project(&shell, &drawing, status, sizeof status) == 0 &&
+               strcmp(status, "Cannot read project") == 0 && read_text(bad_file, body, sizeof body) &&
+               strcmp(body, "{") == 0,
+           "a broken project file is left in place");
+    submit_text(&shell, &view, &tune, &drawing, "spl");
+    expect(strcmp(shell.status, "Cannot read project") == 0 && strcmp(drawing.hatch_pattern, "ANSI32") == 0 &&
+               !shell.project_settings && read_text(bad_file, body, sizeof body) && strcmp(body, "{") == 0,
+           "a broken project file is not applied");
+    path_n = snprintf(drawing.path, sizeof drawing.path, "%s/floor.dxf", orphan);
+    expect(path_n > 0 && (size_t)path_n < sizeof drawing.path, "orphan drawing path fits");
+    submit_text(&shell, &view, &tune, &drawing, "spl extra");
+    expect(strcmp(shell.status, "Drawing not associated with a product") == 0 &&
+               strcmp(drawing.hatch_pattern, "ANSI32") == 0 && !shell.project_settings,
+           "loading without a project reports the product error");
+
+    path_n = snprintf(drawing.path, sizeof drawing.path, "%s/floor.dxf", job);
+    expect(path_n > 0 && (size_t)path_n < sizeof drawing.path && drawing.modified, "project drawing path fits");
+    expect(ucad_config_save_project(&shell, &drawing, status, sizeof status) == 1 &&
+               strcmp(status, "Saved alpha_job.uprj") == 0 && drawing.modified,
+           "project settings save");
+#ifndef _WIN32
+    expect(stat(alpha, &st) == 0 && (st.st_mode & 0777) == 0644, "a project file stays shareable");
+#endif
+    expect(read_text(alpha, body, sizeof body) && strstr(body, "\"alpha_job\"") && strstr(body, "keep/one.dxf") &&
+               strstr(body, "floor.dxf") && strstr(body, "\"github\"") && strstr(body, "\"grid_intensity\": 12") &&
+               strstr(body, "\"auth\"") == NULL && strstr(body, "wrong") == NULL,
+           "the project file keeps files and repository and omits auth");
+    const char *floor = strstr(body, "floor.dxf");
+    expect(floor && strstr(floor + 9, "floor.dxf") == NULL, "the drawing name is listed once");
+    expect(read_text(zeta, body, sizeof body) && strcmp(body, zeta_before) == 0,
+           "the later project file is left alone");
+    expect(ucad_config_save_project(&shell, &drawing, status, sizeof status) == 1 &&
+               read_text(alpha, body, sizeof body),
+           "saving the project again");
+    floor = strstr(body, "floor.dxf");
+    expect(floor && strstr(floor + 9, "floor.dxf") == NULL, "a second save does not duplicate the drawing");
+    ucad_shell_init(&loaded);
+    ucad_drawing_init(&back);
+    expect(ucad_config_load(&loaded, &back, alpha, 1) == 1 && loaded.grid_intensity == 12 &&
+               loaded.menu_opacity == 40 && back.lunits == 4 && strcmp(back.hatch_pattern, "ANSI32") == 0,
+           "a project file reloads the shared settings");
+    ucad_drawing_free(&back);
+
+    char saved_home[1024];
+    saved_home[0] = 0;
+    const char *old_home = getenv("HOME");
+    int changed_home = 0;
+    if ((!old_home || strlen(old_home) < sizeof saved_home)) {
+#ifdef _WIN32
+        if (_putenv_s("HOME", root) == 0 && _putenv_s("USERPROFILE", root) == 0) {
+            changed_home = 1;
+        }
+#else
+        if (setenv("HOME", root, 1) == 0) {
+            changed_home = 1;
+        }
+#endif
+        if (changed_home && old_home) {
+            snprintf(saved_home, sizeof saved_home, "%s", old_home);
+        }
+    }
+    if (changed_home) {
+        char home_file[768];
+        expect(join_test(home_file, sizeof home_file, root, ".ucad/global_settings.json"), "home settings path fits");
+        ucad_shell_init(&shell);
+        submit_text(&shell, &view, &tune, &drawing, "line");
+        submit_text(&shell, &view, &tune, &drawing, "sgs");
+        submit_text(&shell, &view, &tune, &drawing, "sgl");
+        submit_text(&shell, &view, &tune, &drawing, "sps");
+        submit_text(&shell, &view, &tune, &drawing, "spl");
+        FILE *early = fopen(home_file, "rb");
+        expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0 &&
+                   early == NULL,
+               "settings aliases during line stay point keywords");
+        if (early) {
+            fclose(early);
+        }
+        ucad_shell_init(&shell);
+        UcadDrawing scratch;
+        ucad_drawing_init(&scratch);
+        ucad_hatch_set_pattern(&scratch, "SOLID");
+        scratch.lunits = 4;
+        scratch.modified = 1;
+        submit_text(&shell, &view, &tune, &scratch, "sgl");
+        expect(strcmp(shell.status, "Loaded global_settings.json") == 0 &&
+                   strcmp(scratch.hatch_pattern, "ANSI31") == 0 && scratch.lunits == 2 && scratch.modified &&
+                   scratch.line_color == 256,
+               "a missing home file restores startup settings");
+        ucad_drawing_free(&scratch);
+        ucad_shell_init(&shell);
+        submit_text(&shell, &view, &tune, &drawing, "sgs extra");
+        expect(strcmp(shell.status, "Saved global_settings.json") == 0, "sgs writes the home settings file");
+#ifndef _WIN32
+        expect(stat(home_file, &st) == 0 && (st.st_mode & 0777) == 0600, "the home settings file is private");
+#endif
+        submit_text(&shell, &view, &tune, &drawing, "SGS");
+        expect(strcmp(shell.status, "Saved global_settings.json") == 0, "SGS is the same command");
+        drawing.modified = 1;
+        ucad_hatch_set_pattern(&drawing, "SOLID");
+        ucad_shell_show_dim(&shell);
+        submit_text(&shell, &view, &tune, &drawing, "sgl");
+        expect(strcmp(shell.status, "Loaded global_settings.json") == 0 &&
+                   strcmp(drawing.hatch_pattern, "ANSI32") == 0 && drawing.modified && drawing.line_color == 5 &&
+                   !shell.project_settings && ucad_shell_card_shown(&shell, UCAD_CARD_DIM),
+               "sgl reloads the home hatch and leaves the dimensions card open");
+        ucad_hatch_set_pattern(&drawing, "SOLID");
+        submit_text(&shell, &view, &tune, &drawing, "sgs");
+        expect(strcmp(shell.status, "Saved global_settings.json") == 0 && read_text(home_file, body, sizeof body) &&
+                   strstr(body, "\"pattern\": \"SOLID\""),
+               "sgs stores the new hatch in the home file");
+        ucad_hatch_set_pattern(&drawing, "ANGLE");
+        submit_text(&shell, &view, &tune, &drawing, "sps");
+        expect(strcmp(shell.status, "Saved alpha_job.uprj") == 0 && read_text(alpha, body, sizeof body) &&
+                   strstr(body, "\"pattern\": \"ANGLE\"") && strstr(body, "\"alpha_job\"") &&
+                   read_text(home_file, body, sizeof body) && strstr(body, "\"pattern\": \"SOLID\""),
+               "sps stores the project hatch and leaves the home file");
+        ucad_hatch_set_pattern(&drawing, "ANSI37");
+        ucad_units_set_lunits(&drawing, 1);
+        ucad_line_set_color(&drawing, 1);
+        ucad_shell_show_units(&shell);
+        expect(ucad_shell_card_shown(&shell, UCAD_CARD_UNITS) && ucad_shell_card_shown(&shell, UCAD_CARD_DIM),
+               "units and dimensions are open");
+        submit_text(&shell, &view, &tune, &drawing, "spl");
+        expect(strcmp(shell.status, "Loaded alpha_job.uprj") == 0 && shell.project_settings &&
+                   strcmp(drawing.hatch_pattern, "ANGLE") == 0 && drawing.lunits == 4 && drawing.line_color == 5 &&
+                   drawing.modified && ucad_shell_card_shown(&shell, UCAD_CARD_DIM),
+               "spl applies the project over the live settings");
+        drawing.modified = 1;
+        ucad_hatch_set_pattern(&drawing, "ANSI37");
+        ucad_units_set_lunits(&drawing, 1);
+        ucad_line_set_color(&drawing, 1);
+        expect(ucad_config_close_project(&shell, &drawing) == 1 && !shell.project_settings &&
+                   strcmp(drawing.hatch_pattern, "SOLID") == 0 && drawing.lunits == 4 && drawing.line_color == 5 &&
+                   drawing.modified && !ucad_shell_card_shown(&shell, UCAD_CARD_DIM) &&
+                   ucad_shell_card_shown(&shell, UCAD_CARD_UNITS) && ucad_config_close_project(&shell, &drawing) == 0,
+               "closing the project resumes global settings and closes dimensions");
+        submit_text(&shell, &view, &tune, &drawing, "spl");
+        ucad_units_set_lunits(&drawing, 1);
+        ucad_line_set_color(&drawing, 1);
+        char project_before[8192];
+        expect(shell.project_settings && read_text(alpha, project_before, sizeof project_before),
+               "the project file is readable before sgs");
+        submit_text(&shell, &view, &tune, &drawing, "sgs");
+        expect(strcmp(shell.status, "Saved global_settings.json") == 0 && shell.project_settings &&
+                   read_text(alpha, body, sizeof body) && strcmp(body, project_before) == 0 &&
+                   read_text(home_file, body, sizeof body) && strstr(body, "\"length_type\": 1") &&
+                   strstr(body, "\"color\": 1"),
+               "sgs writes units and line properties to the home file only");
+        char global_after[8192];
+        expect(read_text(home_file, global_after, sizeof global_after), "the home file is readable before sps");
+        submit_text(&shell, &view, &tune, &drawing, "sps");
+        expect(strcmp(shell.status, "Saved alpha_job.uprj") == 0 && shell.project_settings &&
+                   read_text(alpha, body, sizeof body) && strstr(body, "\"length_type\": 1") &&
+                   strstr(body, "\"color\": 1") && read_text(home_file, body, sizeof body) &&
+                   strcmp(body, global_after) == 0,
+               "sps writes those changes to the project and leaves the home file");
+        if (saved_home[0]) {
+#ifdef _WIN32
+            _putenv_s("HOME", saved_home);
+            _putenv_s("USERPROFILE", saved_home);
+#else
+            setenv("HOME", saved_home, 1);
+#endif
+        } else {
+#ifdef _WIN32
+            _putenv_s("HOME", "");
+            _putenv_s("USERPROFILE", "");
+#else
+            unsetenv("HOME");
+#endif
+        }
+        changed_home = 0;
+    }
+    expect(!changed_home, "the home directory is restored");
+
+    if (!dir_has_uprj(".")) {
+        drawing.path[0] = 0;
+        expect(ucad_config_save_project(&shell, &drawing, status, sizeof status) == 0 &&
+                   strcmp(status, "Drawing not associated with a product") == 0,
+               "a drawing with no path uses the working directory");
+    }
+
+    ucad_drawing_free(&drawing);
+    remove(explicit_path);
+    remove(auth_path);
+    remove(version_path);
+    remove(partial_path);
+    remove(override_path);
+    remove(garbage_path);
+    remove(alpha);
+    remove(zeta);
+    remove(bad_file);
+    char home_dir[768];
+    char home_file[768];
+    char tmp_file[800];
+    if (join_test(home_dir, sizeof home_dir, root, ".ucad") &&
+        join_test(home_file, sizeof home_file, home_dir, "global_settings.json")) {
+        snprintf(tmp_file, sizeof tmp_file, "%s.tmp", home_file);
+        remove(tmp_file);
+        remove(home_file);
+        remove_dir(home_dir);
+    }
+    snprintf(tmp_file, sizeof tmp_file, "%s.tmp", alpha);
+    remove(tmp_file);
+    remove_dir(plans);
+    remove_dir(job);
+    remove_dir(orphan);
+    remove_dir(bad);
+    remove_dir(root);
 }
 
 static const UcadEntity *nth_text(const UcadDrawing *drawing, int nth)
@@ -11201,6 +11823,113 @@ static void test_line_style(void)
     expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.draw_mode == UCAD_DRAW_LINE,
            "during line, lstyle is a point keyword");
 
+    ucad_shell_init(&shell);
+    ucad_selection_clear(&drawing);
+    drawing.line_color = 256;
+    drawing.modified = 0;
+    ucad_shell_show_line(&shell);
+    UcadLayout color_layout;
+    ucad_layout_build(&color_layout, 1000.0f, 800.0f, 1.0f, 0,
+                      ucad_panel_width(&shell, &drawing, 1000.0f, 800.0f, 1.0f));
+    UcadPanelGeom color_geom;
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    UcadUnitsBoxes color_boxes;
+    ucad_line_boxes(1.0f, color_geom.cards[0].x, &color_boxes);
+    int color_row = -1;
+    int ltype_row = -1;
+    int color_rows = ucad_line_row_count(shell.line_open);
+    for (int i = 0; i < color_rows; i++) {
+        int kind = ucad_line_row_kind(shell.line_open, i);
+        if (kind == UCAD_LINE_COLOR) {
+            color_row = i;
+        }
+        if (kind == UCAD_LINE_LTYPE) {
+            ltype_row = i;
+        }
+    }
+    float color_y = color_geom.cards[0].y + color_boxes.pad + (float)color_row * color_boxes.row_h;
+    UcadPanelHit color_hit;
+    expect(color_row > 0 &&
+               ucad_panel_hit(&shell, &color_layout, &drawing, color_boxes.box_x + 6.0f, color_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_COLOR,
+           "the line color box is a hit");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    float swatch_x = 0.0f;
+    float swatch_y = 0.0f;
+    float swatch_s = 0.0f;
+    expect(shell.palette_on == 4 && !shell.line_menu && color_geom.palette && color_geom.pal_kind == 1 &&
+               color_geom.pal_extra == 2 && !color_geom.units_menu && color_geom.pal_x < color_layout.panel.x &&
+               ucad_palette_cell(&color_geom, 5, &swatch_x, &swatch_y, &swatch_s),
+           "line color opens the ACI grid");
+    expect(ucad_panel_hit(&shell, &color_layout, &drawing, color_boxes.box_x + 6.0f, color_y + 2.0f, &color_hit) &&
+               color_hit.action == UCAD_PANEL_LAYER && color_hit.part == UCAD_LAYER_DISMISS,
+           "a second click on line color closes the grid");
+    ucad_layer_click(&shell, &drawing, &color_layout, &color_hit, 1.0);
+    expect(!shell.palette_on, "the line color grid is closed");
+    expect(ucad_panel_hit(&shell, &color_layout, &drawing, color_boxes.box_x + 6.0f, color_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_COLOR,
+           "line color opens again");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    expect(ucad_palette_cell(&color_geom, 5, &swatch_x, &swatch_y, &swatch_s) &&
+               ucad_panel_hit(&shell, &color_layout, &drawing, swatch_x + swatch_s * 0.5f, swatch_y + swatch_s * 0.5f,
+                              &color_hit) &&
+               color_hit.action == UCAD_PANEL_LINE && color_hit.part == UCAD_LINE_CHOICE && color_hit.value == 6,
+           "an ACI swatch is the line color choice");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    expect(drawing.line_color == 5 && !drawing.modified && !shell.palette_on && !shell.line_menu,
+           "a swatch sets the next line color");
+    expect(ucad_panel_hit(&shell, &color_layout, &drawing, color_boxes.box_x + 6.0f, color_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_COLOR,
+           "line color opens for ByLayer");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    float bylayer_y = color_geom.pal_grid_y - (float)color_geom.pal_extra * color_geom.pal_extra_h;
+    expect(ucad_panel_hit(&shell, &color_layout, &drawing, color_geom.pal_x + 8.0f, bylayer_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_CHOICE && color_hit.value == 0,
+           "ByLayer sits above the line color swatches");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    expect(drawing.line_color == 256 && !shell.palette_on, "ByLayer clears the line color");
+    expect(ucad_panel_hit(&shell, &color_layout, &drawing, color_boxes.box_x + 6.0f, color_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_COLOR,
+           "line color opens for ByBlock");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    float byblock_y = color_geom.pal_grid_y - color_geom.pal_extra_h;
+    expect(ucad_panel_hit(&shell, &color_layout, &drawing, color_geom.pal_x + 8.0f, byblock_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_CHOICE && color_hit.value == 1,
+           "ByBlock sits above the line color swatches");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    expect(drawing.line_color == 0 && !shell.palette_on, "ByBlock sets the line color");
+    float ltype_y = color_geom.cards[0].y + color_boxes.pad + (float)ltype_row * color_boxes.row_h;
+    expect(ltype_row > color_row &&
+               ucad_panel_hit(&shell, &color_layout, &drawing, color_boxes.box_x + 6.0f, ltype_y + 2.0f, &color_hit) &&
+               color_hit.part == UCAD_LINE_LTYPE,
+           "the linetype box is still a list");
+    ucad_line_click(&shell, &drawing, &color_hit);
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    expect(shell.line_menu == UCAD_LINE_MENU_LTYPE && !shell.palette_on && color_geom.units_menu,
+           "linetype stays a scrolling list");
+    memset(&color_hit, 0, sizeof color_hit);
+    color_hit.part = UCAD_LINE_COLOR;
+    ucad_line_click(&shell, &drawing, &color_hit);
+    expect(shell.palette_on == 4 && !shell.line_menu, "opening line color closes the linetype list");
+    memset(&color_hit, 0, sizeof color_hit);
+    color_hit.part = UCAD_LINE_APPEAR;
+    ucad_line_click(&shell, &drawing, &color_hit);
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    expect(!(shell.line_open & UCAD_LINE_OPEN_APPEAR) && !shell.palette_on && !color_geom.palette,
+           "folding appearance closes the line color grid");
+    memset(&color_hit, 0, sizeof color_hit);
+    color_hit.part = UCAD_LINE_COLOR;
+    ucad_line_click(&shell, &drawing, &color_hit);
+    expect(shell.palette_on == 4, "the color control still arms the grid");
+    ucad_panel_geometry(&shell, &color_layout, &drawing, &color_geom);
+    expect(!color_geom.palette, "the line color grid needs the color row");
+    ucad_panel_close_card(&shell, 0);
+    expect(!shell.palette_on && !line_card_open(&shell), "closing the line card closes its color grid");
+
     ucad_drawing_free(&drawing);
     ucad_shell_init(&shell);
 }
@@ -12294,6 +13023,30 @@ static void test_dxfio(void)
     expect(strcmp(shell.file_open_text, "/tmp/ucad-tab-complete/.hidden") == 0, "tab completes a dotfile from a dot");
     ucad_panel_collapse(&shell);
 #endif
+    ucad_shell_show_file(&shell, &drawing, 1);
+    snprintf(shell.file_save_text, sizeof shell.file_save_text, "/tmp/ucad-caret.dxf");
+    shell.file_save_len = (int)strlen(shell.file_save_text);
+    shell.file_save_caret = 8;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_LEFT, 0, 0);
+    expect(shell.file_save_caret == 7, "left moves the save caret back");
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RIGHT, 0, 0);
+    expect(shell.file_save_caret == 8, "right moves the save caret forward");
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_UP, 0, 0);
+    expect(shell.file_save_caret == 0 && shell.file_edit == UCAD_FILE_SAVE, "up moves the save caret to the start");
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_LEFT, 0, 0);
+    expect(shell.file_save_caret == 0, "left at the start stays there");
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_DOWN, 0, 0);
+    expect(shell.file_save_caret == shell.file_save_len, "down moves the save caret to the end");
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_RIGHT, 0, 0);
+    expect(shell.file_save_caret == shell.file_save_len, "right at the end stays there");
+    shell.file_edit = UCAD_FILE_OPEN;
+    snprintf(shell.file_open_text, sizeof shell.file_open_text, "/tmp/open.dxf");
+    shell.file_open_len = (int)strlen(shell.file_open_text);
+    shell.file_open_caret = 4;
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_UP, 0, 0);
+    expect(shell.file_open_caret == 0 && shell.file_edit == UCAD_FILE_OPEN, "up moves the open caret to the start");
+    ucad_file_input(&shell, &drawing, &view, &tune, 800.0f, 600.0f, UCAD_KEY_DOWN, 0, 0);
+    expect(shell.file_open_caret == shell.file_open_len, "down moves the open caret to the end");
     ucad_drawing_free(&drawing);
 }
 
@@ -12567,6 +13320,979 @@ static void test_card_menu(void)
     ucad_drawing_free(&drawing);
 }
 
+static void test_measure(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    char text[64];
+    char error[64];
+    double value = 0.0;
+    const char *end = NULL;
+
+    ucad_format_length(&drawing, 10.0, text, sizeof text);
+    expect(strcmp(text, "10.0000") == 0, "decimal length uses four places");
+    ucad_format_angle(&drawing, 0.0, text, sizeof text);
+    expect(strcmp(text, "0") == 0, "a horizontal angle is 0 at the default precision");
+
+    expect(ucad_units_set_insunits(&drawing, 4), "millimeters");
+    expect(ucad_parse_measure(&drawing, "45mm", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 45.0),
+           "45mm in a millimeter drawing is 45");
+    expect(ucad_parse_measure(&drawing, "1\"", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 25.4),
+           "one inch in a millimeter drawing is 25.4");
+    expect(ucad_units_set_insunits(&drawing, 1), "inches");
+    expect(ucad_parse_measure(&drawing, "500mil", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 0.5),
+           "500mil in an inch drawing is 0.5");
+    expect(ucad_units_set_insunits(&drawing, 0), "unitless");
+    expect(ucad_parse_measure(&drawing, "3'", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 36.0),
+           "3 feet in a unitless drawing is 36");
+    expect(ucad_parse_measure(&drawing, "3'-4-1/2\"", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 40.5),
+           "feet and inches with a fraction stay one token");
+    expect(ucad_parse_measure(&drawing, "1/2\"", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 0.5),
+           "a bare inch fraction is half an inch");
+    error[0] = 0;
+    expect(ucad_parse_measure(&drawing, "45mm", &value, &end, error, sizeof error) == -1 &&
+               strcmp(error, "Drawing unit is unitless") == 0,
+           "a metric suffix on a unitless drawing is refused");
+    error[0] = 0;
+    expect(ucad_parse_measure(&drawing, "1A", &value, &end, error, sizeof error) == -1 &&
+               strcmp(error, "Drawing unit is unitless") == 0,
+           "an angstrom on a unitless drawing is refused");
+    error[0] = 0;
+    expect(ucad_parse_measure(&drawing, "1pm", &value, &end, error, sizeof error) == -1 &&
+               strcmp(error, "Drawing unit is unitless") == 0,
+           "a picometer on a unitless drawing is refused");
+    expect(ucad_parse_measure(&drawing, "1AU", &value, &end, error, sizeof error) == 0,
+           "a letter after A is not an angstrom");
+
+    expect(ucad_units_set_insunits(&drawing, 11), "angstroms");
+    expect(ucad_parse_measure(&drawing, "1A", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 1.0),
+           "1A in an angstrom drawing is 1");
+    expect(ucad_parse_measure(&drawing, "1a", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 1.0),
+           "1a is the same angstrom");
+    expect(ucad_parse_measure(&drawing, "100pm", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 1.0),
+           "100pm in an angstrom drawing is 1");
+    expect(ucad_parse_measure(&drawing, "1PM", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 0.01),
+           "1PM in an angstrom drawing is 0.01");
+    expect(ucad_parse_measure(&drawing, "1nm", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 10.0),
+           "1nm in an angstrom drawing is 10");
+    expect(ucad_units_set_insunits(&drawing, 1), "inches for angstroms");
+    expect(ucad_parse_measure(&drawing, "254000000A", &value, &end, error, sizeof error) == 1 && end && *end == 0 &&
+               near(value, 1.0),
+           "254000000A in an inch drawing is one inch");
+    expect(ucad_parse_measure(&drawing, "25400000000pm", &value, &end, error, sizeof error) == 1 && end &&
+               *end == 0 && near(value, 1.0),
+           "25400000000pm in an inch drawing is one inch");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 +10");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && !shell.aim_valid && has_line(&drawing, 0.0, 0.0, 10.0, 0.0),
+           "a distance with no pointer runs east");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0");
+    ucad_shell_set_aim(&shell, 0.0, 4.0);
+    submit_text(&shell, &view, &tune, &drawing, "+10");
+    expect(has_line(&drawing, 0.0, 0.0, 0.0, 10.0), "a distance follows the pointer");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_units_set_insunits(&drawing, 4), "millimeters for an absolute point");
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 +10mm,0");
+    expect(has_line(&drawing, 0.0, 0.0, 10.0, 0.0), "a suffixed pair stays an absolute point");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "line 5,5 +10mm,0");
+    expect(has_line(&drawing, 5.0, 5.0, 10.0, 0.0), "the leading plus is not a relative point");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 @10<90");
+    expect(has_line(&drawing, 0.0, 0.0, 0.0, 10.0), "a polar point is not a direct distance");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(ucad_units_set_insunits(&drawing, 4), "millimeters for polar");
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 @10mm<90");
+    expect(has_line(&drawing, 0.0, 0.0, 0.0, 10.0), "a suffix converts the polar radius");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(ucad_units_set_insunits(&drawing, 0), "unitless for feet");
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 @3'<45");
+    expect(has_line(&drawing, 0.0, 0.0, 36.0 * cos(45.0 * 3.141592653589793 / 180.0),
+                    36.0 * sin(45.0 * 3.141592653589793 / 180.0)),
+           "feet convert before the polar angle");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line +10");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && ucad_drawing_model_count(&drawing) == 0,
+           "the first point does not take a distance");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "rect 0,0 +10");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.draw_mode == UCAD_DRAW_RECT &&
+               ucad_drawing_model_count(&drawing) == 0,
+           "a rectangle still wants a corner");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0");
+    ucad_shell_set_aim(&shell, 0.0, 0.0);
+    submit_text(&shell, &view, &tune, &drawing, "+10");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && ucad_drawing_model_count(&drawing) == 0,
+           "a pointer on the last point does not place a distance");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 -5");
+    expect(strcmp(shell.status, "Value must be positive and nonzero.") == 0 &&
+               ucad_drawing_model_count(&drawing) == 0,
+           "a negative distance is refused");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 45mm");
+    expect(strcmp(shell.status, "Drawing unit is unitless") == 0 && ucad_drawing_model_count(&drawing) == 0,
+           "a metric distance on a unitless drawing is refused");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 +1A");
+    expect(strcmp(shell.status, "Drawing unit is unitless") == 0 && ucad_drawing_model_count(&drawing) == 0,
+           "an angstrom distance on a unitless drawing is refused");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_units_set_insunits(&drawing, 11), "angstroms for a distance");
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 +10A");
+    expect(has_line(&drawing, 0.0, 0.0, 10.0, 0.0), "10A with no pointer runs east");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0 100pm,0");
+    expect(has_line(&drawing, 0.0, 0.0, 1.0, 0.0), "100pm,0 in an angstrom drawing is the point (1, 0)");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_units_set_insunits(&drawing, 4), "millimeters for a circle");
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 45mm");
+    const UcadEntity *circle = last_circle(&drawing);
+    expect(circle && near(circle->u0, 45.0), "a circle radius accepts a suffix");
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 d 2\"");
+    circle = last_circle(&drawing);
+    expect(circle && near(circle->u0, 25.4), "a diameter uses the same suffix");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "move distance line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "move 0,0");
+    ucad_shell_set_aim(&shell, 0.0, 3.0);
+    submit_text(&shell, &view, &tune, &drawing, "+10");
+    expect(strcmp(shell.status, "Move") == 0 && has_line(&drawing, 0.0, 10.0, 4.0, 10.0),
+           "move takes a distance on the second point");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 4.0, 0.0), "rotate suffix line");
+    drawing.entities[0].selected = 1;
+    submit_text(&shell, &view, &tune, &drawing, "rotate 0,0 45mm");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               has_line(&drawing, 0.0, 0.0, 4.0, 0.0),
+           "a rotate angle does not take a length suffix");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_units_set_insunits(&drawing, 1), "inches for a return trip");
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0");
+    ucad_shell_set_aim(&shell, 0.2, -4.0);
+    submit_text(&shell, &view, &tune, &drawing, "+25.4mm");
+    expect(has_line(&drawing, 0.0, 0.0, 0.0, -1.0), "25.4mm down in an inch drawing is one inch");
+    ucad_shell_set_aim(&shell, -0.15, 3.0);
+    submit_text(&shell, &view, &tune, &drawing, "+1\"");
+    expect(has_line(&drawing, 0.0, -1.0, 0.0, 0.0), "one inch back up meets the start");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_units_set_insunits(&drawing, 4), "millimeters for a return trip");
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0");
+    ucad_shell_set_aim(&shell, 0.4, -8.0);
+    submit_text(&shell, &view, &tune, &drawing, "25.4mm");
+    expect(has_line(&drawing, 0.0, 0.0, 0.0, -25.4), "25.4mm down in a millimeter drawing is 25.4");
+    ucad_shell_set_aim(&shell, -0.3, 10.0);
+    submit_text(&shell, &view, &tune, &drawing, "1\"");
+    expect(has_line(&drawing, 0.0, -25.4, 0.0, 0.0), "one inch up meets a 25.4mm descent");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    submit_text(&shell, &view, &tune, &drawing, "line 0,0");
+    ucad_shell_set_aim(&shell, 1.73205080757, 1.0);
+    submit_text(&shell, &view, &tune, &drawing, "+10");
+    expect(has_line(&drawing, 0.0, 0.0, 10.0 * 1.73205080757 / hypot(1.73205080757, 1.0),
+                    10.0 * 1.0 / hypot(1.73205080757, 1.0)),
+           "a pointer 30 degrees off an axis keeps that angle");
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_units_set_insunits(&drawing, 1), "inches for a radius distance");
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 +2\"");
+    {
+        const UcadEntity *radius = last_circle(&drawing);
+        expect(radius && near(radius->u0, 2.0) && strcmp(shell.status, "Circle") == 0,
+               "a circle radius places the circle at the typed distance");
+    }
+    submit_text(&shell, &view, &tune, &drawing, "circle 0,0 10");
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    ucad_shell_set_aim(&shell, 4.0, 0.3);
+    submit_text(&shell, &view, &tune, &drawing, "+2\"");
+    {
+        const UcadEntity *dim = NULL;
+        for (int i = 0; i < drawing.ent_count; i++) {
+            if (drawing.entities[i].kind == UCAD_ENT_DIM && drawing.entities[i].flags == UCAD_DIM_RADIUS) {
+                dim = &drawing.entities[i];
+            }
+        }
+        expect(dim && strcmp(shell.status, "Dimradius") == 0 && near(dim->u0, 2.0) && near(dim->u1, 0.0),
+               "dimradius places a point at the typed distance");
+    }
+
+    ucad_shell_init(&shell);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    shell.draw_mode = UCAD_DRAW_LINE;
+    shell.draw_points = 1;
+    shell.draw_x = 0.0;
+    shell.draw_y = 0.0;
+    UcadLayout layout;
+    ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "length readout job pool");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 10.0, 0.0, 1, 60.0, "test", &drawing);
+        const char *label = "10.0000  0";
+        float text_scale = 2.0f * layout.scale;
+        float tw = ucad_text_width(label, text_scale);
+        float th = 8.0f * text_scale;
+        double gap = (double)th * 0.5 + 4.0 * (double)layout.scale;
+        double mx = 0.0;
+        double my = 0.0;
+        ucad_view_world_to_screen(&view, layout.viewport, 5.0, 0.0, &mx, &my);
+        float tx = (float)mx - tw * 0.5f;
+        float ty = (float)(my - gap) - th * 0.5f;
+        int glyphs = 0;
+        for (int i = 0; i < frame.glyph_count; i++) {
+            UcadGlyph glyph = frame.glyphs[i];
+            if (glyph.color.r > 0.99f && glyph.color.g > 0.99f && glyph.color.b > 0.99f && glyph.color.a > 0.99f &&
+                glyph.x >= tx - 2.0f && glyph.x <= tx + tw + 2.0f && glyph.y >= ty - 2.0f &&
+                glyph.y <= ty + th + 2.0f) {
+                glyphs++;
+            }
+        }
+        expect(glyphs == 8, "the line preview shows the formatted length");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+
+    ucad_shell_init(&shell);
+    submit_text(&shell, &view, &tune, NULL, "help");
+    expect(strlen(shell.status) == 318 && strncmp(shell.status, "help  -units", 12) == 0, "help is unchanged");
+    ucad_drawing_free(&drawing);
+}
+
+static void test_dimradius(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    UcadDimGeom geom;
+
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL) &&
+               drawing.entities[0].flags == 0,
+           "a linear dimension is not a radius");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && !geom.radial && strcmp(geom.text, "10.0000") == 0,
+           "a linear dimension still measures without an R");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(!ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 0.0, 0.0, NULL), "a radius on the center is refused");
+    expect(!ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 0.0, 15.0, 0.0, NULL), "a zero radius is refused");
+    expect(ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, NULL), "outside radius");
+    expect(drawing.entities[0].kind == UCAD_ENT_DIM && drawing.entities[0].flags == UCAD_DIM_RADIUS &&
+               drawing.modified,
+           "a radius dimension is marked and changes the drawing");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && geom.radial && near(geom.measure, 10.0) &&
+               strcmp(geom.text, "R10.0000") == 0,
+           "an outside radius measures 10 and prefixes R");
+    expect(near(geom.arrow0[0], 10.0) && near(geom.arrow0[1], 0.0) && near(geom.arrow0[2], 11.0) &&
+               near(geom.dim[0], 0.0) && near(geom.dim[2], 15.0) && near(geom.text_x, 15.0) && near(geom.text_y, 0.75),
+           "the outside arrow is on the circle and the text is past it");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 4.0, 0.0, NULL), "inside radius");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0) &&
+               near(geom.arrow0[0], 10.0) && near(geom.arrow0[2], 9.0) && near(geom.dim[2], 10.0) &&
+               near(geom.text_x, 5.0) && near(geom.text_y, 0.75),
+           "an inside radius keeps the text on the line and the arrow toward the arc");
+    ucad_units_set_lunits(&drawing, 4);
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "R10\"") == 0,
+           "a radius follows the length format");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, "AB") &&
+               ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && strcmp(geom.text, "AB") == 0,
+           "a radius override replaces the R");
+
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_move(&drawing, 3.0, 4.0) == 1, "move a radius");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0) &&
+               near(geom.arrow0[0], 13.0) && near(geom.arrow0[1], 4.0),
+           "moving a radius keeps the measurement");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, NULL), "rotate radius");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1, "rotate the radius");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0) &&
+               near(geom.arrow0[0], 0.0) && near(geom.arrow0[1], 10.0),
+           "rotating a radius turns the arrow with the circle");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, NULL), "mirror radius");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 0.0, 1.0, 0) == 1, "mirror the radius");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 10.0) &&
+               near(geom.arrow0[0], -10.0) && near(geom.arrow0[1], 0.0) && near(geom.text_x, -15.0),
+           "mirroring a radius reflects the arrow");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 20.0, 0.0) && ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0),
+           "a line and a circle share a point");
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    expect(ucad_dim_radius_at(&drawing, 10.0, 0.0, 0.0, &cx, &cy, &radius) && near(cx, 0.0) && near(radius, 10.0),
+           "a radius pick prefers the circle under a line");
+    expect(!ucad_dim_radius_at(&drawing, 0.0, 0.0, 0.0, &cx, &cy, &radius), "the center is not the circle");
+    expect(write_text("/tmp/ucad-dimradius-arc.dxf",
+                      "0\nSECTION\n2\nENTITIES\n0\nARC\n8\n0\n10\n0\n20\n0\n40\n10\n50\n0\n51\n90\n0\nENDSEC\n0\nEOF\n"),
+           "write an arc");
+    UcadDrawing arc;
+    ucad_drawing_init(&arc);
+    char error[128];
+    expect(ucad_dxf_load(&arc, "/tmp/ucad-dimradius-arc.dxf", error, sizeof error), "load an arc");
+    expect(ucad_dim_radius_at(&arc, 10.0, 0.0, 0.0, &cx, &cy, &radius) && near(radius, 10.0),
+           "a radius pick hits the start of an arc");
+    expect(ucad_dim_radius_at(&arc, 0.0, 10.0, 0.0, &cx, &cy, &radius), "a radius pick hits the end of an arc");
+    expect(!ucad_dim_radius_at(&arc, 0.0, -10.0, 0.0, &cx, &cy, &radius), "the open side of an arc is a miss");
+    remove("/tmp/ucad-dimradius-arc.dxf");
+    ucad_drawing_free(&arc);
+
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    expect(strcmp(shell.status, "Select arc or circle:") == 0 && shell.pick_phase == UCAD_PICK_DIM_RADIUS &&
+               shell.card_count == 1 && shell.cards[0] == UCAD_CARD_DIM,
+           "dimradius asks for an arc or a circle and opens the dimensions card");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_DIM_RADIUS,
+           "a miss stays on the radius prompt");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.pick_phase == UCAD_PICK_NONE &&
+               count_kind(&drawing, UCAD_ENT_DIM) == 0,
+           "enter ends a radius before a pick");
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify dimension line location or [Text]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_RADIUS_PLACE,
+           "a point on the circle asks for the dimension line");
+    submit_text(&shell, &view, &tune, &drawing, "h");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_RADIUS_PLACE,
+           "horizontal is not a radius option");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "Points are coincident.") == 0 && shell.pick_phase == UCAD_PICK_DIM_RADIUS_PLACE,
+           "the center is not a radius location");
+    submit_text(&shell, &view, &tune, &drawing, "t");
+    expect(strcmp(shell.status, "Enter dimension text <measured>:") == 0 && shell.pick_phase == UCAD_PICK_DIM_TEXT,
+           "text asks for the radius override");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(shell.dim_text[0] == 0 && shell.pick_phase == UCAD_PICK_DIM_RADIUS_PLACE,
+           "enter keeps the measured radius");
+    submit_text(&shell, &view, &tune, &drawing, "15,0");
+    expect(strcmp(shell.status, "Dimradius") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 1, "one radius is placed");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[drawing.ent_count - 1], &geom) && near(geom.measure, 10.0) &&
+               strcmp(geom.text, "R10.0000") == 0 && near(geom.arrow0[0], 10.0) && near(geom.arrow0[1], 0.0),
+           "the command measures the circle");
+
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'd');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "imlinear") == 0, "d still completes to dimlinear");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_shell_text(&shell, 'd');
+    ucad_shell_text(&shell, 'i');
+    ucad_shell_text(&shell, 'm');
+    ucad_shell_text(&shell, 'r');
+    {
+        char ghost[80];
+        ucad_shell_completion(&shell, &view, &tune, 2.0f, &drawing, ghost, sizeof ghost);
+        expect(strcmp(ghost, "adius") == 0, "dimr completes to dimradius");
+    }
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strstr(shell.status, "dimradius") == NULL && strlen(shell.status) == 318, "help omits dimradius");
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "dimradius during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_radius(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, NULL), "save radius");
+    int unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimradius.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "a radius writes");
+    expect(file_contains("/tmp/ucad-dimradius.dxf", "70\n4\n3\nSTANDARD\n") &&
+               file_contains("/tmp/ucad-dimradius.dxf", "15\n10\n25\n0\n") &&
+               file_contains("/tmp/ucad-dimradius.dxf", "R10.0000"),
+           "a radius is group 70 value 4 with the arrow point and the R text");
+    UcadDrawing back;
+    ucad_drawing_init(&back);
+    expect(ucad_dxf_load(&back, "/tmp/ucad-dimradius.dxf", error, sizeof error), "a radius reloads");
+    expect(ucad_drawing_model_count(&back) == 1 && nth_kind(&back, UCAD_ENT_INSERT, 0) && !nth_kind(&back, UCAD_ENT_DIM, 0),
+           "a saved radius comes back as an insert");
+    double minx = 0.0;
+    double miny = 0.0;
+    double maxx = 0.0;
+    double maxy = 0.0;
+    expect(ucad_drawing_bounds(&back, &minx, &miny, &maxx, &maxy) && minx <= 0.05 && maxx >= 14.95,
+           "the reloaded picture covers the radial line");
+    remove("/tmp/ucad-dimradius.dxf");
+    ucad_drawing_free(&back);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "save a linear beside it");
+    unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimradius-linear.dxf", &unwritten, error, sizeof error) && unwritten == 0 &&
+               file_contains("/tmp/ucad-dimradius-linear.dxf", "70\n0\n3\nSTANDARD\n") &&
+               !file_contains("/tmp/ucad-dimradius-linear.dxf", "70\n4\n3\nSTANDARD\n"),
+           "a linear dimension does not take the radius type");
+    remove("/tmp/ucad-dimradius-linear.dxf");
+    ucad_drawing_free(&drawing);
+}
+
+static void expect_prefix(UcadShell *shell, UcadView *view, UcadTuning *tune, UcadDrawing *drawing,
+                          const char *typed, const char *ghost, const char *message)
+{
+    ucad_shell_key(shell, UCAD_KEY_ESCAPE, 1);
+    for (const char *p = typed; p && *p; p++) {
+        ucad_shell_text(shell, (unsigned char)*p);
+    }
+    char out[80];
+    ucad_shell_completion(shell, view, tune, 2.0f, drawing, out, sizeof out);
+    expect(strcmp(out, ghost) == 0, message);
+}
+
+static int arc_stored(const UcadDrawing *drawing, double cx, double cy, double radius, double a0, double a1)
+{
+    const UcadEntity *arc = nth_kind(drawing, UCAD_ENT_ARC, 0);
+    return arc && near(arc->x, cx) && near(arc->y, cy) && near(arc->u0, radius) && near(arc->u1, a0) &&
+           near(arc->u2, a1);
+}
+
+static void test_arc(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+
+    expect(!ucad_drawing_add_arc(&drawing, 0.0, 0.0, 10.0, 0.0, 0.0), "equal arc angles are refused");
+    expect(!ucad_drawing_add_arc(&drawing, 0.0, 0.0, 0.0, 0.0, 90.0), "a zero arc radius is refused");
+
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    expect(strcmp(shell.status, "Specify start point of arc or [Center]:") == 0 && shell.draw_mode == UCAD_DRAW_ARC &&
+               shell.circle_kind == UCAD_ARC_3P,
+           "arc starts at three points");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && shell.draw_mode == UCAD_DRAW_NONE &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 0,
+           "enter at the first arc prompt ends ready");
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    expect(strcmp(shell.status, "*Cancel*") == 0 && shell.draw_mode == UCAD_DRAW_NONE &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 0,
+           "escape cancels an arc");
+
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    submit_text(&shell, &view, &tune, &drawing, "-10,0");
+    expect(strcmp(shell.status, "Arc") == 0 && count_kind(&drawing, UCAD_ENT_ARC) == 1 &&
+               arc_stored(&drawing, 0.0, 0.0, 10.0, 0.0, 180.0),
+           "three points store the counterclockwise semicircle");
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    submit_text(&shell, &view, &tune, &drawing, "0,-10");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_DIM_RADIUS,
+           "the open side of a new arc is a miss");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    expect(strcmp(shell.status, "Specify dimension line location or [Text]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_RADIUS_PLACE,
+           "dimradius picks the new arc");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "1,0");
+    submit_text(&shell, &view, &tune, &drawing, "2,0");
+    expect(strcmp(shell.status, "Arc does not exist.") == 0 && shell.draw_mode == UCAD_DRAW_ARC &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 1,
+           "collinear points stay in the arc command");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    expect(strcmp(shell.status, "Specify center point of arc:") == 0 && shell.circle_kind == UCAD_ARC_CSE,
+           "center on the first prompt is center start end");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "Specify start point of arc:") == 0, "center start end asks for the start");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify end point of arc or [Angle]:") == 0, "center start end asks for the end");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    expect(strcmp(shell.status, "Arc") == 0 && arc_stored(&drawing, 0.0, 0.0, 10.0, 0.0, 90.0),
+           "center start end stores 0 to 90");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify second point of arc or [Center]:") == 0, "the second prompt offers center");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    expect(strcmp(shell.status, "Specify center point of arc:") == 0 && shell.circle_kind == UCAD_ARC_SCE,
+           "center on the second prompt is start center end");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "Specify end point of arc or [Angle]:") == 0, "start center end asks for the end");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    expect(strcmp(shell.status, "Arc") == 0 && arc_stored(&drawing, 0.0, 0.0, 10.0, 0.0, 90.0),
+           "start center end stores 0 to 90");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "a");
+    expect(strcmp(shell.status, "Specify included angle:") == 0 && shell.circle_kind == UCAD_ARC_SCA,
+           "angle asks for the included angle");
+    ucad_shell_pick(&shell, &drawing, 1.0, 1.0, 0.0);
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 && shell.circle_kind == UCAD_ARC_SCA,
+           "a click is not an included angle");
+    submit_text(&shell, &view, &tune, &drawing, "0");
+    expect(strcmp(shell.status, "Arc does not exist.") == 0 && shell.draw_mode == UCAD_DRAW_ARC &&
+               count_kind(&drawing, UCAD_ENT_ARC) == 0,
+           "a zero included angle stays in the command");
+    submit_text(&shell, &view, &tune, &drawing, "360");
+    expect(strcmp(shell.status, "Arc does not exist.") == 0 && shell.draw_mode == UCAD_DRAW_ARC,
+           "a full turn stays in the command");
+    submit_text(&shell, &view, &tune, &drawing, "90");
+    expect(strcmp(shell.status, "Arc") == 0 && arc_stored(&drawing, 0.0, 0.0, 10.0, 0.0, 90.0),
+           "a positive included angle runs counterclockwise");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    submit_text(&shell, &view, &tune, &drawing, "c");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "a");
+    submit_text(&shell, &view, &tune, &drawing, "-90");
+    expect(strcmp(shell.status, "Arc") == 0 && arc_stored(&drawing, 0.0, 0.0, 10.0, 270.0, 0.0),
+           "a negative included angle is stored counterclockwise");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_arc(&drawing, 0.0, 0.0, 10.0, 0.0, 90.0), "an arc for the radius clamp");
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "0,-15");
+    expect(strcmp(shell.status, "Dimradius") == 0, "a radius on an arc is placed");
+    UcadDimGeom geom;
+    expect(ucad_dim_geom(&drawing, nth_kind(&drawing, UCAD_ENT_DIM, 0), &geom) && near(geom.arrow0[0], 10.0) &&
+               near(geom.arrow0[1], 0.0),
+           "a radius that misses the sweep snaps to the nearer end");
+    submit_text(&shell, &view, &tune, &drawing, "dimradius");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "15,15");
+    expect(ucad_dim_geom(&drawing, nth_kind(&drawing, UCAD_ENT_DIM, 1), &geom) &&
+               near(geom.arrow0[0], 10.0 / sqrt(2.0)) && near(geom.arrow0[1], 10.0 / sqrt(2.0)),
+           "a radius on the sweep stays on that ray");
+
+    expect_prefix(&shell, &view, &tune, &drawing, "a", "rc <x,y>: ", "a completes to arc");
+    expect_prefix(&shell, &view, &tune, &drawing, "c", "ircle <x,y>: ", "c still completes to circle");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strlen(shell.status) == 318 && strstr(shell.status, "arc") == NULL &&
+               strstr(shell.status, "dimdiameter") == NULL && strstr(shell.status, "dimangular") == NULL,
+           "help omits arc, dimdiameter, and dimangular");
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "arc");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "arc during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    ucad_drawing_free(&drawing);
+}
+
+static void test_dimdiameter(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    UcadDimGeom geom;
+    char error[128];
+
+    expect(!ucad_drawing_add_dim_diameter(&drawing, 0.0, 0.0, 10.0, 0.0, 0.0, NULL),
+           "a diameter on the center is refused");
+    expect(!ucad_drawing_add_dim_diameter(&drawing, 0.0, 0.0, 0.0, 15.0, 0.0, NULL),
+           "a zero diameter radius is refused");
+    expect(ucad_drawing_add_dim_diameter(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, NULL), "outside diameter");
+    expect(drawing.entities[0].kind == UCAD_ENT_DIM && drawing.entities[0].flags == UCAD_DIM_DIAMETER,
+           "a diameter dimension is marked");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.measure, 20.0) &&
+               strcmp(geom.text, "D20.0000") == 0 && near(geom.dim[2], 15.0) && near(geom.text_x, 15.0) &&
+               near(geom.text_y, 0.75) && near(geom.arrow0[0], 10.0) && near(geom.arrow0[2], 9.0) &&
+               near(geom.arrow1[0], -10.0) && near(geom.arrow1[2], -9.0),
+           "an outside diameter measures 20 and points both arrows outward");
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_diameter(&drawing, 0.0, 0.0, 10.0, 4.0, 0.0, NULL), "inside diameter");
+    expect(ucad_dim_geom(&drawing, &drawing.entities[0], &geom) && near(geom.text_x, 0.0) && near(geom.text_y, 0.75) &&
+               near(geom.arrow0[2], 11.0) && near(geom.arrow1[2], -11.0),
+           "an inside diameter centers the text and points both arrows inward");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0), "a circle for dimdiameter");
+    submit_text(&shell, &view, &tune, &drawing, "dimdiameter");
+    expect(strcmp(shell.status, "Select arc or circle:") == 0 && shell.pick_phase == UCAD_PICK_DIM_DIAMETER &&
+               shell.card_count == 1 && shell.cards[0] == UCAD_CARD_DIM,
+           "dimdiameter asks for an arc or a circle and opens the dimensions card");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_DIM_DIAMETER,
+           "a diameter miss stays on the prompt");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Ready") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 0,
+           "enter ends a diameter before a pick");
+    submit_text(&shell, &view, &tune, &drawing, "dimdiameter");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify dimension line location or [Text]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE,
+           "a point on the circle asks for the diameter line");
+    submit_text(&shell, &view, &tune, &drawing, "h");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "horizontal is not a diameter option");
+    submit_text(&shell, &view, &tune, &drawing, "90");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE,
+           "a bare number does not place a diameter");
+    submit_text(&shell, &view, &tune, &drawing, "+15");
+    expect(strcmp(shell.status, "Dimdiameter") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 1, "one diameter is placed");
+    expect(ucad_dim_geom(&drawing, nth_kind(&drawing, UCAD_ENT_DIM, 0), &geom) && near(geom.measure, 20.0) &&
+               strcmp(geom.text, "D20.0000") == 0 && near(geom.arrow0[0], 10.0) && near(geom.arrow0[1], 0.0),
+           "a marked length with no pointer places the diameter east");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_arc(&drawing, 0.0, 0.0, 10.0, 0.0, 90.0), "an arc for the diameter clamp");
+    submit_text(&shell, &view, &tune, &drawing, "dimdiameter");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "0,-15");
+    expect(strcmp(shell.status, "Dimdiameter") == 0, "a diameter on an arc is placed");
+    expect(ucad_dim_geom(&drawing, nth_kind(&drawing, UCAD_ENT_DIM, 0), &geom) && near(geom.arrow0[0], 10.0) &&
+               near(geom.arrow0[1], 0.0),
+           "a diameter that misses the sweep snaps the near arrow to the end");
+    submit_text(&shell, &view, &tune, &drawing, "dimdiameter");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    submit_text(&shell, &view, &tune, &drawing, "15,15");
+    expect(ucad_dim_geom(&drawing, nth_kind(&drawing, UCAD_ENT_DIM, 1), &geom) &&
+               near(geom.arrow0[0], 10.0 / sqrt(2.0)) && near(geom.arrow0[1], 10.0 / sqrt(2.0)),
+           "a diameter on the sweep is not snapped");
+
+    expect_prefix(&shell, &view, &tune, &drawing, "dimd", "iameter", "dimd completes to dimdiameter");
+    expect_prefix(&shell, &view, &tune, &drawing, "d", "imlinear", "d still completes to dimlinear");
+    expect_prefix(&shell, &view, &tune, &drawing, "di", "mlinear", "di still completes to dimlinear");
+    expect_prefix(&shell, &view, &tune, &drawing, "dim", "linear", "dim still completes to dimlinear");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "dimdiameter");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "dimdiameter during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_diameter(&drawing, 0.0, 0.0, 10.0, 15.0, 0.0, NULL), "save diameter");
+    int unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimdiameter.dxf", &unwritten, error, sizeof error) && unwritten == 0,
+           "a diameter writes");
+    expect(file_contains("/tmp/ucad-dimdiameter.dxf", "70\n3\n3\nSTANDARD\n") &&
+               file_contains("/tmp/ucad-dimdiameter.dxf", "15\n10\n25\n0\n") &&
+               file_contains("/tmp/ucad-dimdiameter.dxf", "D20.0000"),
+           "a diameter is group 70 value 3 with the arrow point and the D text");
+    UcadDrawing back;
+    ucad_drawing_init(&back);
+    expect(ucad_dxf_load(&back, "/tmp/ucad-dimdiameter.dxf", error, sizeof error), "a diameter reloads");
+    expect(nth_kind(&back, UCAD_ENT_INSERT, 0) && !nth_kind(&back, UCAD_ENT_DIM, 0),
+           "a saved diameter comes back as an insert");
+    remove("/tmp/ucad-dimdiameter.dxf");
+    ucad_drawing_free(&back);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "save a linear beside diameter");
+    unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimdiameter-linear.dxf", &unwritten, error, sizeof error) &&
+               unwritten == 0 && !file_contains("/tmp/ucad-dimdiameter-linear.dxf", "70\n3\n3\nSTANDARD\n"),
+           "a linear dimension does not take the diameter type");
+    remove("/tmp/ucad-dimdiameter-linear.dxf");
+    ucad_drawing_free(&drawing);
+}
+
+static void test_dimangular(void)
+{
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    tune.smooth_tau_sec = 0.0;
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    UcadDimGeom geom;
+    char error[128];
+    const double leg = 5.0 * sqrt(2.0);
+
+    expect(!ucad_drawing_add_dim_angular(&drawing, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 5.0, 0, NULL),
+           "a leg on the vertex is refused");
+    expect(!ucad_drawing_add_dim_angular(&drawing, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 0.0, 0, NULL),
+           "a zero angular radius is refused");
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_line(&drawing, 0.0, 0.0, 0.0, 10.0),
+           "two lines for an angle");
+    submit_text(&shell, &view, &tune, &drawing, "dimangular");
+    expect(strcmp(shell.status, "Select arc, circle, line, or <specify vertex>:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_ANGULAR && shell.card_count == 1 && shell.cards[0] == UCAD_CARD_DIM,
+           "dimangular asks for an object and opens the dimensions card");
+    submit_text(&shell, &view, &tune, &drawing, "1,1");
+    expect(strcmp(shell.status, "No object.") == 0 && shell.pick_phase == UCAD_PICK_DIM_ANGULAR,
+           "an angular miss stays on the prompt");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    expect(strcmp(shell.status, "Select second line:") == 0 && shell.pick_phase == UCAD_PICK_DIM_ANGULAR_LINE,
+           "the first line asks for the second");
+    submit_text(&shell, &view, &tune, &drawing, "0,5");
+    expect(strcmp(shell.status, "Specify dimension arc line location or [Text]:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE,
+           "two lines ask for the dimension arc");
+    submit_text(&shell, &view, &tune, &drawing, "90");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "a bare number does not place an angle");
+    submit_text(&shell, &view, &tune, &drawing, "h");
+    expect(strcmp(shell.status, "Point or option keyword required.") == 0, "horizontal is not an angular option");
+    submit_text(&shell, &view, &tune, &drawing, "5,5");
+    expect(strcmp(shell.status, "Dimangular") == 0 && count_kind(&drawing, UCAD_ENT_DIM) == 1, "one angle is placed");
+    const UcadEntity *dim = nth_kind(&drawing, UCAD_ENT_DIM, 0);
+    expect(dim && dim->flags == UCAD_DIM_ANGULAR && near(dim->x, 0.0) && near(dim->y, 0.0) && near(dim->x2, 10.0) &&
+               near(dim->y2, 0.0) && near(dim->u0, 0.0) && near(dim->u1, 10.0) && dim->extra0 == 0 &&
+               near(dim->u2, leg),
+           "two lines store the vertex, the far ends, and the place radius");
+    expect(ucad_dim_geom(&drawing, dim, &geom) && near(geom.measure, 90.0) && strcmp(geom.text, "90") == 0,
+           "two lines measure 90");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_line(&drawing, 0.0, 0.0, 10.0, 0.0) && ucad_drawing_add_line(&drawing, 0.0, 1.0, 10.0, 1.0),
+           "parallel lines");
+    submit_text(&shell, &view, &tune, &drawing, "dimangular");
+    submit_text(&shell, &view, &tune, &drawing, "5,0");
+    submit_text(&shell, &view, &tune, &drawing, "5,1");
+    expect(strcmp(shell.status, "Lines are parallel.") == 0 && shell.pick_phase == UCAD_PICK_DIM_ANGULAR_LINE &&
+               count_kind(&drawing, UCAD_ENT_DIM) == 0,
+           "parallel lines stay on the second line");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    submit_text(&shell, &view, &tune, &drawing, "dimangular");
+    submit_text(&shell, &view, &tune, &drawing, "");
+    expect(strcmp(shell.status, "Specify angle vertex:") == 0 && shell.pick_phase == UCAD_PICK_DIM_ANGULAR_VERTEX,
+           "enter starts the three-point angle");
+    submit_text(&shell, &view, &tune, &drawing, "0,0");
+    expect(strcmp(shell.status, "Specify first angle endpoint:") == 0, "the vertex asks for the first end");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify second angle endpoint:") == 0, "the first end asks for the second");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    submit_text(&shell, &view, &tune, &drawing, "5,5");
+    dim = nth_kind(&drawing, UCAD_ENT_DIM, 0);
+    expect(strcmp(shell.status, "Dimangular") == 0 && dim && near(dim->x, 0.0) && near(dim->x2, 10.0) &&
+               near(dim->u0, 0.0) && near(dim->u1, 10.0) && dim->extra0 == 0 && near(dim->u2, leg) &&
+               ucad_dim_geom(&drawing, dim, &geom) && near(geom.measure, 90.0) && strcmp(geom.text, "90") == 0,
+           "three points store the same 90 degree wedge");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_circle(&drawing, 0.0, 0.0, 10.0), "a circle for an angle");
+    submit_text(&shell, &view, &tune, &drawing, "dimangular");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(strcmp(shell.status, "Specify second angle endpoint:") == 0 &&
+               shell.pick_phase == UCAD_PICK_DIM_ANGULAR_SECOND,
+           "a circle asks for the second end");
+    submit_text(&shell, &view, &tune, &drawing, "0,10");
+    submit_text(&shell, &view, &tune, &drawing, "5,5");
+    dim = nth_kind(&drawing, UCAD_ENT_DIM, 0);
+    expect(dim && near(dim->x2, 10.0) && near(dim->y2, 0.0) && near(dim->u0, 0.0) && near(dim->u1, 10.0) &&
+               near(dim->u2, leg) && ucad_dim_geom(&drawing, dim, &geom) && near(geom.measure, 90.0),
+           "a circle angle uses the place radius, not the circle radius");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    ucad_shell_init(&shell);
+    shell.osnap_on = 0;
+    expect(ucad_drawing_add_arc(&drawing, 0.0, 0.0, 10.0, 0.0, 90.0), "an arc for a fixed angle");
+    submit_text(&shell, &view, &tune, &drawing, "dimangular");
+    submit_text(&shell, &view, &tune, &drawing, "10,0");
+    expect(shell.pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE, "an arc goes straight to the dimension arc");
+    submit_text(&shell, &view, &tune, &drawing, "20,20");
+    dim = nth_kind(&drawing, UCAD_ENT_DIM, 0);
+    expect(dim && dim->extra0 == 0 && near(dim->u2, 20.0 * sqrt(2.0)) && near(dim->x2, 10.0) && near(dim->u0, 0.0) &&
+               near(dim->u1, 10.0) && ucad_dim_geom(&drawing, dim, &geom) && near(geom.measure, 90.0),
+           "an arc keeps its sweep and the place sets the radius");
+    drawing.entities[drawing.ent_count - 1].selected = 1;
+    double kept = drawing.entities[drawing.ent_count - 1].u2;
+    expect(ucad_entities_rotate(&drawing, 0.0, 0.0, 90.0, 0) == 1, "rotate the angle");
+    dim = nth_kind(&drawing, UCAD_ENT_DIM, 0);
+    expect(dim && near(dim->u2, kept) && ucad_dim_geom(&drawing, dim, &geom) && near(geom.measure, 90.0),
+           "rotating an angle keeps the radius and the measure");
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_angular(&drawing, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 20.0 * sqrt(2.0), 0, NULL),
+           "an angle to mirror");
+    drawing.entities[0].selected = 1;
+    expect(ucad_entities_mirror(&drawing, 0.0, 0.0, 1.0, 0.0, 0) == 1, "mirror the angle across the x axis");
+    expect(drawing.entities[0].extra0 == 1 && ucad_dim_geom(&drawing, &drawing.entities[0], &geom) &&
+               near(geom.measure, 90.0),
+           "mirroring an angle flips the wedge and keeps the measure");
+
+    expect_prefix(&shell, &view, &tune, &drawing, "dima", "ngular", "dima completes to dimangular");
+    expect_prefix(&shell, &view, &tune, &drawing, "di", "mlinear", "di still completes to dimlinear beside dimangular");
+    expect_prefix(&shell, &view, &tune, &drawing, "dim", "linear", "dim still completes to dimlinear beside dimangular");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+    submit_text(&shell, &view, &tune, &drawing, "help");
+    expect(strlen(shell.status) == 318 && strstr(shell.status, "dimangular") == NULL, "help omits dimangular");
+    submit_text(&shell, &view, &tune, &drawing, "line");
+    submit_text(&shell, &view, &tune, &drawing, "dimangular");
+    expect(shell.draw_mode == UCAD_DRAW_LINE && strcmp(shell.status, "Point or option keyword required.") == 0,
+           "dimangular during line is a point keyword");
+    ucad_shell_key(&shell, UCAD_KEY_ESCAPE, 1);
+
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_angular(&drawing, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, leg, 0, NULL), "save angle");
+    int unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimangular.dxf", &unwritten, error, sizeof error) && unwritten == 0 &&
+               file_contains("/tmp/ucad-dimangular.dxf", "70\n5\n3\nSTANDARD\n"),
+           "an angle is group 70 value 5");
+    UcadDrawing back;
+    ucad_drawing_init(&back);
+    expect(ucad_dxf_load(&back, "/tmp/ucad-dimangular.dxf", error, sizeof error), "an angle reloads");
+    expect(nth_kind(&back, UCAD_ENT_INSERT, 0) && !nth_kind(&back, UCAD_ENT_DIM, 0),
+           "a saved angle comes back as an insert");
+    remove("/tmp/ucad-dimangular.dxf");
+    ucad_drawing_free(&back);
+    ucad_drawing_free(&drawing);
+    ucad_drawing_init(&drawing);
+    expect(ucad_drawing_add_dim_linear(&drawing, 0.0, 0.0, 10.0, 0.0, 5.0, 2.0, 0.0, NULL), "save a linear beside an angle");
+    unwritten = -1;
+    expect(ucad_dxf_save(&drawing, "/tmp/ucad-dimangular-linear.dxf", &unwritten, error, sizeof error) &&
+               unwritten == 0 && !file_contains("/tmp/ucad-dimangular-linear.dxf", "70\n5\n3\nSTANDARD\n"),
+           "a linear dimension does not take the angular type");
+    remove("/tmp/ucad-dimangular-linear.dxf");
+    ucad_drawing_free(&drawing);
+}
+
 int ucad_self_test(void)
 {
     g_failed = 0;
@@ -12588,6 +14314,8 @@ int ucad_self_test(void)
     test_units();
     test_hatch();
     test_settings();
+    test_config();
+    test_measure();
     test_text();
     test_line_style();
     test_circles();
@@ -12599,6 +14327,10 @@ int ucad_self_test(void)
     test_mirror();
     test_rotate();
     test_dimlinear();
+    test_dimradius();
+    test_arc();
+    test_dimdiameter();
+    test_dimangular();
     test_dxfio();
     test_card_menu();
     test_erase();

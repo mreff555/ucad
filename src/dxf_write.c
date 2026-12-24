@@ -754,6 +754,31 @@ static void write_dim_text(Writer *w, const UcadDrawing *drawing, const UcadEnti
     emit_pair(w, 1, geom->text);
 }
 
+static void write_dim_arc(Writer *w, const UcadDrawing *drawing, const UcadEntity *look, const UcadDimGeom *geom)
+{
+    if (!geom->arc_dim || !(geom->arc_r > 0.0)) {
+        return;
+    }
+    double sweep = (geom->arc_a1 - geom->arc_a0) * (180.0 / k_pi);
+    double start = geom->arc_a0 * (180.0 / k_pi);
+    start = fmod(start, 360.0);
+    if (start < 0.0) {
+        start += 360.0;
+    }
+    double end = fmod(start + sweep, 360.0);
+    if (end < 0.0) {
+        end += 360.0;
+    }
+    UcadEntity arc = *look;
+    arc.kind = UCAD_ENT_ARC;
+    arc.x = geom->arc_cx;
+    arc.y = geom->arc_cy;
+    arc.u0 = geom->arc_r;
+    arc.u1 = start;
+    arc.u2 = end;
+    write_entity(w, drawing, &arc);
+}
+
 static void write_dim_block(Writer *w, const UcadDrawing *drawing, const UcadEntity *entity, const UcadDimGeom *geom)
 {
     char name[32];
@@ -766,6 +791,26 @@ static void write_dim_block(Writer *w, const UcadDrawing *drawing, const UcadEnt
     emit_real(w, 10, 0.0);
     emit_real(w, 20, 0.0);
     emit_pair(w, 3, name);
+    if (geom->arc_dim) {
+        write_dim_line(w, drawing, &look, geom->ext0[0], geom->ext0[1], geom->ext0[2], geom->ext0[3]);
+        write_dim_line(w, drawing, &look, geom->ext1[0], geom->ext1[1], geom->ext1[2], geom->ext1[3]);
+        write_dim_arc(w, drawing, &look, geom);
+        write_dim_solid(w, drawing, &look, geom->arrow0);
+        write_dim_solid(w, drawing, &look, geom->arrow1);
+        write_dim_text(w, drawing, &look, geom);
+        emit_pair(w, 0, "ENDBLK");
+        return;
+    }
+    if (geom->radial) {
+        write_dim_line(w, drawing, &look, geom->dim[0], geom->dim[1], geom->dim[2], geom->dim[3]);
+        write_dim_solid(w, drawing, &look, geom->arrow0);
+        if (!geom->one_arrow) {
+            write_dim_solid(w, drawing, &look, geom->arrow1);
+        }
+        write_dim_text(w, drawing, &look, geom);
+        emit_pair(w, 0, "ENDBLK");
+        return;
+    }
     write_dim_line(w, drawing, &look, geom->ext0[0], geom->ext0[1], geom->ext0[2], geom->ext0[3]);
     write_dim_line(w, drawing, &look, geom->ext1[0], geom->ext1[1], geom->ext1[2], geom->ext1[3]);
     write_dim_line(w, drawing, &look, geom->dim[0], geom->dim[1], geom->dim[2], geom->dim[3]);
@@ -789,6 +834,49 @@ static void write_dimension(Writer *w, const UcadDrawing *drawing, const UcadEnt
     double x2 = 0.0;
     double y2 = 0.0;
     ucad_line_world(entity, &x1, &y1, &x2, &y2);
+    if (entity->flags == UCAD_DIM_RADIUS || entity->flags == UCAD_DIM_DIAMETER) {
+        emit_pair(w, 0, "DIMENSION");
+        emit_common(w, drawing, entity);
+        emit_pair(w, 2, name);
+        emit_real(w, 10, x1);
+        emit_real(w, 20, y1);
+        emit_real(w, 11, geom.text_x);
+        emit_real(w, 21, geom.text_y);
+        emit_real(w, 15, x2);
+        emit_real(w, 25, y2);
+        emit_int(w, 70, entity->flags == UCAD_DIM_DIAMETER ? 3 : 4);
+        const char *radial_over = ent_str(drawing, entity->text0);
+        if (radial_over[0]) {
+            emit_pair(w, 1, radial_over);
+        }
+        emit_pair(w, 3, "STANDARD");
+        return;
+    }
+    if (entity->flags == UCAD_DIM_ANGULAR) {
+        double mid = (geom.arc_a0 + geom.arc_a1) * 0.5;
+        double ax = geom.arc_cx + geom.arc_r * cos(mid);
+        double ay = geom.arc_cy + geom.arc_r * sin(mid);
+        emit_pair(w, 0, "DIMENSION");
+        emit_common(w, drawing, entity);
+        emit_pair(w, 2, name);
+        emit_real(w, 10, ax);
+        emit_real(w, 20, ay);
+        emit_real(w, 11, geom.text_x);
+        emit_real(w, 21, geom.text_y);
+        emit_real(w, 13, x2);
+        emit_real(w, 23, y2);
+        emit_real(w, 14, entity->u0);
+        emit_real(w, 24, entity->u1);
+        emit_real(w, 15, x1);
+        emit_real(w, 25, y1);
+        emit_int(w, 70, 5);
+        const char *angle_over = ent_str(drawing, entity->text0);
+        if (angle_over[0]) {
+            emit_pair(w, 1, angle_over);
+        }
+        emit_pair(w, 3, "STANDARD");
+        return;
+    }
     emit_pair(w, 0, "DIMENSION");
     emit_common(w, drawing, entity);
     emit_pair(w, 2, name);

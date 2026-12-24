@@ -15,6 +15,16 @@ typedef struct FilletUndo {
     int arc;
 } FilletUndo;
 
+void ucad_shell_set_aim(UcadShell *shell, double x, double y)
+{
+    if (!shell || !isfinite(x) || !isfinite(y)) {
+        return;
+    }
+    shell->aim_x = x;
+    shell->aim_y = y;
+    shell->aim_valid = 1;
+}
+
 void ucad_shell_init(UcadShell *shell)
 {
     memset(shell, 0, sizeof(*shell));
@@ -1001,12 +1011,29 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
     geom->palette = 0;
     geom->pal_kind = 0;
     geom->pal_rows = 0;
+    geom->pal_extra = 0;
+    geom->pal_extra_h = 0.0f;
     if (!shell || !shell->palette_on || !layout) {
+        return;
+    }
+    /* Line color keeps ByLayer and ByBlock above the swatches. Hatch keeps None.
+       The layer grid has no extra rows, so its cells stay where they were. */
+    int mode = shell->palette_on;
+    int owner = UCAD_CARD_LAYERS;
+    int extra = 0;
+    int color_grid = mode == 1 || mode == 4 || mode == 5;
+    if (mode == 4) {
+        owner = UCAD_CARD_LINE;
+        extra = 2;
+    } else if (mode == 5) {
+        owner = UCAD_CARD_HATCH;
+        extra = 1;
+    } else if (mode != 1 && mode != 2 && mode != 3) {
         return;
     }
     int card = -1;
     for (int i = 0; i < geom->ncard; i++) {
-        if (geom->cards[i].kind == UCAD_CARD_LAYERS) {
+        if (geom->cards[i].kind == owner) {
             card = i;
         }
     }
@@ -1016,21 +1043,58 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
     float scale = layout->scale > 0.0f ? layout->scale : 1.0f;
     float pad = 8.0f * scale;
     float header = geom->header > 0.0f ? geom->header : snap(22.0f, scale);
-    int kind = shell->palette_on;
+    const UcadCardGeom *owner_card = &geom->cards[card];
+    float anchor_y = 0.0f;
+    if (mode == 4 || mode == 5) {
+        UcadUnitsBoxes boxes;
+        int field = -1;
+        if (mode == 4) {
+            ucad_line_boxes(scale, owner_card->x, &boxes);
+            int count = ucad_line_row_count(shell->line_open);
+            for (int i = 0; i < count; i++) {
+                if (ucad_line_row_kind(shell->line_open, i) == UCAD_LINE_COLOR) {
+                    field = i;
+                    break;
+                }
+            }
+        } else {
+            ucad_hatch_boxes(scale, owner_card->x, &boxes);
+            int count = ucad_hatch_row_count(shell->hatch_open);
+            for (int i = 0; i < count; i++) {
+                if (ucad_hatch_row_kind(shell->hatch_open, i) == UCAD_HATCH_COLOR) {
+                    field = i;
+                    break;
+                }
+            }
+        }
+        if (field < 0 || boxes.row_h <= 0.0f) {
+            return;
+        }
+        anchor_y = owner_card->y + boxes.pad + (float)field * boxes.row_h;
+    } else {
+        UcadLayerBoxes boxes;
+        ucad_layer_boxes(scale, owner_card->x, &boxes);
+        int index = shell->palette_layer;
+        if (index < 0) {
+            index = 0;
+        }
+        anchor_y = owner_card->y + boxes.pad + (float)(index + 1) * boxes.row_h;
+    }
     float cell = 0.0f;
     float gap = 0.0f;
     float width = 0.0f;
     float height = 0.0f;
+    float extra_h = 0.0f;
     int rows = 0;
-    if (kind == 2 || kind == 3) {
+    if (!color_grid) {
         int layer = shell->palette_layer;
-        rows = kind == 2 ? ucad_ltype_choice_count(drawing) : ucad_lineweight_choice_count(drawing, layer);
+        rows = mode == 2 ? ucad_ltype_choice_count(drawing) : ucad_lineweight_choice_count(drawing, layer);
         float text_scale = panel_text_scale(scale);
         float row_h = 8.0f * text_scale + 4.0f * scale;
-        float widest = ucad_text_width(kind == 2 ? "Continuous" : "2.11 mm", text_scale);
+        float widest = ucad_text_width(mode == 2 ? "Continuous" : "2.11 mm", text_scale);
         for (int i = 0; i < rows; i++) {
             char label[256];
-            if (kind == 2) {
+            if (mode == 2) {
                 ucad_ltype_choice_text(drawing, i, label, sizeof label);
             } else {
                 ucad_lineweight_choice_text(drawing, layer, i, label, sizeof label);
@@ -1048,7 +1112,6 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
         width = pad * 2.0f + widest + 16.0f * scale;
         height = header + pad + (float)rows * row_h + pad;
     } else {
-        kind = 1;
         cell = snap(11.0f, scale);
         if (cell < 8.0f) {
             cell = 8.0f;
@@ -1059,11 +1122,15 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
         }
         width = pad * 2.0f + 24.0f * cell + 23.0f * gap;
         height = header + pad + 12.0f * cell + 11.0f * gap + pad;
+        if (extra > 0) {
+            extra_h = 8.0f * panel_text_scale(scale) + 4.0f * scale;
+            height += (float)extra * extra_h;
+        }
     }
     float window_gap = ucad_chrome_gap(scale);
     float window_w = layout->status.x + layout->status.w + window_gap;
     float window_h = layout->status.y + layout->status.h + window_gap;
-    if ((kind == 2 || kind == 3) && cell > 0.0f) {
+    if (!color_grid && cell > 0.0f) {
         float max_h = window_h - 2.0f * window_gap;
         if (height > max_h) {
             float room = max_h - header - pad - pad;
@@ -1074,8 +1141,7 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
             height = header + pad + (float)rows * cell + pad;
         }
     }
-    const UcadCardGeom *layer_card = &geom->cards[card];
-    float x = layer_card->x - window_gap - width;
+    float x = owner_card->x - window_gap - width;
     if (x < window_gap) {
         x = window_gap;
     }
@@ -1085,14 +1151,7 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
     if (x < 0.0f) {
         x = 0.0f;
     }
-    UcadLayerBoxes boxes;
-    ucad_layer_boxes(scale, layer_card->x, &boxes);
-    int index = shell->palette_layer;
-    if (index < 0) {
-        index = 0;
-    }
-    float row_y = layer_card->y + boxes.pad + (float)(index + 1) * boxes.row_h;
-    float y = row_y;
+    float y = anchor_y;
     if (y + height > window_h - window_gap) {
         y = window_h - window_gap - height;
     }
@@ -1100,8 +1159,10 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
         y = window_gap;
     }
     geom->palette = 1;
-    geom->pal_kind = kind;
+    geom->pal_kind = color_grid ? 1 : mode;
     geom->pal_rows = rows;
+    geom->pal_extra = extra;
+    geom->pal_extra_h = extra > 0 ? extra_h : 0.0f;
     geom->pal_x = x;
     geom->pal_y = y;
     geom->pal_w = width;
@@ -1110,7 +1171,7 @@ static void palette_place(const UcadShell *shell, const UcadLayout *layout, cons
     geom->pal_gap = gap;
     geom->pal_header = header;
     geom->pal_grid_x = x + pad;
-    geom->pal_grid_y = y + header + pad;
+    geom->pal_grid_y = y + header + pad + (extra > 0 ? (float)extra * extra_h : 0.0f);
 }
 
 static int units_menu_section(int menu)
@@ -1233,7 +1294,7 @@ static int hatch_menu_section(int menu)
 static void hatch_menu_place(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
                              UcadPanelGeom *geom)
 {
-    if (!shell || !shell->hatch_menu || !layout) {
+    if (!shell || !shell->hatch_menu || !layout || shell->hatch_menu == UCAD_HATCH_MENU_COLOR) {
         return;
     }
     int section = hatch_menu_section(shell->hatch_menu);
@@ -1414,7 +1475,7 @@ static int line_menu_section(int menu)
 static void line_menu_place(const UcadShell *shell, const UcadLayout *layout, const UcadDrawing *drawing,
                             UcadPanelGeom *geom)
 {
-    if (!shell || !shell->line_menu || !layout) {
+    if (!shell || !shell->line_menu || !layout || shell->line_menu == UCAD_LINE_MENU_COLOR) {
         return;
     }
     int section = line_menu_section(shell->line_menu);
@@ -1883,8 +1944,43 @@ int ucad_panel_hit(const UcadShell *shell, const UcadLayout *layout, const UcadD
     }
     if (geom.palette && hit) {
         if (geom.pal_kind == 1) {
+            if (shell && geom.pal_extra > 0 && geom.pal_extra_h > 0.0f) {
+                float top = geom.pal_grid_y - (float)geom.pal_extra * geom.pal_extra_h;
+                if (x >= geom.pal_x && x < geom.pal_x + geom.pal_w && y >= top && y < geom.pal_grid_y) {
+                    int row = (int)((y - top) / geom.pal_extra_h);
+                    if (row >= 0 && row < geom.pal_extra) {
+                        hit->card = -1;
+                        if (shell->palette_on == 4) {
+                            hit->action = UCAD_PANEL_LINE;
+                            hit->part = UCAD_LINE_CHOICE;
+                            hit->value = row;
+                            return 1;
+                        }
+                        if (shell->palette_on == 5) {
+                            hit->action = UCAD_PANEL_HATCH;
+                            hit->part = UCAD_HATCH_CHOICE;
+                            hit->value = row;
+                            return 1;
+                        }
+                    }
+                }
+            }
             int aci = ucad_palette_aci_at(&geom, x, y);
             if (aci > 0) {
+                if (shell && shell->palette_on == 4) {
+                    hit->action = UCAD_PANEL_LINE;
+                    hit->card = -1;
+                    hit->part = UCAD_LINE_CHOICE;
+                    hit->value = aci + 1;
+                    return 1;
+                }
+                if (shell && shell->palette_on == 5) {
+                    hit->action = UCAD_PANEL_HATCH;
+                    hit->card = -1;
+                    hit->part = UCAD_HATCH_CHOICE;
+                    hit->value = aci;
+                    return 1;
+                }
                 hit->action = UCAD_PANEL_LAYER;
                 hit->part = UCAD_LAYER_SWATCH;
                 hit->value = aci;
@@ -2846,6 +2942,23 @@ static int commit_hatch_edit(UcadShell *shell, UcadDrawing *drawing)
     return ok;
 }
 
+static void open_hatch_color(UcadShell *shell)
+{
+    shell->hatch_edit = 0;
+    shell->units_menu = 0;
+    shell->text_menu = 0;
+    shell->line_menu = 0;
+    shell->dims_menu = 0;
+    shell->file_menu = 0;
+    shell->file_edit = 0;
+    shell->hatch_menu = 0;
+    if (shell->palette_on == 5) {
+        shell->palette_on = 0;
+        return;
+    }
+    shell->palette_on = 5;
+}
+
 static void open_hatch_menu(UcadShell *shell, const UcadDrawing *drawing, int menu)
 {
     shell->hatch_edit = 0;
@@ -2855,6 +2968,9 @@ static void open_hatch_menu(UcadShell *shell, const UcadDrawing *drawing, int me
     shell->dims_menu = 0;
     shell->file_menu = 0;
     shell->file_edit = 0;
+    if (shell->palette_on == 5) {
+        shell->palette_on = 0;
+    }
     if (shell->hatch_menu == menu) {
         shell->hatch_menu = 0;
         return;
@@ -2897,8 +3013,14 @@ void ucad_hatch_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit
     }
     if (hit->part == UCAD_HATCH_CHOICE) {
         int menu = shell->hatch_menu;
+        if (shell->palette_on == 5) {
+            menu = UCAD_HATCH_MENU_COLOR;
+        }
         if (ucad_hatch_apply_choice(drawing, menu, hit->value)) {
             shell->hatch_menu = 0;
+            if (shell->palette_on == 5) {
+                shell->palette_on = 0;
+            }
         }
         return;
     }
@@ -2923,6 +3045,9 @@ void ucad_hatch_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit
         if (!(shell->hatch_open & bit) && hatch_menu_section(shell->hatch_menu) == bit) {
             shell->hatch_menu = 0;
         }
+        if (!(shell->hatch_open & bit) && bit == UCAD_HATCH_OPEN_APPEAR && shell->palette_on == 5) {
+            shell->palette_on = 0;
+        }
         if (!(shell->hatch_open & bit) && hatch_edit_section(shell->hatch_edit) == bit) {
             shell->hatch_edit = 0;
         }
@@ -2944,6 +3069,10 @@ void ucad_hatch_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit
         return;
     }
     int menu = ucad_hatch_menu_for(hit->part);
+    if (menu == UCAD_HATCH_MENU_COLOR) {
+        open_hatch_color(shell);
+        return;
+    }
     if (menu) {
         open_hatch_menu(shell, drawing, menu);
         return;
@@ -3557,7 +3686,9 @@ void ucad_panel_close_card(UcadShell *shell, int index)
             (size_t)(shell->card_count - index - 1) * sizeof shell->cards[0]);
     if (kind == UCAD_CARD_LAYERS) {
         shell->layer_edit = 0;
-        shell->palette_on = 0;
+        if (shell->palette_on >= 1 && shell->palette_on <= 3) {
+            shell->palette_on = 0;
+        }
     }
     if (kind == UCAD_CARD_UNITS) {
         shell->units_menu = 0;
@@ -3568,6 +3699,9 @@ void ucad_panel_close_card(UcadShell *shell, int index)
         shell->hatch_menu = 0;
         shell->hatch_edit = 0;
         shell->hatch_scroll = 0;
+        if (shell->palette_on == 5) {
+            shell->palette_on = 0;
+        }
     }
     if (kind == UCAD_CARD_TEXT) {
         shell->text_menu = 0;
@@ -3578,6 +3712,9 @@ void ucad_panel_close_card(UcadShell *shell, int index)
         shell->line_menu = 0;
         shell->line_edit = 0;
         shell->line_scroll = 0;
+        if (shell->palette_on == 4) {
+            shell->palette_on = 0;
+        }
     }
     if (kind == UCAD_CARD_DIM) {
         shell->dims_menu = 0;
@@ -3860,11 +3997,15 @@ int ucad_shell_text(UcadShell *shell, unsigned codepoint)
 /* Alphabetical, so the first prefix match is the shortest name. */
 static const char *k_commands[] = {
     "-units",
+    "arc",
     "break",
     "circle",
     "close",
     "copy",
+    "dimangular",
+    "dimdiameter",
     "dimlinear",
+    "dimradius",
     "dstyle",
     "dxfcvt",
     "erase",
@@ -3894,6 +4035,10 @@ static const char *k_commands[] = {
     "save",
     "sens",
     "settings",
+    "settingsglobalload",
+    "settingsglobalsave",
+    "settingsprojectload",
+    "settingsprojectsave",
     "smooth",
     "snap",
     "text",
@@ -3937,7 +4082,9 @@ static const char *match_command(const char *token, int token_len)
        "te" matches text. "tra" still matches trackpad.
        "h" stays help. "ha" matches hatch, which sorts ahead of help.
        "m" stays move. "mi" matches mirror, which sorts ahead of move.
-       "mt" matches mtext. "cp" is copy. "c" still matches circle, which sorts first. */
+       "mt" matches mtext. "cp" is copy. "c" still matches circle, which sorts first.
+       "sgs", "sgl", "sps", and "spl" are exact aliases. "sg" and "sp" stay unmatched,
+       so "s" is still save and "sna" is still snap. */
     if (token_len == 2 && tolower((unsigned char)token[0]) == 't' && tolower((unsigned char)token[1]) == 'r') {
         return "trim";
     }
@@ -3952,6 +4099,30 @@ static const char *match_command(const char *token, int token_len)
     }
     if (token_len == 2 && tolower((unsigned char)token[0]) == 'c' && tolower((unsigned char)token[1]) == 'p') {
         return "copy";
+    }
+    if (token_len == 3 && tolower((unsigned char)token[0]) == 's' && tolower((unsigned char)token[1]) == 'g' &&
+        tolower((unsigned char)token[2]) == 's') {
+        return "settingsglobalsave";
+    }
+    if (token_len == 3 && tolower((unsigned char)token[0]) == 's' && tolower((unsigned char)token[1]) == 'g' &&
+        tolower((unsigned char)token[2]) == 'l') {
+        return "settingsglobalload";
+    }
+    if (token_len == 3 && tolower((unsigned char)token[0]) == 's' && tolower((unsigned char)token[1]) == 'p' &&
+        tolower((unsigned char)token[2]) == 's') {
+        return "settingsprojectsave";
+    }
+    if (token_len == 3 && tolower((unsigned char)token[0]) == 's' && tolower((unsigned char)token[1]) == 'p' &&
+        tolower((unsigned char)token[2]) == 'l') {
+        return "settingsprojectload";
+    }
+    /* dimangular sorts ahead of dimlinear. d, di, and dim stay dimlinear.
+       dima is dimangular, dimd is dimdiameter, diml is dimlinear, and dimr is dimradius. */
+    if ((token_len == 1 && tolower((unsigned char)token[0]) == 'd') ||
+        (token_len == 2 && tolower((unsigned char)token[0]) == 'd' && tolower((unsigned char)token[1]) == 'i') ||
+        (token_len == 3 && tolower((unsigned char)token[0]) == 'd' && tolower((unsigned char)token[1]) == 'i' &&
+         tolower((unsigned char)token[2]) == 'm')) {
+        return "dimlinear";
     }
     int count = (int)(sizeof k_commands / sizeof k_commands[0]);
     for (int i = 0; i < count; i++) {
@@ -4117,7 +4288,7 @@ static void command_value(const UcadShell *shell, const char *name, const UcadVi
         }
         ucad_lineweight_text(weight, out, out_n);
     } else if (strcmp(name, "line") == 0 || strcmp(name, "rect") == 0 || strcmp(name, "rectangle") == 0 ||
-               strcmp(name, "circle") == 0) {
+               strcmp(name, "circle") == 0 || strcmp(name, "arc") == 0) {
         snprintf(out, out_n, "x,y");
     } else if (strcmp(name, "snap") == 0) {
         format_snap(shell, out, out_n);
@@ -4384,6 +4555,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
             shell->rotate_copy = 0;
             shell->rotate_ref = 0.0;
             shell->dim_lock = -1;
+            shell->dim_radial = 0;
             shell->dim_angle = 0.0;
             shell->dim_text[0] = 0;
             shell->pick_phase = UCAD_PICK_NONE;
@@ -4423,6 +4595,7 @@ int ucad_shell_key(UcadShell *shell, int key, int pressed)
         shell->rotate_copy = 0;
         shell->rotate_ref = 0.0;
         shell->dim_lock = -1;
+        shell->dim_radial = 0;
         shell->dim_angle = 0.0;
         shell->dim_text[0] = 0;
         shell->pick_phase = UCAD_PICK_NONE;
@@ -4573,18 +4746,148 @@ static int take_token(const char *text, char *out, size_t out_n, const char **ne
     return 1;
 }
 
-static int point_from_token(const char *token, int have_last, double last_x, double last_y, double *x,
-                            double *y)
+static const char *point_fail(int got)
 {
-    const char *p = token;
+    if (got == -2) {
+        return "Drawing unit is unitless";
+    }
+    if (got < 0) {
+        return "No previous point.";
+    }
+    return NULL;
+}
+
+/* A bare number on a dimension prompt is not a distance. +2" and 45mm are. */
+static int marked_length(const char *token)
+{
+    const char *p = token ? token : "";
+    if (*p == '+' || *p == '@') {
+        return 1;
+    }
+    char *end = NULL;
+    strtod(p, &end);
+    return end != p && *end != 0;
+}
+
+/* 1 when the whole token is one length. @ is allowed. A comma or an angle is not. */
+static int direct_length(const UcadDrawing *drawing, const char *token, double *value)
+{
+    const char *p = token ? token : "";
+    if (*p == '@') {
+        p++;
+    }
+    const char *end = NULL;
+    int got = ucad_parse_measure(drawing, p, value, &end, NULL, 0);
+    if (got == 0 || !end || *end != 0) {
+        return 0;
+    }
+    if (got < 0) {
+        return -1;
+    }
+    return 1;
+}
+
+static double wrap_pi(double angle)
+{
+    const double turn = 2.0 * k_pi;
+    while (angle > k_pi) {
+        angle -= turn;
+    }
+    while (angle < -k_pi) {
+        angle += turn;
+    }
+    return angle;
+}
+
+/* Radians folded into [0, 2pi). */
+static double wrap_pos(double angle)
+{
+    const double turn = 2.0 * k_pi;
+    if (!isfinite(angle)) {
+        return 0.0;
+    }
+    angle = fmod(angle, turn);
+    if (angle < 0.0) {
+        angle += turn;
+    }
+    if (!(angle < turn)) {
+        angle = 0.0;
+    }
+    return angle;
+}
+
+/* Inside this cone, a typed distance runs on an axis or on the last segment. */
+static const double k_distance_lock = 15.0 * (3.141592653589793 / 180.0);
+
+static double lock_distance_angle(const UcadShell *shell, double ang)
+{
+    double best = ang;
+    double best_d = k_distance_lock + 1.0;
+    for (int i = 0; i < 4; i++) {
+        double axis = (double)i * (k_pi / 2.0);
+        double d = fabs(wrap_pi(ang - axis));
+        if (d <= k_distance_lock && d < best_d) {
+            best = axis;
+            best_d = d;
+        }
+    }
+    if (shell->draw_mode == UCAD_DRAW_LINE && shell->travel_valid) {
+        double len = hypot(shell->travel_x, shell->travel_y);
+        if (len > 1e-12) {
+            double travel = atan2(shell->travel_y, shell->travel_x);
+            double forward = fabs(wrap_pi(ang - travel));
+            double back = fabs(wrap_pi(ang - (travel + k_pi)));
+            if (forward <= k_distance_lock && forward < best_d) {
+                best = travel;
+                best_d = forward;
+            }
+            if (back <= k_distance_lock && back < best_d) {
+                best = travel + k_pi;
+            }
+        }
+    }
+    return best;
+}
+
+static int place_distance(const UcadShell *shell, double base_x, double base_y, double dist, double *x, double *y)
+{
+    if (!(dist > 0.0) || !isfinite(dist)) {
+        return -3;
+    }
+    double ang = 0.0;
+    if (shell->aim_valid) {
+        double dx = shell->aim_x - base_x;
+        double dy = shell->aim_y - base_y;
+        if (!(hypot(dx, dy) > 1e-12)) {
+            return -2;
+        }
+        ang = lock_distance_angle(shell, atan2(dy, dx));
+    }
+    *x = base_x + dist * cos(ang);
+    *y = base_y + dist * sin(ang);
+    return 1;
+}
+
+static int point_from_token(const UcadDrawing *drawing, const char *token, int have_last, double last_x,
+                            double last_y, double *x, double *y)
+{
+    const char *p = token ? token : "";
     int relative = 0;
     if (*p == '@') {
         relative = 1;
         p++;
     }
-    char *end = NULL;
-    double a = strtod(p, &end);
-    if (end == p) {
+    const char *end = NULL;
+    double a = 0.0;
+    int ma = ucad_parse_measure(drawing, p, &a, &end, NULL, 0);
+    if (ma < 0) {
+        /* A bare length is not a point. The distance path reports a unitless suffix. */
+        if (end && (*end == ',' || *end == '<')) {
+            return -2;
+        }
+        return 0;
+    }
+    if (ma == 0 || !end) {
         return 0;
     }
     p = end;
@@ -4592,15 +4895,22 @@ static int point_from_token(const char *token, int have_last, double last_x, dou
     int polar = 0;
     if (*p == ',') {
         p++;
-        b = strtod(p, &end);
-        if (end == p) {
+        int mb = ucad_parse_measure(drawing, p, &b, &end, NULL, 0);
+        if (mb < 0) {
+            return -2;
+        }
+        if (mb == 0 || !end) {
             return 0;
         }
         p = end;
         if (*p == ',') {
             p++;
-            double z = strtod(p, &end);
-            if (end == p || !isfinite(z)) {
+            double z = 0.0;
+            int mz = ucad_parse_measure(drawing, p, &z, &end, NULL, 0);
+            if (mz < 0) {
+                return -2;
+            }
+            if (mz == 0 || !end || !isfinite(z)) {
                 return 0;
             }
             p = end;
@@ -4608,11 +4918,12 @@ static int point_from_token(const char *token, int have_last, double last_x, dou
     } else if (*p == '<') {
         polar = 1;
         p++;
-        b = strtod(p, &end);
-        if (end == p) {
+        char *stop = NULL;
+        b = strtod(p, &stop);
+        if (stop == p) {
             return 0;
         }
-        p = end;
+        p = stop;
     } else {
         return 0;
     }
@@ -4656,6 +4967,8 @@ static void begin_draw(UcadShell *shell, const UcadDrawing *drawing, int mode)
     shell->circle_kind = UCAD_CIRCLE_CENTER;
     ucad_osnap_drop_point(shell);
     shell->draw_anchor = drawing->ent_count;
+    shell->aim_valid = 0;
+    shell->travel_valid = 0;
     shell->saved_have_last = shell->have_last;
     shell->saved_last_x = shell->last_x;
     shell->saved_last_y = shell->last_y;
@@ -4674,6 +4987,8 @@ static void end_draw(UcadShell *shell, const char *status)
 {
     shell->draw_mode = UCAD_DRAW_NONE;
     shell->draw_points = 0;
+    shell->aim_valid = 0;
+    shell->travel_valid = 0;
     ucad_osnap_drop_point(shell);
     shell->command_open = 0;
     shell->command_len = 0;
@@ -4759,6 +5074,33 @@ static const char *draw_prompt(const UcadShell *shell)
     if (of) {
         return of;
     }
+    if (shell->draw_mode == UCAD_DRAW_ARC) {
+        if (shell->circle_kind == UCAD_ARC_SCA) {
+            return "Specify included angle:";
+        }
+        if (shell->circle_kind == UCAD_ARC_CSE) {
+            if (shell->draw_points <= 0) {
+                return "Specify center point of arc:";
+            }
+            if (shell->draw_points == 1) {
+                return "Specify start point of arc:";
+            }
+            return "Specify end point of arc or [Angle]:";
+        }
+        if (shell->circle_kind == UCAD_ARC_SCE) {
+            if (shell->draw_points <= 1) {
+                return "Specify center point of arc:";
+            }
+            return "Specify end point of arc or [Angle]:";
+        }
+        if (shell->draw_points <= 0) {
+            return "Specify start point of arc or [Center]:";
+        }
+        if (shell->draw_points == 1) {
+            return "Specify second point of arc or [Center]:";
+        }
+        return "Specify end point of arc:";
+    }
     if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
         static char buf[192];
         char shown[64];
@@ -4841,6 +5183,9 @@ static int accept_line_point(UcadShell *shell, UcadDrawing *drawing, double x, d
     if (!ucad_drawing_add_line(drawing, shell->draw_x, shell->draw_y, x, y)) {
         return 0;
     }
+    shell->travel_x = x - shell->draw_x;
+    shell->travel_y = y - shell->draw_y;
+    shell->travel_valid = 1;
     shell->draw_x = x;
     shell->draw_y = y;
     shell->draw_points++;
@@ -4873,6 +5218,7 @@ static int undo_line(UcadShell *shell, UcadDrawing *drawing)
         reopen_draw(shell, "Nothing to undo.");
         return 0;
     }
+    shell->travel_valid = 0;
     if (shell->draw_points == 1) {
         shell->draw_points = 0;
         shell->have_last = shell->saved_have_last;
@@ -5104,6 +5450,172 @@ static int accept_circle_point(UcadShell *shell, UcadDrawing *drawing, double x,
     }
 }
 
+static int points_separated(double x0, double y0, double x1, double y1)
+{
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    return dx * dx + dy * dy > 1.0e-18;
+}
+
+static int finish_arc(UcadShell *shell, UcadDrawing *drawing, double cx, double cy, double radius,
+                      double start_deg, double end_deg)
+{
+    if (!ucad_drawing_add_arc(drawing, cx, cy, radius, start_deg, end_deg)) {
+        reopen_draw(shell, "Arc does not exist.");
+        return 0;
+    }
+    double end_rad = end_deg * (k_pi / 180.0);
+    remember_point(shell, cx + cos(end_rad) * radius, cy + sin(end_rad) * radius);
+    end_draw(shell, "Arc");
+    return 1;
+}
+
+/* CCW from the start point to the end point, at the radius of the start. */
+static int arc_from_center(UcadShell *shell, UcadDrawing *drawing, double cx, double cy, double sx, double sy,
+                           double ex, double ey)
+{
+    double radius = hypot(sx - cx, sy - cy);
+    if (!(radius > 0.0) || !points_separated(cx, cy, ex, ey)) {
+        reopen_draw(shell, "Arc does not exist.");
+        return 0;
+    }
+    double a0 = atan2(sy - cy, sx - cx);
+    double a1 = atan2(ey - cy, ex - cx);
+    if (!(wrap_pos(a1 - a0) > 1.0e-8)) {
+        reopen_draw(shell, "Arc does not exist.");
+        return 0;
+    }
+    return finish_arc(shell, drawing, cx, cy, radius, a0 * (180.0 / k_pi), a1 * (180.0 / k_pi));
+}
+
+static int accept_arc_angle(UcadShell *shell, UcadDrawing *drawing, double angle)
+{
+    double turns = fmod(angle, 360.0);
+    if (turns < 0.0) {
+        turns += 360.0;
+    }
+    if (!(turns > 1.0e-6) || turns > 360.0 - 1.0e-6) {
+        reopen_draw(shell, "Arc does not exist.");
+        return 0;
+    }
+    double cx = shell->circle_x;
+    double cy = shell->circle_y;
+    double radius = hypot(shell->draw_x0 - cx, shell->draw_y0 - cy);
+    double a0 = atan2(shell->draw_y0 - cy, shell->draw_x0 - cx) * (180.0 / k_pi);
+    if (angle > 0.0) {
+        return finish_arc(shell, drawing, cx, cy, radius, a0, a0 + angle);
+    }
+    return finish_arc(shell, drawing, cx, cy, radius, a0 + angle, a0);
+}
+
+static int accept_arc_point(UcadShell *shell, UcadDrawing *drawing, double x, double y)
+{
+    if (shell->circle_kind == UCAD_ARC_SCA) {
+        reopen_draw(shell, "Point or option keyword required.");
+        return 0;
+    }
+    if (shell->circle_kind == UCAD_ARC_CSE) {
+        if (shell->draw_points <= 0) {
+            shell->draw_x0 = x;
+            shell->draw_y0 = y;
+            shell->draw_points = 1;
+            remember_construction(shell, x, y);
+            return 1;
+        }
+        if (shell->draw_points == 1) {
+            shell->circle_x = x;
+            shell->circle_y = y;
+            shell->draw_points = 2;
+            remember_construction(shell, x, y);
+            return 1;
+        }
+        return arc_from_center(shell, drawing, shell->draw_x0, shell->draw_y0, shell->circle_x, shell->circle_y, x, y);
+    }
+    if (shell->circle_kind == UCAD_ARC_SCE) {
+        if (shell->draw_points <= 1) {
+            shell->circle_x = x;
+            shell->circle_y = y;
+            shell->draw_points = 2;
+            remember_construction(shell, x, y);
+            return 1;
+        }
+        return arc_from_center(shell, drawing, shell->circle_x, shell->circle_y, shell->draw_x0, shell->draw_y0, x, y);
+    }
+    if (shell->draw_points <= 0) {
+        shell->draw_x0 = x;
+        shell->draw_y0 = y;
+        shell->draw_points = 1;
+        remember_construction(shell, x, y);
+        return 1;
+    }
+    if (shell->draw_points == 1) {
+        shell->circle_x = x;
+        shell->circle_y = y;
+        shell->draw_points = 2;
+        remember_construction(shell, x, y);
+        return 1;
+    }
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    if (!ucad_circle_through(shell->draw_x0, shell->draw_y0, shell->circle_x, shell->circle_y, x, y, &cx, &cy,
+                             &radius)) {
+        reopen_draw(shell, "Arc does not exist.");
+        return 0;
+    }
+    double a0 = atan2(shell->draw_y0 - cy, shell->draw_x0 - cx);
+    double amid = atan2(shell->circle_y - cy, shell->circle_x - cx);
+    double a2 = atan2(y - cy, x - cx);
+    double to_mid = wrap_pos(amid - a0);
+    double to_end = wrap_pos(a2 - a0);
+    if (!(to_end > 1.0e-8)) {
+        reopen_draw(shell, "Arc does not exist.");
+        return 0;
+    }
+    double start = a0;
+    double end = a2;
+    if (to_mid > to_end) {
+        start = a2;
+        end = a0;
+    }
+    return finish_arc(shell, drawing, cx, cy, radius, start * (180.0 / k_pi), end * (180.0 / k_pi));
+}
+
+/* Center on the first 3P prompt is center-start-end. On the second it is start-center-end.
+   Angle, once both are known, stores a negative sweep as the counterclockwise arc. */
+static int arc_keyword(UcadShell *shell, const char *token)
+{
+    if (shell->draw_mode != UCAD_DRAW_ARC) {
+        return 0;
+    }
+    if (shell->circle_kind == UCAD_ARC_3P && shell->draw_points <= 0 &&
+        (same_word(token, "c") || same_word(token, "center"))) {
+        shell->circle_kind = UCAD_ARC_CSE;
+        return 1;
+    }
+    if (shell->circle_kind == UCAD_ARC_3P && shell->draw_points == 1 &&
+        (same_word(token, "c") || same_word(token, "center"))) {
+        shell->circle_kind = UCAD_ARC_SCE;
+        return 1;
+    }
+    if ((shell->circle_kind == UCAD_ARC_CSE || shell->circle_kind == UCAD_ARC_SCE) && shell->draw_points >= 2 &&
+        (same_word(token, "a") || same_word(token, "angle"))) {
+        if (shell->circle_kind == UCAD_ARC_CSE) {
+            double sx = shell->circle_x;
+            double sy = shell->circle_y;
+            shell->circle_x = shell->draw_x0;
+            shell->circle_y = shell->draw_y0;
+            shell->draw_x0 = sx;
+            shell->draw_y0 = sy;
+            shell->draw_x = sx;
+            shell->draw_y = sy;
+        }
+        shell->circle_kind = UCAD_ARC_SCA;
+        return 1;
+    }
+    return 0;
+}
+
 static int handle_draw_token(UcadShell *shell, UcadDrawing *drawing, const char *token)
 {
     if (shell->draw_mode == UCAD_DRAW_LINE) {
@@ -5117,6 +5629,17 @@ static int handle_draw_token(UcadShell *shell, UcadDrawing *drawing, const char 
     if (circle_keyword(shell, token)) {
         return 1;
     }
+    if (arc_keyword(shell, token)) {
+        return 1;
+    }
+    if (shell->draw_mode == UCAD_DRAW_ARC && shell->circle_kind == UCAD_ARC_SCA) {
+        double angle = 0.0;
+        if (!circle_number(token, &angle)) {
+            reopen_draw(shell, "Point or option keyword required.");
+            return 0;
+        }
+        return accept_arc_angle(shell, drawing, angle);
+    }
     int override = osnap_keyword(token);
     if (override) {
         shell->osnap_override = override;
@@ -5124,16 +5647,41 @@ static int handle_draw_token(UcadShell *shell, UcadDrawing *drawing, const char 
     }
     if (circle_wants_number(shell)) {
         double value = 0.0;
-        if (circle_number(token, &value)) {
+        int numbered = direct_length(drawing, token, &value);
+        if (numbered < 0) {
+            reopen_draw(shell, "Drawing unit is unitless");
+            return 0;
+        }
+        if (numbered == 1) {
             return accept_circle_radius(shell, drawing, value, 0.0);
         }
     }
     double x = 0.0;
     double y = 0.0;
-    int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+    int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
     if (got < 0) {
-        reopen_draw(shell, "No previous point.");
+        reopen_draw(shell, point_fail(got));
         return 0;
+    }
+    if (got == 0 && shell->draw_mode == UCAD_DRAW_LINE && shell->draw_points >= 1) {
+        double dist = 0.0;
+        int numbered = direct_length(drawing, token, &dist);
+        if (numbered < 0) {
+            reopen_draw(shell, "Drawing unit is unitless");
+            return 0;
+        }
+        if (numbered == 1) {
+            int placed = place_distance(shell, shell->draw_x, shell->draw_y, dist, &x, &y);
+            if (placed == -3) {
+                reopen_draw(shell, "Value must be positive and nonzero.");
+                return 0;
+            }
+            if (placed == -2) {
+                reopen_draw(shell, "Points are coincident.");
+                return 0;
+            }
+            got = 1;
+        }
     }
     if (got == 0) {
         reopen_draw(shell, "Point or option keyword required.");
@@ -5142,6 +5690,9 @@ static int handle_draw_token(UcadShell *shell, UcadDrawing *drawing, const char 
     ucad_osnap_drop_point(shell);
     if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
         return accept_circle_point(shell, drawing, x, y, 0.0);
+    }
+    if (shell->draw_mode == UCAD_DRAW_ARC) {
+        return accept_arc_point(shell, drawing, x, y);
     }
     int ok = shell->draw_mode == UCAD_DRAW_RECT ? accept_rect_point(shell, drawing, x, y)
                                                 : accept_line_point(shell, drawing, x, y);
@@ -5389,8 +5940,16 @@ void ucad_shell_pick(UcadShell *shell, UcadDrawing *drawing, double x, double y,
         return;
     }
     ucad_osnap_drop_point(shell);
+    if (shell->draw_mode == UCAD_DRAW_ARC && shell->circle_kind == UCAD_ARC_SCA) {
+        reopen_draw(shell, "Point or option keyword required.");
+        return;
+    }
     if (shell->draw_mode == UCAD_DRAW_CIRCLE) {
         if (!accept_circle_point(shell, drawing, x, y, pad)) {
+            return;
+        }
+    } else if (shell->draw_mode == UCAD_DRAW_ARC) {
+        if (!accept_arc_point(shell, drawing, x, y)) {
             return;
         }
     } else {
@@ -5459,6 +6018,9 @@ static void start_draw(UcadShell *shell, UcadDrawing *drawing, int mode, const c
         return;
     }
     begin_draw(shell, drawing, mode);
+    if (mode == UCAD_DRAW_ARC) {
+        shell->circle_kind = UCAD_ARC_3P;
+    }
     if (argument && argument[0]) {
         feed_draw(shell, drawing, argument);
     } else {
@@ -6293,12 +6855,44 @@ static int dim_point_phase(const UcadShell *shell)
 {
     return shell->pick_phase == UCAD_PICK_DIM_FIRST || shell->pick_phase == UCAD_PICK_DIM_SECOND ||
            shell->pick_phase == UCAD_PICK_DIM_PLACE || shell->pick_phase == UCAD_PICK_DIM_ANGLE ||
-           shell->pick_phase == UCAD_PICK_DIM_ANGLE2;
+           shell->pick_phase == UCAD_PICK_DIM_ANGLE2 || shell->pick_phase == UCAD_PICK_DIM_RADIUS_PLACE ||
+           shell->pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_VERTEX ||
+           shell->pick_phase == UCAD_PICK_DIM_ANGULAR_FIRST || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_SECOND ||
+           shell->pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE;
 }
 
 static int dim_feed_phase(const UcadShell *shell)
 {
-    return dim_point_phase(shell) || shell->pick_phase == UCAD_PICK_DIM_OBJECT;
+    return dim_point_phase(shell) || shell->pick_phase == UCAD_PICK_DIM_OBJECT ||
+           shell->pick_phase == UCAD_PICK_DIM_RADIUS || shell->pick_phase == UCAD_PICK_DIM_DIAMETER ||
+           shell->pick_phase == UCAD_PICK_DIM_ANGULAR || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_LINE;
+}
+
+/* The rubber-band starts at the previous point. A two-point angle starts at dim_ax.
+   An angular second endpoint starts at the first endpoint. */
+static void dim_from_point(const UcadShell *shell, double *x, double *y, int *second)
+{
+    int phase = shell->pick_phase;
+    *x = shell->pick_x;
+    *y = shell->pick_y;
+    *second = 0;
+    if (phase == UCAD_PICK_DIM_PLACE) {
+        *x = shell->circle_x;
+        *y = shell->circle_y;
+        *second = 1;
+    } else if (phase == UCAD_PICK_DIM_ANGLE2) {
+        *x = shell->dim_ax;
+        *y = shell->dim_ay;
+        *second = 1;
+    } else if (phase == UCAD_PICK_DIM_ANGULAR_SECOND) {
+        *x = shell->circle_x;
+        *y = shell->circle_y;
+        *second = 1;
+    } else if (phase == UCAD_PICK_DIM_SECOND || phase == UCAD_PICK_DIM_RADIUS_PLACE ||
+               phase == UCAD_PICK_DIM_DIAMETER_PLACE || phase == UCAD_PICK_DIM_ANGULAR_FIRST ||
+               phase == UCAD_PICK_DIM_ANGULAR_PLACE) {
+        *second = 1;
+    }
 }
 
 /* 1 when a white segment runs from the previous point. A two-point angle starts at circle_x. */
@@ -6418,6 +7012,30 @@ static const char *pick_prompt(const UcadShell *shell)
     if (shell->pick_phase == UCAD_PICK_DIM_TEXT) {
         return "Enter dimension text <measured>:";
     }
+    if (shell->pick_phase == UCAD_PICK_DIM_RADIUS || shell->pick_phase == UCAD_PICK_DIM_DIAMETER) {
+        return "Select arc or circle:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_RADIUS_PLACE || shell->pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE) {
+        return "Specify dimension line location or [Text]:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR) {
+        return "Select arc, circle, line, or <specify vertex>:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR_LINE) {
+        return "Select second line:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR_VERTEX) {
+        return "Specify angle vertex:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR_FIRST) {
+        return "Specify first angle endpoint:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR_SECOND) {
+        return "Specify second angle endpoint:";
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE) {
+        return "Specify dimension arc line location or [Text]:";
+    }
     if (shell->pick_phase == UCAD_PICK_BREAK_OBJECT) {
         return "Select object:";
     }
@@ -6446,6 +7064,7 @@ static void end_pick(UcadShell *shell, const char *status)
     shell->rotate_copy = 0;
     shell->rotate_ref = 0.0;
     shell->dim_lock = -1;
+    shell->dim_radial = 0;
     shell->dim_angle = 0.0;
     shell->dim_text[0] = 0;
     shell->pick_phase = UCAD_PICK_NONE;
@@ -6736,9 +7355,9 @@ static int handle_fillet_token(UcadShell *shell, UcadDrawing *drawing, const cha
     }
     double x = 0.0;
     double y = 0.0;
-    int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+    int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
     if (got < 0) {
-        reopen_pick(shell, "No previous point.");
+        reopen_pick(shell, point_fail(got));
         return 0;
     }
     if (got == 0) {
@@ -7547,8 +8166,76 @@ static void note_pick(UcadShell *shell, const char *status)
 static void dim_to_place(UcadShell *shell)
 {
     ucad_osnap_drop_point(shell);
-    shell->pick_phase = UCAD_PICK_DIM_PLACE;
+    if (shell->dim_radial == 1) {
+        shell->pick_phase = UCAD_PICK_DIM_RADIUS_PLACE;
+    } else if (shell->dim_radial == 2) {
+        shell->pick_phase = UCAD_PICK_DIM_DIAMETER_PLACE;
+    } else if (shell->dim_radial == 3) {
+        shell->pick_phase = UCAD_PICK_DIM_ANGULAR_PLACE;
+    } else {
+        shell->pick_phase = UCAD_PICK_DIM_PLACE;
+    }
     reopen_pick(shell, pick_prompt(shell));
+}
+
+/* An arc's arrow stays on the sweep. The placement point moves with it so the
+   text and the arrow still share the one point the add call stores. */
+static void clamp_radial_place(const UcadShell *shell, double *x, double *y)
+{
+    if (!shell || (shell->dim_radial != 1 && shell->dim_radial != 2) || shell->dim_lock != 1) {
+        return;
+    }
+    double cx = shell->pick_x;
+    double cy = shell->pick_y;
+    double radius = hypot(shell->circle_x - cx, shell->circle_y - cy);
+    if (!(radius > 0.0) || !isfinite(*x) || !isfinite(*y)) {
+        return;
+    }
+    double ang = atan2(*y - cy, *x - cx);
+    double span = shell->dim_ay - shell->dim_ax;
+    if (!(span > 0.0)) {
+        return;
+    }
+    if (wrap_pos(ang - shell->dim_ax) <= span + 1.0e-9) {
+        return;
+    }
+    double d0 = wrap_pos(ang - shell->dim_ax);
+    if (d0 > k_pi) {
+        d0 = 2.0 * k_pi - d0;
+    }
+    double d1 = wrap_pos(ang - shell->dim_ay);
+    if (d1 > k_pi) {
+        d1 = 2.0 * k_pi - d1;
+    }
+    double use = d0 <= d1 ? shell->dim_ax : shell->dim_ay;
+    *x = cx + cos(use) * radius;
+    *y = cy + sin(use) * radius;
+}
+
+static void farther_end(double vx, double vy, double x0, double y0, double x1, double y1, double *ox, double *oy)
+{
+    double d0 = (x0 - vx) * (x0 - vx) + (y0 - vy) * (y0 - vy);
+    double d1 = (x1 - vx) * (x1 - vx) + (y1 - vy) * (y1 - vy);
+    if (d1 >= d0) {
+        *ox = x1;
+        *oy = y1;
+    } else {
+        *ox = x0;
+        *oy = y0;
+    }
+}
+
+static int line_cross(double px, double py, double dx, double dy, double qx, double qy, double ex, double ey,
+                      double *ox, double *oy)
+{
+    double den = dx * ey - dy * ex;
+    if (fabs(den) < 1.0e-12) {
+        return 0;
+    }
+    double t = ((qx - px) * ey - (qy - py) * ex) / den;
+    *ox = px + t * dx;
+    *oy = py + t * dy;
+    return isfinite(*ox) && isfinite(*oy);
 }
 
 static int accept_dim_point(UcadShell *shell, UcadDrawing *drawing, double x, double y)
@@ -7604,7 +8291,198 @@ static int accept_dim_point(UcadShell *shell, UcadDrawing *drawing, double x, do
         end_pick(shell, "Dimlinear");
         return 1;
     }
+    if (phase == UCAD_PICK_DIM_RADIUS_PLACE || phase == UCAD_PICK_DIM_DIAMETER_PLACE) {
+        if (!points_apart(shell->pick_x, shell->pick_y, x, y)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        clamp_radial_place(shell, &x, &y);
+        double radius = hypot(shell->circle_x - shell->pick_x, shell->circle_y - shell->pick_y);
+        const char *over = shell->dim_text[0] ? shell->dim_text : NULL;
+        int ok = phase == UCAD_PICK_DIM_DIAMETER_PLACE
+                     ? ucad_drawing_add_dim_diameter(drawing, shell->pick_x, shell->pick_y, radius, x, y, over)
+                     : ucad_drawing_add_dim_radius(drawing, shell->pick_x, shell->pick_y, radius, x, y, over);
+        if (!ok) {
+            end_pick(shell, "Out of memory");
+            return 0;
+        }
+        remember_point(shell, x, y);
+        end_pick(shell, phase == UCAD_PICK_DIM_DIAMETER_PLACE ? "Dimdiameter" : "Dimradius");
+        return 1;
+    }
+    if (phase == UCAD_PICK_DIM_ANGULAR_VERTEX) {
+        shell->pick_x = x;
+        shell->pick_y = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_DIM_ANGULAR_FIRST;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (phase == UCAD_PICK_DIM_ANGULAR_FIRST) {
+        if (!points_apart(shell->pick_x, shell->pick_y, x, y)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        shell->circle_x = x;
+        shell->circle_y = y;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_DIM_ANGULAR_SECOND;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (phase == UCAD_PICK_DIM_ANGULAR_SECOND) {
+        if (!points_apart(shell->pick_x, shell->pick_y, x, y)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        if (shell->pick_line == 2) {
+            double radius = hypot(shell->circle_x - shell->pick_x, shell->circle_y - shell->pick_y);
+            double ang = atan2(y - shell->pick_y, x - shell->pick_x);
+            x = shell->pick_x + cos(ang) * radius;
+            y = shell->pick_y + sin(ang) * radius;
+        }
+        shell->dim_ax = x;
+        shell->dim_ay = y;
+        remember_point(shell, x, y);
+        dim_to_place(shell);
+        return 1;
+    }
+    if (phase == UCAD_PICK_DIM_ANGULAR_PLACE) {
+        if (!points_apart(shell->pick_x, shell->pick_y, x, y) ||
+            !points_apart(shell->pick_x, shell->pick_y, shell->circle_x, shell->circle_y) ||
+            !points_apart(shell->pick_x, shell->pick_y, shell->dim_ax, shell->dim_ay)) {
+            note_pick(shell, "Points are coincident.");
+            return 0;
+        }
+        double radius = hypot(x - shell->pick_x, y - shell->pick_y);
+        int wedge = shell->dim_lock ? 0
+                                    : ucad_dim_angular_wedge(shell->pick_x, shell->pick_y, shell->circle_x,
+                                                             shell->circle_y, shell->dim_ax, shell->dim_ay, x, y);
+        const char *over = shell->dim_text[0] ? shell->dim_text : NULL;
+        if (!ucad_drawing_add_dim_angular(drawing, shell->pick_x, shell->pick_y, shell->circle_x, shell->circle_y,
+                                         shell->dim_ax, shell->dim_ay, radius, wedge, over)) {
+            end_pick(shell, "Out of memory");
+            return 0;
+        }
+        remember_point(shell, x, y);
+        end_pick(shell, "Dimangular");
+        return 1;
+    }
     return 0;
+}
+
+static int accept_dim_curve(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad, int radial)
+{
+    double cx = 0.0;
+    double cy = 0.0;
+    double radius = 0.0;
+    double a0 = 0.0;
+    double a1 = 0.0;
+    int is_arc = 0;
+    if (!ucad_dim_curve_at(drawing, x, y, pad, &cx, &cy, &radius, &a0, &a1, &is_arc)) {
+        note_pick(shell, "No object.");
+        return 0;
+    }
+    shell->pick_x = cx;
+    shell->pick_y = cy;
+    shell->circle_x = cx + radius;
+    shell->circle_y = cy;
+    shell->dim_ax = a0;
+    shell->dim_ay = a1;
+    shell->dim_lock = is_arc ? 1 : 0;
+    shell->dim_radial = radial;
+    remember_point(shell, x, y);
+    dim_to_place(shell);
+    return 1;
+}
+
+static int accept_dim_radius(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad)
+{
+    return accept_dim_curve(shell, drawing, x, y, pad, 1);
+}
+
+static int accept_dim_diameter(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad)
+{
+    return accept_dim_curve(shell, drawing, x, y, pad, 2);
+}
+
+static int accept_dim_angular(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad)
+{
+    UcadAngularHit hit;
+    if (!ucad_dim_angular_at(drawing, x, y, pad, &hit)) {
+        note_pick(shell, "No object.");
+        return 0;
+    }
+    shell->dim_radial = 3;
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR_LINE) {
+        double vx = 0.0;
+        double vy = 0.0;
+        double l1x = 0.0;
+        double l1y = 0.0;
+        double l2x = 0.0;
+        double l2y = 0.0;
+        if (hit.kind != UCAD_ANG_LINE ||
+            !line_cross(shell->pick_x, shell->pick_y, shell->circle_x - shell->pick_x, shell->circle_y - shell->pick_y,
+                        hit.x0, hit.y0, hit.x1 - hit.x0, hit.y1 - hit.y0, &vx, &vy)) {
+            note_pick(shell, "Lines are parallel.");
+            return 0;
+        }
+        farther_end(vx, vy, shell->pick_x, shell->pick_y, shell->circle_x, shell->circle_y, &l1x, &l1y);
+        farther_end(vx, vy, hit.x0, hit.y0, hit.x1, hit.y1, &l2x, &l2y);
+        shell->pick_x = vx;
+        shell->pick_y = vy;
+        shell->circle_x = l1x;
+        shell->circle_y = l1y;
+        shell->dim_ax = l2x;
+        shell->dim_ay = l2y;
+        shell->dim_lock = 0;
+        shell->pick_line = 0;
+        remember_point(shell, x, y);
+        dim_to_place(shell);
+        return 1;
+    }
+    if (hit.kind == UCAD_ANG_LINE) {
+        shell->pick_x = hit.x0;
+        shell->pick_y = hit.y0;
+        shell->circle_x = hit.x1;
+        shell->circle_y = hit.y1;
+        shell->pick_line = 0;
+        shell->dim_lock = 0;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_DIM_ANGULAR_LINE;
+        reopen_pick(shell, pick_prompt(shell));
+        return 1;
+    }
+    if (hit.kind == UCAD_ANG_ARC) {
+        shell->pick_x = hit.cx;
+        shell->pick_y = hit.cy;
+        shell->circle_x = hit.cx + hit.radius * cos(hit.a0);
+        shell->circle_y = hit.cy + hit.radius * sin(hit.a0);
+        shell->dim_ax = hit.cx + hit.radius * cos(hit.a1);
+        shell->dim_ay = hit.cy + hit.radius * sin(hit.a1);
+        shell->pick_line = 1;
+        shell->dim_lock = 1;
+        remember_point(shell, x, y);
+        dim_to_place(shell);
+        return 1;
+    }
+    {
+        double ang = atan2(y - hit.cy, x - hit.cx);
+        shell->pick_x = hit.cx;
+        shell->pick_y = hit.cy;
+        shell->circle_x = hit.cx + hit.radius * cos(ang);
+        shell->circle_y = hit.cy + hit.radius * sin(ang);
+        shell->pick_line = 2;
+        shell->dim_lock = 0;
+        remember_point(shell, x, y);
+        ucad_osnap_drop_point(shell);
+        shell->pick_phase = UCAD_PICK_DIM_ANGULAR_SECOND;
+        reopen_pick(shell, pick_prompt(shell));
+    }
+    return 1;
 }
 
 static int accept_dim_object(UcadShell *shell, UcadDrawing *drawing, double x, double y, double pad)
@@ -7653,6 +8531,15 @@ static int handle_dim_token(UcadShell *shell, UcadDrawing *drawing, const char *
             return 1;
         }
     }
+    if (shell->pick_phase == UCAD_PICK_DIM_RADIUS_PLACE || shell->pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE ||
+        shell->pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE) {
+        if (same_word(token, "t") || same_word(token, "text")) {
+            ucad_osnap_drop_point(shell);
+            shell->pick_phase = UCAD_PICK_DIM_TEXT;
+            reopen_pick(shell, pick_prompt(shell));
+            return 1;
+        }
+    }
     if (shell->pick_phase == UCAD_PICK_DIM_ANGLE) {
         double number = 0.0;
         if (circle_number(token, &number)) {
@@ -7664,10 +8551,39 @@ static int handle_dim_token(UcadShell *shell, UcadDrawing *drawing, const char *
     }
     double x = 0.0;
     double y = 0.0;
-    int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+    int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
     if (got < 0) {
-        note_pick(shell, "No previous point.");
+        note_pick(shell, point_fail(got));
         return 0;
+    }
+    if (got == 0 && marked_length(token) &&
+        (shell->pick_phase == UCAD_PICK_DIM_SECOND || shell->pick_phase == UCAD_PICK_DIM_PLACE ||
+         shell->pick_phase == UCAD_PICK_DIM_RADIUS_PLACE || shell->pick_phase == UCAD_PICK_DIM_DIAMETER_PLACE ||
+         shell->pick_phase == UCAD_PICK_DIM_ANGULAR_PLACE)) {
+        double dist = 0.0;
+        int numbered = direct_length(drawing, token, &dist);
+        if (numbered < 0) {
+            note_pick(shell, "Drawing unit is unitless");
+            return 0;
+        }
+        if (numbered == 1) {
+            double base_x = shell->pick_x;
+            double base_y = shell->pick_y;
+            if (shell->pick_phase == UCAD_PICK_DIM_PLACE) {
+                base_x = shell->circle_x;
+                base_y = shell->circle_y;
+            }
+            int placed = place_distance(shell, base_x, base_y, dist, &x, &y);
+            if (placed == -3) {
+                note_pick(shell, "Value must be positive and nonzero.");
+                return 0;
+            }
+            if (placed == -2) {
+                note_pick(shell, "Points are coincident.");
+                return 0;
+            }
+            got = 1;
+        }
     }
     if (got == 0) {
         note_pick(shell, "Point or option keyword required.");
@@ -7675,6 +8591,15 @@ static int handle_dim_token(UcadShell *shell, UcadDrawing *drawing, const char *
     }
     if (shell->pick_phase == UCAD_PICK_DIM_OBJECT) {
         return accept_dim_object(shell, drawing, x, y, 0.0);
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_RADIUS) {
+        return accept_dim_radius(shell, drawing, x, y, 0.0);
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_DIAMETER) {
+        return accept_dim_diameter(shell, drawing, x, y, 0.0);
+    }
+    if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_LINE) {
+        return accept_dim_angular(shell, drawing, x, y, 0.0);
     }
     return accept_dim_point(shell, drawing, x, y);
 }
@@ -7686,11 +8611,63 @@ static void start_dimlinear(UcadShell *shell, UcadDrawing *drawing)
         return;
     }
     shell->dim_lock = -1;
+    shell->dim_radial = 0;
     shell->dim_angle = 0.0;
     shell->dim_text[0] = 0;
     shell->pick_line = -1;
     ucad_osnap_drop_point(shell);
     shell->pick_phase = UCAD_PICK_DIM_FIRST;
+    ucad_shell_show_dim(shell);
+    reopen_pick(shell, pick_prompt(shell));
+}
+
+static void start_dimradius(UcadShell *shell, UcadDrawing *drawing)
+{
+    if (!drawing) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return;
+    }
+    shell->dim_lock = -1;
+    shell->dim_radial = 1;
+    shell->dim_angle = 0.0;
+    shell->dim_text[0] = 0;
+    shell->pick_line = -1;
+    ucad_osnap_drop_point(shell);
+    shell->pick_phase = UCAD_PICK_DIM_RADIUS;
+    ucad_shell_show_dim(shell);
+    reopen_pick(shell, pick_prompt(shell));
+}
+
+static void start_dimdiameter(UcadShell *shell, UcadDrawing *drawing)
+{
+    if (!drawing) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return;
+    }
+    shell->dim_lock = -1;
+    shell->dim_radial = 2;
+    shell->dim_angle = 0.0;
+    shell->dim_text[0] = 0;
+    shell->pick_line = -1;
+    ucad_osnap_drop_point(shell);
+    shell->pick_phase = UCAD_PICK_DIM_DIAMETER;
+    ucad_shell_show_dim(shell);
+    reopen_pick(shell, pick_prompt(shell));
+}
+
+static void start_dimangular(UcadShell *shell, UcadDrawing *drawing)
+{
+    if (!drawing) {
+        snprintf(shell->status, sizeof shell->status, "No drawing");
+        return;
+    }
+    shell->dim_lock = -1;
+    shell->dim_radial = 3;
+    shell->dim_angle = 0.0;
+    shell->dim_text[0] = 0;
+    shell->pick_line = -1;
+    ucad_osnap_drop_point(shell);
+    shell->pick_phase = UCAD_PICK_DIM_ANGULAR;
     ucad_shell_show_dim(shell);
     reopen_pick(shell, pick_prompt(shell));
 }
@@ -7789,9 +8766,9 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
         }
         double x = 0.0;
         double y = 0.0;
-        int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+        int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
         if (got < 0) {
-            note_pick(shell, "No previous point.");
+            note_pick(shell, point_fail(got));
             return 0;
         }
         if (got == 0) {
@@ -7803,9 +8780,9 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
     if (shell->pick_phase == UCAD_PICK_TRIM_OBJECT) {
         double x = 0.0;
         double y = 0.0;
-        int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+        int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
         if (got < 0) {
-            reopen_pick(shell, "No previous point.");
+            reopen_pick(shell, point_fail(got));
             return 0;
         }
         if (got == 0) {
@@ -7821,9 +8798,9 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
         shell->pick_phase == UCAD_PICK_HATCH_OBJS) {
         double x = 0.0;
         double y = 0.0;
-        int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+        int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
         if (got < 0) {
-            reopen_pick(shell, "No previous point.");
+            reopen_pick(shell, point_fail(got));
             return 0;
         }
         if (got == 1) {
@@ -7929,10 +8906,31 @@ static int handle_pick_token(UcadShell *shell, UcadDrawing *drawing, const char 
     }
     double x = 0.0;
     double y = 0.0;
-    int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+    int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
     if (got < 0) {
-        reopen_pick(shell, "No previous point.");
+        reopen_pick(shell, point_fail(got));
         return 0;
+    }
+    if (got == 0 && (shell->pick_phase == UCAD_PICK_MOVE_SECOND || shell->pick_phase == UCAD_PICK_COPY_SECOND ||
+                     shell->pick_phase == UCAD_PICK_MIRROR_SECOND)) {
+        double dist = 0.0;
+        int numbered = direct_length(drawing, token, &dist);
+        if (numbered < 0) {
+            reopen_pick(shell, "Drawing unit is unitless");
+            return 0;
+        }
+        if (numbered == 1) {
+            int placed = place_distance(shell, shell->pick_x, shell->pick_y, dist, &x, &y);
+            if (placed == -3) {
+                reopen_pick(shell, "Value must be positive and nonzero.");
+                return 0;
+            }
+            if (placed == -2) {
+                reopen_pick(shell, "Points are coincident.");
+                return 0;
+            }
+            got = 1;
+        }
     }
     if (got == 0) {
         reopen_pick(shell, "Point or option keyword required.");
@@ -8104,6 +9102,13 @@ static void feed_pick(UcadShell *shell, UcadDrawing *drawing, const char *text)
             shell->dim_angle = 0.0;
             shell->dim_lock = 2;
             dim_to_place(shell);
+        } else if (shell->pick_phase == UCAD_PICK_DIM_ANGULAR) {
+            ucad_osnap_drop_point(shell);
+            shell->dim_radial = 3;
+            shell->dim_lock = 0;
+            shell->pick_line = 0;
+            shell->pick_phase = UCAD_PICK_DIM_ANGULAR_VERTEX;
+            reopen_pick(shell, pick_prompt(shell));
         } else if (shell->pick_phase != UCAD_PICK_NONE) {
             end_pick(shell, "Ready");
         }
@@ -8437,9 +9442,9 @@ static int handle_text_token(UcadShell *shell, UcadDrawing *drawing, const char 
     }
     double x = 0.0;
     double y = 0.0;
-    int got = point_from_token(token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
+    int got = point_from_token(drawing, token, shell->have_last, shell->last_x, shell->last_y, &x, &y);
     if (got < 0) {
-        note_text(shell, "No previous point.");
+        note_text(shell, point_fail(got));
         return 0;
     }
     if (got == 0) {
@@ -8715,6 +9720,23 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         accept_dim_object(shell, drawing, wx, wy, select_pad(view));
         return;
     }
+    if (shell->pick_phase == UCAD_PICK_DIM_RADIUS || shell->pick_phase == UCAD_PICK_DIM_DIAMETER ||
+        shell->pick_phase == UCAD_PICK_DIM_ANGULAR || shell->pick_phase == UCAD_PICK_DIM_ANGULAR_LINE) {
+        if (dragging) {
+            return;
+        }
+        double wx = 0.0;
+        double wy = 0.0;
+        ucad_view_screen_to_world(view, viewport, x1, y1, &wx, &wy);
+        if (shell->pick_phase == UCAD_PICK_DIM_RADIUS) {
+            accept_dim_radius(shell, drawing, wx, wy, select_pad(view));
+        } else if (shell->pick_phase == UCAD_PICK_DIM_DIAMETER) {
+            accept_dim_diameter(shell, drawing, wx, wy, select_pad(view));
+        } else {
+            accept_dim_angular(shell, drawing, wx, wy, select_pad(view));
+        }
+        return;
+    }
     if (dim_point_phase(shell)) {
         if (dragging) {
             return;
@@ -8722,20 +9744,10 @@ void ucad_shell_select_release(UcadShell *shell, UcadDrawing *drawing, const Uca
         double wx = 0.0;
         double wy = 0.0;
         ucad_view_screen_to_world(view, viewport, x1, y1, &wx, &wy);
-        double from_x = shell->pick_x;
-        double from_y = shell->pick_y;
+        double from_x = 0.0;
+        double from_y = 0.0;
         int second = 0;
-        if (shell->pick_phase == UCAD_PICK_DIM_SECOND) {
-            second = 1;
-        } else if (shell->pick_phase == UCAD_PICK_DIM_PLACE) {
-            from_x = shell->circle_x;
-            from_y = shell->circle_y;
-            second = 1;
-        } else if (shell->pick_phase == UCAD_PICK_DIM_ANGLE2) {
-            from_x = shell->dim_ax;
-            from_y = shell->dim_ay;
-            second = 1;
-        }
+        dim_from_point(shell, &from_x, &from_y, &second);
         UcadSnap snap;
         ucad_osnap_track(shell, drawing, view->pixels_per_unit, from_x, from_y, second, wx, wy);
         ucad_snap_resolve(drawing, shell, view->pixels_per_unit, from_x, from_y, second, wx, wy, &snap);
@@ -9083,6 +10095,38 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
         snprintf(shell->status, sizeof shell->status, "Global settings");
         return;
     }
+    if (strcmp(argv[0], "settingsglobalsave") == 0 || strcmp(argv[0], "sgs") == 0) {
+        if (!drawing) {
+            snprintf(shell->status, sizeof shell->status, "No drawing");
+            return;
+        }
+        ucad_config_save_global(shell, drawing, NULL, shell->status, sizeof shell->status);
+        return;
+    }
+    if (strcmp(argv[0], "settingsprojectsave") == 0 || strcmp(argv[0], "sps") == 0) {
+        if (!drawing) {
+            snprintf(shell->status, sizeof shell->status, "No drawing");
+            return;
+        }
+        ucad_config_save_project(shell, drawing, shell->status, sizeof shell->status);
+        return;
+    }
+    if (strcmp(argv[0], "settingsglobalload") == 0 || strcmp(argv[0], "sgl") == 0) {
+        if (!drawing) {
+            snprintf(shell->status, sizeof shell->status, "No drawing");
+            return;
+        }
+        ucad_config_load_global(shell, drawing, shell->status, sizeof shell->status);
+        return;
+    }
+    if (strcmp(argv[0], "settingsprojectload") == 0 || strcmp(argv[0], "spl") == 0) {
+        if (!drawing) {
+            snprintf(shell->status, sizeof shell->status, "No drawing");
+            return;
+        }
+        ucad_config_load_project(shell, drawing, shell->status, sizeof shell->status);
+        return;
+    }
     if (strcmp(argv[0], "hatch") == 0) {
         start_hatch(shell, drawing);
         return;
@@ -9250,8 +10294,24 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
         start_dimlinear(shell, drawing);
         return;
     }
+    if (strcmp(argv[0], "dimradius") == 0) {
+        start_dimradius(shell, drawing);
+        return;
+    }
+    if (strcmp(argv[0], "dimdiameter") == 0) {
+        start_dimdiameter(shell, drawing);
+        return;
+    }
+    if (strcmp(argv[0], "dimangular") == 0) {
+        start_dimangular(shell, drawing);
+        return;
+    }
     if (strcmp(argv[0], "circle") == 0) {
         start_draw(shell, drawing, UCAD_DRAW_CIRCLE, argument);
+        return;
+    }
+    if (strcmp(argv[0], "arc") == 0) {
+        start_draw(shell, drawing, UCAD_DRAW_ARC, argument);
         return;
     }
     if (strcmp(argv[0], "line") == 0) {
@@ -9368,8 +10428,14 @@ void ucad_shell_submit(UcadShell *shell, UcadView *view, UcadTuning *tune, float
             return;
         }
         if (!argument[0]) {
+            /* The card opens first so a replace question does not get cleared by filling the fields. */
+            int named = target->path[0] != '\0';
             ucad_shell_show_file(shell, target, 1);
-            snprintf(shell->status, sizeof shell->status, "Open/Save");
+            if (!named) {
+                snprintf(shell->status, sizeof shell->status, "Open/Save");
+                return;
+            }
+            save_drawing(shell, target, target->path, target->dxf_binary ? 1 : 0, 1, NULL);
             return;
         }
         save_drawing(shell, target, argument, target->dxf_binary ? 1 : 0, 1, NULL);

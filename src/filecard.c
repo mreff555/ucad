@@ -626,6 +626,14 @@ int ucad_file_input(UcadShell *shell, UcadDrawing *drawing, UcadView *view, Ucad
         *field.caret += 1;
         return 1;
     }
+    if (key == UCAD_KEY_UP) {
+        *field.caret = 0;
+        return 1;
+    }
+    if (key == UCAD_KEY_DOWN) {
+        *field.caret = *field.len;
+        return 1;
+    }
     if (key == UCAD_KEY_SPACE) {
         file_insert(shell, ' ');
         return 1;
