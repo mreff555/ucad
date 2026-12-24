@@ -374,6 +374,23 @@ static void install_menu(UcadDelegate *delegate)
         [viewMenu addItem:item];
         [item release];
     }
+    NSMenuItem *statusHeader = [[NSMenuItem alloc] initWithTitle:@"Status" action:NULL keyEquivalent:@""];
+    [statusHeader setEnabled:NO];
+    [viewMenu addItem:statusHeader];
+    [statusHeader release];
+    int status_count = ucad_status_menu_count();
+    for (int i = 0; i < status_count; i++) {
+        const char *status_utf = ucad_status_menu_title(i);
+        NSString *statusTitle = status_utf ? [NSString stringWithUTF8String:status_utf] : nil;
+        NSMenuItem *statusItem = [[NSMenuItem alloc] initWithTitle:statusTitle ? statusTitle : @""
+                                                            action:@selector(menuAction:)
+                                                     keyEquivalent:@""];
+        [statusItem setTarget:delegate];
+        [statusItem setTag:ucad_status_menu_id(i)];
+        [statusItem setState:NSControlStateValueOn];
+        [viewMenu addItem:statusItem];
+        [statusItem release];
+    }
     top_menu(bar, viewMenu);
 
     [NSApp setMainMenu:bar];
@@ -579,21 +596,25 @@ int ucad_platform_tag_text(const char *path, char *out, size_t out_n)
     }
 }
 
-void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count)
+static NSMenu *view_menu(void)
 {
-    (void)platform;
     NSMenu *bar = [NSApp mainMenu];
     if (!bar) {
-        return;
+        return nil;
     }
-    NSMenu *view = nil;
     for (NSInteger i = 0; i < [bar numberOfItems]; i++) {
         NSMenu *sub = [[bar itemAtIndex:i] submenu];
         if (sub && [[sub title] isEqualToString:@"View"]) {
-            view = sub;
-            break;
+            return sub;
         }
     }
+    return nil;
+}
+
+void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    (void)platform;
+    NSMenu *view = view_menu();
     if (!view) {
         return;
     }
@@ -611,6 +632,25 @@ void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int show
                 }
             }
         }
+        [item setState:on ? NSControlStateValueOn : NSControlStateValueOff];
+    }
+}
+
+void ucad_platform_sync_status(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    (void)platform;
+    NSMenu *view = view_menu();
+    if (!view) {
+        return;
+    }
+    for (NSInteger i = 0; i < [view numberOfItems]; i++) {
+        NSMenuItem *item = [view itemAtIndex:i];
+        NSInteger tag = [item tag];
+        int index = (int)tag - UCAD_MENU_STATUS;
+        if (index < 0 || index >= UCAD_STATUS_COUNT) {
+            continue;
+        }
+        int on = shown && index < shown_count && shown[index];
         [item setState:on ? NSControlStateValueOn : NSControlStateValueOff];
     }
 }

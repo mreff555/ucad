@@ -235,13 +235,15 @@ int main(int argc, char **argv)
             loaded_dxf = 1;
         }
     }
-    /* A saved DXF keeps its own units, hatch, line, and dimensions. Grid and dropdown
-       transparency always come from the home file. A missing file stays at the defaults. */
+    /* A saved DXF keeps its own units, hatch, line, and dimensions. Grid, dropdown
+       transparency, and the View status readouts always come from the home file.
+       A missing file stays at the defaults. */
     if (ucad_config_load(&shell, drawing, NULL, !loaded_dxf) < 0) {
         fprintf(stderr, "ucad: cannot read global settings\n");
     }
 
     ucad_platform_sync_cards(platform, shell.cards, shell.card_count);
+    ucad_platform_sync_status(platform, shell.status_show, UCAD_STATUS_COUNT);
 
     int left = 0;
     int middle = 0;
@@ -275,6 +277,9 @@ int main(int argc, char **argv)
                         count = -1;
                         break;
                     }
+                } else if (event->key >= UCAD_MENU_STATUS &&
+                           event->key < UCAD_MENU_STATUS + UCAD_STATUS_COUNT) {
+                    ucad_shell_toggle_status(&shell, event->key);
                 } else {
                     ucad_shell_toggle_card(&shell, drawing, event->key);
                 }
@@ -563,7 +568,7 @@ int main(int argc, char **argv)
                         }
                     } else {
                         int click_inside = cursor_inside(&layout, cursor_x, cursor_y);
-                        if (!ucad_status_osnap_click(&shell, &layout, view, scale, click_inside, 0.0, 0.0,
+                        if (!ucad_status_osnap_click(&shell, &layout, view, drawing, scale, click_inside, 0.0, 0.0,
                                                      info.backend, fps, px, py)) {
                             int activity = ucad_shell_activity_at(&layout, px, py);
                             if (activity >= 0) {
@@ -681,6 +686,7 @@ int main(int argc, char **argv)
         }
         if (count >= 0) {
             ucad_platform_sync_cards(platform, shell.cards, shell.card_count);
+            ucad_platform_sync_status(platform, shell.status_show, UCAD_STATUS_COUNT);
         }
         if (count < 0) {
             break;

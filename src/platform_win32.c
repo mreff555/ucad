@@ -250,7 +250,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
     case WM_COMMAND:
         if (HIWORD(wparam) == 0) {
             int id = LOWORD(wparam);
-            if (id >= UCAD_CARD_STYLE && id <= UCAD_CARD_FILE) {
+            if ((id >= UCAD_CARD_STYLE && id <= UCAD_CARD_FILE) ||
+                (id >= UCAD_MENU_STATUS && id < UCAD_MENU_STATUS + UCAD_STATUS_COUNT)) {
                 UcadEvent event;
                 memset(&event, 0, sizeof event);
                 event.kind = UCAD_EVENT_MENU;
@@ -320,6 +321,12 @@ static HMENU build_menu(HMENU *view_out)
     int count = ucad_card_menu_count();
     for (int i = 0; i < count; i++) {
         AppendMenuA(view_menu, MF_STRING, (UINT_PTR)ucad_card_menu_kind(i), ucad_card_menu_title(i));
+    }
+    AppendMenuA(view_menu, MF_DISABLED | MF_GRAYED, 0, "Status");
+    int status_count = ucad_status_menu_count();
+    for (int i = 0; i < status_count; i++) {
+        AppendMenuA(view_menu, MF_STRING | MF_CHECKED, (UINT_PTR)ucad_status_menu_id(i),
+                    ucad_status_menu_title(i));
     }
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)view_menu, "View");
     if (view_out) {
@@ -482,5 +489,18 @@ void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int show
             }
         }
         CheckMenuItem(platform->view_menu, (UINT)kind, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+    }
+}
+
+void ucad_platform_sync_status(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    if (!platform || !platform->view_menu) {
+        return;
+    }
+    int count = ucad_status_menu_count();
+    for (int i = 0; i < count; i++) {
+        int on = shown && i < shown_count && shown[i];
+        CheckMenuItem(platform->view_menu, (UINT)ucad_status_menu_id(i),
+                      MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
     }
 }

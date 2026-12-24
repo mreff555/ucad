@@ -40,6 +40,9 @@ void ucad_shell_init(UcadShell *shell)
     shell->history_browse = -1;
     shell->grid_intensity = 100;
     shell->menu_opacity = 95;
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        shell->status_show[i] = 1;
+    }
     shell->settings_open = UCAD_SETTINGS_OPEN_APPEAR;
     shell->text_open = UCAD_TEXT_OPEN_APPEAR | UCAD_TEXT_OPEN_MULTI;
     shell->line_open = UCAD_LINE_OPEN_APPEAR | UCAD_LINE_OPEN_SCALE;
@@ -2654,6 +2657,56 @@ void ucad_shell_toggle_card(UcadShell *shell, UcadDrawing *drawing, int kind)
     default:
         break;
     }
+}
+
+static const char *k_status_menu[] = {
+    "Units",
+    "X/Y location",
+    "Zoom Percentage",
+    "Snap status",
+    "Graphics API",
+    "fps",
+};
+
+_Static_assert(sizeof k_status_menu / sizeof k_status_menu[0] == UCAD_STATUS_COUNT,
+               "status menu titles");
+
+int ucad_status_menu_count(void)
+{
+    return UCAD_STATUS_COUNT;
+}
+
+int ucad_status_menu_id(int index)
+{
+    if (index < 0 || index >= UCAD_STATUS_COUNT) {
+        return 0;
+    }
+    return UCAD_MENU_STATUS + index;
+}
+
+const char *ucad_status_menu_title(int index)
+{
+    if (index < 0 || index >= UCAD_STATUS_COUNT) {
+        return "";
+    }
+    return k_status_menu[index];
+}
+
+int ucad_shell_status_shown(const UcadShell *shell, int index)
+{
+    if (!shell || index < 0 || index >= UCAD_STATUS_COUNT) {
+        return 0;
+    }
+    return shell->status_show[index] ? 1 : 0;
+}
+
+void ucad_shell_toggle_status(UcadShell *shell, int id)
+{
+    int index = id - UCAD_MENU_STATUS;
+    if (!shell || index < 0 || index >= UCAD_STATUS_COUNT) {
+        return;
+    }
+    shell->status_show[index] = !shell->status_show[index];
 }
 
 static void begin_units_edit(UcadShell *shell, const UcadDrawing *drawing)

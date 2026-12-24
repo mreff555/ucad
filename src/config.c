@@ -19,11 +19,12 @@
 
 /* JSON settings, version 1.
    ~/.ucad/global_settings.json (USERPROFILE on Windows) holds the window
-   settings, units, hatch, line, and dimensions, plus auth. A project <name>.uprj
-   holds those same fields except auth, plus the project name, relative file
-   names, and repository. Dimensions units and length type are both $LUNITS.
-   The dimensions value is applied after the length type. A loaded project
-   overlays the home file. Closing the project applies the home file again. */
+   settings, the View status readouts, units, hatch, line, and dimensions, plus
+   auth. A project <name>.uprj holds those same fields except auth, plus the
+   project name, relative file names, and repository. Dimensions units and
+   length type are both $LUNITS. The dimensions value is applied after the
+   length type. A loaded project overlays the home file. Closing the project
+   applies the home file again. */
 
 #define CFG_PATH 1024
 #define CFG_FILES 256
@@ -75,6 +76,8 @@ typedef struct ConfigValues {
     int has_lweight, lweight;
     int has_lscale;
     double lscale;
+    int has_status[UCAD_STATUS_COUNT];
+    int status_on[UCAD_STATUS_COUNT];
 } ConfigValues;
 
 typedef struct ParseOut {
@@ -625,6 +628,40 @@ static int take_text(Json *j, int *has, char *dest, size_t dest_n)
     return skip_value(j);
 }
 
+static const char *k_status_key[] = {
+    "units",
+    "xy_location",
+    "zoom_percentage",
+    "snap_status",
+    "graphics_api",
+    "fps",
+};
+
+_Static_assert(sizeof k_status_key / sizeof k_status_key[0] == UCAD_STATUS_COUNT, "status settings keys");
+
+static int on_status(Json *j, ParseOut *out)
+{
+    char key[64];
+    int got = parse_string(j, key, sizeof key);
+    if (got == 0) {
+        return 0;
+    }
+    skip_ws(j);
+    if (!consume(j, ':')) {
+        return 0;
+    }
+    ConfigValues *v = &out->values;
+    if (got < 0) {
+        return skip_value(j);
+    }
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        if (strcmp(key, k_status_key[i]) == 0) {
+            return take_bool(j, &v->has_status[i], &v->status_on[i]);
+        }
+    }
+    return skip_value(j);
+}
+
 static int on_settings(Json *j, ParseOut *out)
 {
     char key[64];
@@ -884,6 +921,9 @@ static int on_top(Json *j, ParseOut *out)
     if (strcmp(key, "settings") == 0) {
         return parse_section(j, out, on_settings);
     }
+    if (strcmp(key, "status") == 0) {
+        return parse_section(j, out, on_status);
+    }
     if (strcmp(key, "units") == 0) {
         return parse_section(j, out, on_units);
     }
@@ -935,6 +975,11 @@ static void apply_values(UcadShell *shell, UcadDrawing *drawing, const ConfigVal
         }
         if (v->has_opacity) {
             shell->menu_opacity = v->opacity;
+        }
+        for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+            if (v->has_status[i]) {
+                shell->status_show[i] = v->status_on[i] ? 1 : 0;
+            }
         }
     }
     if (!drawing || !apply_drawing) {
@@ -1176,7 +1221,16 @@ static int emit_sections(FILE *fp, const EmitCtx *ctx)
         !emit_string(fp, drawing->dimlayer)) {
         return 0;
     }
-    return pfmt(fp, "\n  }");
+    if (!pfmt(fp, "\n  },\n") || !pfmt(fp, "  \"status\": {\n")) {
+        return 0;
+    }
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        if (!pfmt(fp, "    \"%s\": %s%s\n", k_status_key[i], shell->status_show[i] ? "true" : "false",
+                  i + 1 < UCAD_STATUS_COUNT ? "," : "")) {
+            return 0;
+        }
+    }
+    return pfmt(fp, "  }");
 }
 
 static int emit_document(FILE *fp, void *vctx)
@@ -1792,6 +1846,9 @@ static void restore_startup(UcadShell *shell, UcadDrawing *drawing)
     if (shell) {
         shell->grid_intensity = 100;
         shell->menu_opacity = 95;
+        for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+            shell->status_show[i] = 1;
+        }
     }
     if (!drawing) {
         return;

@@ -112,11 +112,25 @@ typedef enum UcadEventKind {
     UCAD_EVENT_SCROLL,
     UCAD_EVENT_KEY,
     UCAD_EVENT_TEXT,
-    /* key is a card kind, or UCAD_MENU_QUIT. */
+    /* key is a card kind, UCAD_MENU_STATUS plus a status index, or UCAD_MENU_QUIT. */
     UCAD_EVENT_MENU
 } UcadEventKind;
 
 enum { UCAD_MENU_QUIT = 1000 };
+
+/* View > Status. The menu id is UCAD_MENU_STATUS plus the index.
+   The index order is left to right on the status bar. */
+enum {
+    UCAD_STATUS_UNITS = 0,
+    UCAD_STATUS_XY,
+    UCAD_STATUS_ZOOM,
+    UCAD_STATUS_SNAP,
+    UCAD_STATUS_API,
+    UCAD_STATUS_FPS,
+    UCAD_STATUS_COUNT
+};
+
+enum { UCAD_MENU_STATUS = 1100 };
 
 enum {
     UCAD_MOD_SHIFT = 1,
@@ -161,6 +175,8 @@ UcadNative *ucad_platform_native(UcadPlatform *platform);
 void ucad_platform_set_cursor(UcadPlatform *platform, int cursor);
 /* Check marks on the View menu. shown holds the card kinds currently in the column. */
 void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int shown_count);
+/* Check marks on View > Status. shown[i] is 1 when that readout is drawn. */
+void ucad_platform_sync_status(UcadPlatform *platform, const int *shown, int shown_count);
 /* Finder tags. An empty list leaves the file alone and returns 1.
    macOS stores a comma-separated list. Other platforms return 0 when it is not empty. */
 int ucad_platform_set_tags(const char *path, const char *csv);
@@ -357,6 +373,8 @@ typedef struct UcadShell {
     double osnap_par_x, osnap_par_y;
     int grid_on;
     double grid_spacing;
+    /* View > Status. 1 draws that readout. The index order is left to right. */
+    int status_show[UCAD_STATUS_COUNT];
     /* Right-hand column. A drag sticks until the column closes. */
     int panel_open;
     int panel_user;
@@ -914,8 +932,10 @@ void ucad_osnap_remove(UcadShell *shell, int bit);
 /* Clears the one-shot override and a parallel direction after a point or a cancel. */
 void ucad_osnap_drop_point(UcadShell *shell);
 void ucad_osnap_click(UcadShell *shell, const UcadPanelHit *hit);
-/* Status-bar triangle between the zoom percent and the backend. crossed is 1
-   when no object-snap mode is active. The hit pad is the status-bar height. */
+/* Status readouts packed against the right edge of the bar. prefix is the text
+   to the left of the snap mark, or every readout when that mark is hidden.
+   suffix is the text to its right. show_snap is 0 when the mark is hidden, and
+   the hit pad is then empty. crossed is 1 when no object-snap mode is active. */
 typedef struct UcadOsnapIcon {
     float x, y, w, h;
     float ax, ay;
@@ -923,17 +943,18 @@ typedef struct UcadOsnapIcon {
     float cx, cy;
     float text_x, text_y, text_scale;
     float suffix_x;
-    char prefix[96];
+    char prefix[160];
     char suffix[64];
     int crossed;
+    int show_snap;
 } UcadOsnapIcon;
-int ucad_osnap_icon(const UcadLayout *layout, const UcadView *view, const UcadShell *shell, float scale,
-                    int cursor_inside, double cursor_x, double cursor_y, const char *backend, double fps,
-                    UcadOsnapIcon *out);
+int ucad_osnap_icon(const UcadLayout *layout, const UcadView *view, const UcadShell *shell,
+                    const UcadDrawing *drawing, float scale, int cursor_inside, double cursor_x, double cursor_y,
+                    const char *backend, double fps, UcadOsnapIcon *out);
 /* 1 when the point is on the icon. That opens the Object Snaps card. */
-int ucad_status_osnap_click(UcadShell *shell, const UcadLayout *layout, const UcadView *view, float scale,
-                            int cursor_inside, double cursor_x, double cursor_y, const char *backend, double fps,
-                            float x, float y);
+int ucad_status_osnap_click(UcadShell *shell, const UcadLayout *layout, const UcadView *view,
+                            const UcadDrawing *drawing, float scale, int cursor_inside, double cursor_x,
+                            double cursor_y, const char *backend, double fps, float x, float y);
 void ucad_layer_label(const char *name, char *out, size_t out_n);
 int ucad_palette_cell(const UcadPanelGeom *geom, int aci, float *x, float *y, float *s);
 int ucad_palette_aci_at(const UcadPanelGeom *geom, float x, float y);
@@ -1669,6 +1690,12 @@ const char *ucad_card_menu_title(int index);
 int ucad_shell_card_shown(const UcadShell *shell, int kind);
 /* Shows the card, or closes it when it is already in the column. */
 void ucad_shell_toggle_card(UcadShell *shell, UcadDrawing *drawing, int kind);
+/* View > Status. An id outside the status block is ignored. */
+int ucad_status_menu_count(void);
+int ucad_status_menu_id(int index);
+const char *ucad_status_menu_title(int index);
+int ucad_shell_status_shown(const UcadShell *shell, int index);
+void ucad_shell_toggle_status(UcadShell *shell, int id);
 /* Same questions as the quit command. */
 void ucad_shell_quit(UcadShell *shell, UcadDrawing *drawing);
 void ucad_file_click(UcadShell *shell, UcadDrawing *drawing, const UcadPanelHit *hit);

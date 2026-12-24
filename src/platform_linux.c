@@ -531,3 +531,11 @@ void ucad_platform_sync_cards(UcadPlatform *platform, const int *shown, int show
     (void)shown;
     (void)shown_count;
 }
+
+void ucad_platform_sync_status(UcadPlatform *platform, const int *shown, int shown_count)
+{
+    /* X11 has no menu bar. The shell still shows and hides status readouts. */
+    (void)platform;
+    (void)shown;
+    (void)shown_count;
+}

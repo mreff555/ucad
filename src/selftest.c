@@ -3109,7 +3109,7 @@ static void test_snap(void)
     UcadLayout icon_layout;
     ucad_layout_build(&icon_layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
     UcadOsnapIcon crossed;
-    expect(ucad_osnap_icon(&icon_layout, &view, &shell, 1.0f, 0, 0.0, 0.0, "test", 60.0, &crossed) &&
+    expect(ucad_osnap_icon(&icon_layout, &view, &shell, &drawing, 1.0f, 0, 0.0, 0.0, "test", 60.0, &crossed) &&
                crossed.crossed,
            "grid snap leaves the status mark crossed while object snap is off");
 
@@ -3126,7 +3126,7 @@ static void test_snap(void)
         ucad_scene_build(&icon_frame, icon_jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test",
                          &drawing);
         UcadOsnapIcon icon;
-        expect(ucad_osnap_icon(&layout, &view, &shell, layout.scale, 0, 0.0, 0.0, "test", 60.0, &icon) &&
+        expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, layout.scale, 0, 0.0, 0.0, "test", 60.0, &icon) &&
                    !icon.crossed && icon.text_x < icon.ax && icon.ax < icon.suffix_x,
                "the status triangle sits between the zoom percent and the backend");
         expect(has_segment(&icon_frame, icon.ax, icon.ay, icon.bx, icon.by) &&
@@ -3142,10 +3142,10 @@ static void test_snap(void)
         expect(gray == 0, "one running mode clears the status X");
         float hx = icon.x + icon.w * 0.5f;
         float hy = icon.y + icon.h * 0.5f;
-        expect(ucad_status_osnap_click(&shell, &layout, &view, layout.scale, 0, 0.0, 0.0, "test", 60.0, hx, hy) &&
+        expect(ucad_status_osnap_click(&shell, &layout, &view, &drawing, layout.scale, 0, 0.0, 0.0, "test", 60.0, hx, hy) &&
                    shell.card_count == 1 && shell.cards[0] == UCAD_CARD_OSNAP,
                "the status triangle opens Object Snaps");
-        expect(!ucad_status_osnap_click(&shell, &layout, &view, layout.scale, 0, 0.0, 0.0, "test", 60.0,
+        expect(!ucad_status_osnap_click(&shell, &layout, &view, &drawing, layout.scale, 0, 0.0, 0.0, "test", 60.0,
                                         layout.status.x + 1.0f, layout.status.y + 1.0f) &&
                    shell.card_count == 1,
                "a click away from the triangle leaves the card");
@@ -3181,7 +3181,7 @@ static void test_snap(void)
         ucad_frame_reset(&icon_frame);
         ucad_scene_build(&icon_frame, icon_jobs, &view, &layout, &shell, &tune, 0.0, 0.0, 0, 60.0, "test",
                          &drawing);
-        expect(ucad_osnap_icon(&layout, &view, &shell, layout.scale, 0, 0.0, 0.0, "test", 60.0, &icon) &&
+        expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, layout.scale, 0, 0.0, 0.0, "test", 60.0, &icon) &&
                    icon.crossed && has_segment(&icon_frame, icon.bx, icon.ay, icon.cx, icon.by) &&
                    has_segment(&icon_frame, icon.cx, icon.ay, icon.bx, icon.by),
                "osnap off draws an X over the triangle");
@@ -10287,6 +10287,9 @@ static void test_config(void)
 
     shell.grid_intensity = 0;
     shell.menu_opacity = 40;
+    shell.status_show[UCAD_STATUS_XY] = 0;
+    shell.status_show[UCAD_STATUS_SNAP] = 0;
+    shell.status_show[UCAD_STATUS_FPS] = 0;
     ucad_units_set_lunits(&drawing, 4);
     ucad_units_set_luprec(&drawing, 1);
     ucad_units_set_aunits(&drawing, 3);
@@ -10325,7 +10328,11 @@ static void test_config(void)
     expect(read_text(explicit_path, body, sizeof body) && strstr(body, "\"version\": 1") &&
                strstr(body, "\"auth\": {}") && strstr(body, "\"pattern\": \"ANSI32\"") &&
                strstr(body, "\"layer\": \"DIMS\"") && strstr(body, "\"color\": 5") &&
-               strstr(body, "\"linetype\": \"DASHED\"") && strstr(body, "\"lineweight\": 25"),
+               strstr(body, "\"linetype\": \"DASHED\"") && strstr(body, "\"lineweight\": 25") &&
+               strstr(body, "\"units\": true") && strstr(body, "\"xy_location\": false") &&
+               strstr(body, "\"zoom_percentage\": true") &&
+               strstr(body, "\"snap_status\": false") && strstr(body, "\"graphics_api\": true") &&
+               strstr(body, "\"fps\": false"),
            "global settings json");
 
     UcadShell loaded;
@@ -10334,6 +10341,10 @@ static void test_config(void)
     ucad_drawing_init(&back);
     expect(ucad_config_load(&loaded, &back, explicit_path, 1) == 1 && !back.modified, "settings reload leaves modified clear");
     expect(loaded.grid_intensity == 0 && loaded.menu_opacity == 40, "grid 0 and dropdown transparency 40 reload");
+    expect(loaded.status_show[UCAD_STATUS_UNITS] && !loaded.status_show[UCAD_STATUS_XY] &&
+               loaded.status_show[UCAD_STATUS_ZOOM] && !loaded.status_show[UCAD_STATUS_SNAP] &&
+               loaded.status_show[UCAD_STATUS_API] && !loaded.status_show[UCAD_STATUS_FPS],
+           "status readouts reload");
     expect(back.lunits == 4 && back.luprec == 1 && back.aunits == 3 && back.auprec == 2 && back.insunits == 21 &&
                back.angdir == 1 && back.lightingunits == 2 && near(back.angbase, drawing.angbase),
            "drawing units reload");
@@ -10352,7 +10363,8 @@ static void test_config(void)
     ucad_shell_init(&loaded);
     ucad_drawing_init(&back);
     expect(ucad_config_load(&loaded, &back, explicit_path, 0) == 1 && loaded.grid_intensity == 0 &&
-               back.lunits == 2 && strcmp(back.hatch_pattern, "ANSI31") == 0 && strcmp(back.dimlayer, ".") == 0 &&
+               !loaded.status_show[UCAD_STATUS_FPS] && back.lunits == 2 &&
+               strcmp(back.hatch_pattern, "ANSI31") == 0 && strcmp(back.dimlayer, ".") == 0 &&
                back.line_color == 256 && back.line_ltype == -1,
            "a loaded drawing keeps its own units hatch line and dimensions");
     ucad_drawing_free(&back);
@@ -10370,6 +10382,13 @@ static void test_config(void)
     expect(ucad_config_load(&loaded, NULL, partial_path, 0) == 1 && loaded.grid_intensity == 100 &&
                loaded.menu_opacity == 40,
            "an out-of-range grid is ignored");
+    expect(write_text(partial_path, "{\"version\": 1, \"status\": {\"fps\": false, \"zoom_percentage\": \"no\"}}\n"),
+           "write a partial status block");
+    loaded.status_show[UCAD_STATUS_ZOOM] = 0;
+    expect(ucad_config_load(&loaded, NULL, partial_path, 0) == 1 && !loaded.status_show[UCAD_STATUS_FPS] &&
+               !loaded.status_show[UCAD_STATUS_ZOOM] && loaded.status_show[UCAD_STATUS_XY] &&
+               loaded.status_show[UCAD_STATUS_UNITS],
+           "a bad status value is skipped and a missing readout stays");
     expect(write_text(override_path, "{\"version\": 1, \"units\": {\"length_type\": 2}, \"dimensions\": {\"units\": 5}}\n"),
            "write diverging unit fields");
     ucad_drawing_init(&back);
@@ -10467,7 +10486,9 @@ static void test_config(void)
     ucad_shell_init(&loaded);
     ucad_drawing_init(&back);
     expect(ucad_config_load(&loaded, &back, alpha, 1) == 1 && loaded.grid_intensity == 12 &&
-               loaded.menu_opacity == 40 && back.lunits == 4 && strcmp(back.hatch_pattern, "ANSI32") == 0,
+               loaded.menu_opacity == 40 && !loaded.status_show[UCAD_STATUS_XY] &&
+               loaded.status_show[UCAD_STATUS_ZOOM] && !loaded.status_show[UCAD_STATUS_FPS] &&
+               back.lunits == 4 && strcmp(back.hatch_pattern, "ANSI32") == 0,
            "a project file reloads the shared settings");
     ucad_drawing_free(&back);
 
@@ -10511,10 +10532,11 @@ static void test_config(void)
         ucad_hatch_set_pattern(&scratch, "SOLID");
         scratch.lunits = 4;
         scratch.modified = 1;
+        shell.status_show[UCAD_STATUS_FPS] = 0;
         submit_text(&shell, &view, &tune, &scratch, "sgl");
         expect(strcmp(shell.status, "Loaded global_settings.json") == 0 &&
                    strcmp(scratch.hatch_pattern, "ANSI31") == 0 && scratch.lunits == 2 && scratch.modified &&
-                   scratch.line_color == 256,
+                   scratch.line_color == 256 && shell.status_show[UCAD_STATUS_FPS],
                "a missing home file restores startup settings");
         ucad_drawing_free(&scratch);
         ucad_shell_init(&shell);
@@ -10539,6 +10561,8 @@ static void test_config(void)
                    strstr(body, "\"pattern\": \"SOLID\""),
                "sgs stores the new hatch in the home file");
         ucad_hatch_set_pattern(&drawing, "ANGLE");
+        shell.status_show[UCAD_STATUS_FPS] = 0;
+        shell.status_show[UCAD_STATUS_XY] = 0;
         submit_text(&shell, &view, &tune, &drawing, "sps");
         expect(strcmp(shell.status, "Saved alpha_job.uprj") == 0 && read_text(alpha, body, sizeof body) &&
                    strstr(body, "\"pattern\": \"ANGLE\"") && strstr(body, "\"alpha_job\"") &&
@@ -10553,7 +10577,8 @@ static void test_config(void)
         submit_text(&shell, &view, &tune, &drawing, "spl");
         expect(strcmp(shell.status, "Loaded alpha_job.uprj") == 0 && shell.project_settings &&
                    strcmp(drawing.hatch_pattern, "ANGLE") == 0 && drawing.lunits == 4 && drawing.line_color == 5 &&
-                   drawing.modified && ucad_shell_card_shown(&shell, UCAD_CARD_DIM),
+                   drawing.modified && !shell.status_show[UCAD_STATUS_FPS] && !shell.status_show[UCAD_STATUS_XY] &&
+                   ucad_shell_card_shown(&shell, UCAD_CARD_DIM),
                "spl applies the project over the live settings");
         drawing.modified = 1;
         ucad_hatch_set_pattern(&drawing, "ANSI37");
@@ -10561,7 +10586,8 @@ static void test_config(void)
         ucad_line_set_color(&drawing, 1);
         expect(ucad_config_close_project(&shell, &drawing) == 1 && !shell.project_settings &&
                    strcmp(drawing.hatch_pattern, "SOLID") == 0 && drawing.lunits == 4 && drawing.line_color == 5 &&
-                   drawing.modified && !ucad_shell_card_shown(&shell, UCAD_CARD_DIM) &&
+                   drawing.modified && shell.status_show[UCAD_STATUS_FPS] && shell.status_show[UCAD_STATUS_XY] &&
+                   !ucad_shell_card_shown(&shell, UCAD_CARD_DIM) &&
                    ucad_shell_card_shown(&shell, UCAD_CARD_UNITS) && ucad_config_close_project(&shell, &drawing) == 0,
                "closing the project resumes global settings and closes dimensions");
         submit_text(&shell, &view, &tune, &drawing, "spl");
@@ -13177,6 +13203,189 @@ static int column_cut(const UcadFrame *frame, float x0, float x1, float edge)
     return 0;
 }
 
+static int near_px(float value, float expected)
+{
+    return fabsf(value - expected) <= 0.05f;
+}
+
+static float status_cluster_right(const UcadOsnapIcon *icon)
+{
+    if (!icon) {
+        return 0.0f;
+    }
+    if (icon->suffix[0]) {
+        return icon->suffix_x + ucad_text_width(icon->suffix, icon->text_scale);
+    }
+    if (icon->show_snap) {
+        return icon->cx;
+    }
+    return icon->text_x + ucad_text_width(icon->prefix, icon->text_scale);
+}
+
+static void test_status_menu(void)
+{
+    static const char *titles[] = {"Units", "X/Y location", "Zoom Percentage", "Snap status", "Graphics API", "fps"};
+    expect(ucad_status_menu_count() == UCAD_STATUS_COUNT, "view lists every status readout");
+    int listed = 1;
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        if (ucad_status_menu_id(i) != UCAD_MENU_STATUS + i || strcmp(ucad_status_menu_title(i), titles[i]) != 0) {
+            listed = 0;
+        }
+    }
+    expect(listed && ucad_status_menu_id(UCAD_STATUS_COUNT) == 0 && ucad_status_menu_title(-1)[0] == 0,
+           "view names the status readouts in order");
+
+    UcadShell shell;
+    ucad_shell_init(&shell);
+    UcadDrawing drawing;
+    ucad_drawing_init(&drawing);
+    int all = 1;
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        if (!ucad_shell_status_shown(&shell, i)) {
+            all = 0;
+        }
+    }
+    ucad_shell_toggle_status(&shell, UCAD_MENU_QUIT);
+    ucad_shell_toggle_status(&shell, UCAD_CARD_STYLE);
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        if (!ucad_shell_status_shown(&shell, i)) {
+            all = 0;
+        }
+    }
+    expect(all && shell.card_count == 0, "every status readout starts on");
+
+    UcadView view;
+    ucad_view_init(&view, 16.0);
+    UcadLayout layout;
+    ucad_layout_build(&layout, 800.0f, 600.0f, 1.0f, 0, 0.0f);
+    float right = layout.status.x + layout.status.w - 12.0f;
+    UcadOsnapIcon icon;
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) && icon.show_snap &&
+               strcmp(icon.prefix, "Unitless   x 1.5   y 2.5   100%") == 0 &&
+               strcmp(icon.suffix, "test   60 fps") == 0 && near_px(status_cluster_right(&icon), right) &&
+               icon.text_x < icon.ax && icon.ax < icon.suffix_x,
+           "the status cluster shows units, location, zoom, the mark, the api, and fps");
+    float text_x = icon.text_x;
+    float ax = icon.ax;
+    float suffix_x = icon.suffix_x;
+    float fps_x = icon.suffix_x + ucad_text_width("test   ", icon.text_scale);
+    float zoom_x = icon.text_x + ucad_text_width("Unitless   x 1.5   y 2.5   ", icon.text_scale);
+
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_FPS);
+    expect(!ucad_shell_status_shown(&shell, UCAD_STATUS_FPS) &&
+               ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.suffix, "test") == 0 && icon.ax > ax && icon.text_x > text_x &&
+               near_px(icon.suffix_x, suffix_x + ucad_text_width("   60 fps", icon.text_scale)) &&
+               near_px(status_cluster_right(&icon), right),
+           "hiding fps slides the other readouts right");
+    float moved_hx = icon.ax;
+    float moved_hy = layout.status.y + layout.status.h * 0.5f;
+    expect(!ucad_status_osnap_click(&shell, &layout, &view, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, ax, moved_hy) &&
+               ucad_status_osnap_click(&shell, &layout, &view, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, moved_hx,
+                                       moved_hy) &&
+               shell.card_count == 1 && shell.cards[0] == UCAD_CARD_OSNAP,
+           "the snap click follows the mark");
+    ucad_shell_toggle_card(&shell, &drawing, UCAD_CARD_OSNAP);
+    expect(shell.card_count == 0, "the status test closes object snaps");
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_FPS);
+
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_API);
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.suffix, "60 fps") == 0 && near_px(icon.suffix_x, fps_x) && icon.ax > ax &&
+               near_px(status_cluster_right(&icon), right),
+           "hiding the graphics api leaves fps in place and slides the mark right");
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_API);
+
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_SNAP);
+    expect(!ucad_shell_status_shown(&shell, UCAD_STATUS_SNAP) && shell.osnap_on &&
+               ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               !icon.show_snap && strcmp(icon.prefix, "Unitless   x 1.5   y 2.5   100%   test   60 fps") == 0 &&
+               icon.suffix[0] == 0 &&
+               near_px(icon.text_x + ucad_text_width("Unitless   x 1.5   y 2.5   100%   ", icon.text_scale),
+                       suffix_x) &&
+               near_px(status_cluster_right(&icon), right),
+           "hiding the snap mark closes the gap and leaves the api in place");
+    expect(!ucad_status_osnap_click(&shell, &layout, &view, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, moved_hx, moved_hy) &&
+               shell.card_count == 0,
+           "a hidden snap mark does not open object snaps");
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_SNAP);
+
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_ZOOM);
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.prefix, "Unitless   x 1.5   y 2.5") == 0 && strcmp(icon.suffix, "test   60 fps") == 0 &&
+               near_px(icon.ax, ax) && near_px(icon.suffix_x, suffix_x) && icon.text_x > text_x,
+           "hiding zoom slides the location right and leaves the mark in place");
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_ZOOM);
+
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_XY);
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.prefix, "Unitless   100%") == 0 &&
+               near_px(icon.text_x + ucad_text_width("Unitless   ", icon.text_scale), zoom_x) &&
+               near_px(icon.ax, ax) && near_px(icon.suffix_x, suffix_x),
+           "hiding the location leaves zoom where it was");
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_XY);
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 0, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.prefix, "Unitless   100%") == 0 &&
+               near_px(icon.text_x + ucad_text_width("Unitless   ", icon.text_scale), zoom_x),
+           "outside the drawing the location stays hidden while it is checked");
+
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_UNITS);
+    expect(!ucad_shell_status_shown(&shell, UCAD_STATUS_UNITS) &&
+               ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.prefix, "x 1.5   y 2.5   100%") == 0 && strcmp(icon.suffix, "test   60 fps") == 0 &&
+               near_px(icon.text_x, text_x + ucad_text_width("Unitless   ", icon.text_scale)) &&
+               near_px(icon.ax, ax) && near_px(icon.suffix_x, suffix_x),
+           "hiding units slides the location right and leaves the mark in place");
+    ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_UNITS);
+    ucad_units_set_insunits(&drawing, 1);
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.prefix, "Inches   x 1.5   y 2.5   100%") == 0,
+           "inches is the insertion scale on the status bar");
+    ucad_units_set_insunits(&drawing, 4);
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+               strcmp(icon.prefix, "Millimeters   x 1.5   y 2.5   100%") == 0,
+           "millimeters is the insertion scale on the status bar");
+    ucad_units_set_insunits(&drawing, 0);
+
+    for (int i = 0; i < UCAD_STATUS_COUNT; i++) {
+        shell.status_show[i] = 0;
+    }
+    expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) && !icon.show_snap &&
+               icon.prefix[0] == 0 && icon.suffix[0] == 0 &&
+               !ucad_status_osnap_click(&shell, &layout, &view, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, moved_hx,
+                                        moved_hy),
+           "turning every readout off clears the right side of the status bar");
+    expect(ucad_osnap_icon(&layout, &view, NULL, NULL, 1.0f, 0, 0.0, 0.0, "test", 60.0, &icon) && icon.show_snap &&
+               strcmp(icon.prefix, "Unitless   100%") == 0 && strcmp(icon.suffix, "test   60 fps") == 0,
+           "a missing shell still draws the status cluster");
+
+    ucad_shell_init(&shell);
+    UcadTuning tune;
+    ucad_tuning_default(&tune);
+    UcadFrame frame;
+    memset(&frame, 0, sizeof frame);
+    UcadJobs *jobs = ucad_jobs_create(0);
+    expect(jobs != NULL, "status readout job pool");
+    if (jobs) {
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 1.5, 2.5, 1, 60.0, "test", &drawing);
+        expect(ucad_osnap_icon(&layout, &view, &shell, &drawing, 1.0f, 1, 1.5, 2.5, "test", 60.0, &icon) &&
+                   count_marker(&frame) == 3 && has_segment(&frame, icon.ax, icon.ay, icon.bx, icon.by),
+               "the status mark is drawn while snap status is on");
+        float mark_ax = icon.ax;
+        float mark_ay = icon.ay;
+        float mark_bx = icon.bx;
+        float mark_by = icon.by;
+        ucad_shell_toggle_status(&shell, UCAD_MENU_STATUS + UCAD_STATUS_SNAP);
+        ucad_frame_reset(&frame);
+        ucad_scene_build(&frame, jobs, &view, &layout, &shell, &tune, 1.5, 2.5, 1, 60.0, "test", &drawing);
+        expect(count_marker(&frame) == 0 && !has_segment(&frame, mark_ax, mark_ay, mark_bx, mark_by),
+               "hiding snap status removes the mark");
+        ucad_frame_free(&frame);
+        ucad_jobs_destroy(jobs);
+    }
+    ucad_drawing_free(&drawing);
+}
+
 static void test_card_menu(void)
 {
     static const char *titles[] = {"Style",         "Layers",     "Drawing Units", "Hatch/Fill", "Global settings",
@@ -14332,6 +14541,7 @@ int ucad_self_test(void)
     test_dimdiameter();
     test_dimangular();
     test_dxfio();
+    test_status_menu();
     test_card_menu();
     test_erase();
     test_trim();

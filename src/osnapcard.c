@@ -251,10 +251,58 @@ void ucad_osnap_click(UcadShell *shell, const UcadPanelHit *hit)
     }
 }
 
-int ucad_osnap_icon(const UcadLayout *layout, const UcadView *view, const UcadShell *shell, float scale,
-                    int cursor_inside, double cursor_x, double cursor_y, const char *backend, double fps,
-                    UcadOsnapIcon *out)
+static int status_visible(const UcadShell *shell, int which)
 {
+    if (!shell) {
+        return 1;
+    }
+    if (which < 0 || which >= UCAD_STATUS_COUNT) {
+        return 0;
+    }
+    return shell->status_show[which] ? 1 : 0;
+}
+
+static void status_join(char *dest, size_t n, const char *piece)
+{
+    size_t len;
+    if (!dest || !piece || !piece[0] || n == 0) {
+        return;
+    }
+    len = strlen(dest);
+    if (len >= n - 1) {
+        return;
+    }
+    if (len > 0) {
+        if (len + 4 >= n) {
+            return;
+        }
+        memcpy(dest + len, "   ", 4);
+        len += 3;
+    }
+    snprintf(dest + len, n - len, "%s", piece);
+}
+
+int ucad_osnap_icon(const UcadLayout *layout, const UcadView *view, const UcadShell *shell,
+                    const UcadDrawing *drawing, float scale, int cursor_inside, double cursor_x, double cursor_y,
+                    const char *backend, double fps, UcadOsnapIcon *out)
+{
+    char unit[64];
+    char xy[64];
+    char zoom[32];
+    char api[48];
+    char fps_text[32];
+    int show_snap;
+    float text_scale;
+    float text_h;
+    float prefix_w;
+    float suffix_w;
+    float gap;
+    float arm;
+    float tri_w;
+    float total;
+    float margin;
+    float text_x;
+    float text_y;
     if (!out) {
         return 0;
     }
@@ -265,70 +313,130 @@ int ucad_osnap_icon(const UcadLayout *layout, const UcadView *view, const UcadSh
     if (scale <= 0.0f) {
         scale = 1.0f;
     }
-    float text_scale = panel_text_scale(scale);
-    float text_h = 8.0f * text_scale;
-    double basis = scale > 0.0f ? (double)scale : 1.0;
-    double ppu = view ? view->pixels_per_unit : 0.0;
-    double percent = 100.0 * ppu / (UCAD_REFERENCE_LOGICAL_PX * basis);
-    if (cursor_inside) {
-        snprintf(out->prefix, sizeof out->prefix, "x %.4g   y %.4g   %.4g%%", cursor_x, cursor_y, percent);
-    } else {
-        snprintf(out->prefix, sizeof out->prefix, "%.4g%%", percent);
+    text_scale = panel_text_scale(scale);
+    text_h = 8.0f * text_scale;
+    {
+        double basis = scale > 0.0f ? (double)scale : 1.0;
+        double ppu = view ? view->pixels_per_unit : 0.0;
+        double percent = 100.0 * ppu / (UCAD_REFERENCE_LOGICAL_PX * basis);
+        unit[0] = 0;
+        xy[0] = 0;
+        zoom[0] = 0;
+        api[0] = 0;
+        fps_text[0] = 0;
+        if (status_visible(shell, UCAD_STATUS_UNITS)) {
+            ucad_units_value_text(drawing, UCAD_UNITS_INSUNITS, unit, sizeof unit);
+        }
+        if (status_visible(shell, UCAD_STATUS_XY) && cursor_inside) {
+            snprintf(xy, sizeof xy, "x %.4g   y %.4g", cursor_x, cursor_y);
+        }
+        if (status_visible(shell, UCAD_STATUS_ZOOM)) {
+            snprintf(zoom, sizeof zoom, "%.4g%%", percent);
+        }
+        if (status_visible(shell, UCAD_STATUS_API) && backend && backend[0]) {
+            snprintf(api, sizeof api, "%s", backend);
+        }
+        if (status_visible(shell, UCAD_STATUS_FPS)) {
+            snprintf(fps_text, sizeof fps_text, "%.0f fps", fps);
+        }
     }
-    snprintf(out->suffix, sizeof out->suffix, "%s   %.0f fps", backend ? backend : "", fps);
-    float prefix_w = ucad_text_width(out->prefix, text_scale);
-    float suffix_w = ucad_text_width(out->suffix, text_scale);
-    float gap = ucad_text_width("   ", text_scale);
-    float arm = 4.0f * scale;
+    show_snap = status_visible(shell, UCAD_STATUS_SNAP);
+    if (show_snap) {
+        status_join(out->prefix, sizeof out->prefix, unit);
+        status_join(out->prefix, sizeof out->prefix, xy);
+        status_join(out->prefix, sizeof out->prefix, zoom);
+        status_join(out->suffix, sizeof out->suffix, api);
+        status_join(out->suffix, sizeof out->suffix, fps_text);
+    } else {
+        status_join(out->prefix, sizeof out->prefix, unit);
+        status_join(out->prefix, sizeof out->prefix, xy);
+        status_join(out->prefix, sizeof out->prefix, zoom);
+        status_join(out->prefix, sizeof out->prefix, api);
+        status_join(out->prefix, sizeof out->prefix, fps_text);
+    }
+    prefix_w = out->prefix[0] ? ucad_text_width(out->prefix, text_scale) : 0.0f;
+    suffix_w = out->suffix[0] ? ucad_text_width(out->suffix, text_scale) : 0.0f;
+    gap = ucad_text_width("   ", text_scale);
+    arm = 4.0f * scale;
     if (arm < 3.0f) {
         arm = 3.0f;
     }
-    float tri_w = arm * 2.0f;
+    tri_w = arm * 2.0f;
     if (gap < scale) {
         gap = scale;
     }
-    float total = prefix_w + gap + tri_w + gap + suffix_w;
-    float margin = 12.0f * scale;
-    float text_x = layout->status.x + layout->status.w - margin - total;
-    float text_y = layout->status.y + (layout->status.h - text_h) * 0.5f;
-    float hx = text_x + prefix_w + gap + arm;
-    float status_cy = layout->status.y + layout->status.h * 0.5f;
-    float height = arm * 1.75f;
-    float top = status_cy - height * 0.5f;
-    float bot = top + height;
-    float side = layout->status.h;
-    float hit_x = hx - side * 0.5f;
-    if (hit_x < layout->status.x) {
-        hit_x = layout->status.x;
+    total = prefix_w + suffix_w;
+    if (show_snap) {
+        total += tri_w;
+        if (out->prefix[0]) {
+            total += gap;
+        }
+        if (out->suffix[0]) {
+            total += gap;
+        }
     }
-    if (hit_x + side > layout->status.x + layout->status.w) {
-        hit_x = layout->status.x + layout->status.w - side;
-    }
-    out->x = hit_x;
-    out->y = layout->status.y;
-    out->w = side;
-    out->h = side;
-    out->ax = hx;
-    out->ay = top;
-    out->bx = hx - arm;
-    out->by = bot;
-    out->cx = hx + arm;
-    out->cy = bot;
+    margin = 12.0f * scale;
+    text_x = layout->status.x + layout->status.w - margin - total;
+    text_y = layout->status.y + (layout->status.h - text_h) * 0.5f;
     out->text_x = text_x;
     out->text_y = text_y;
     out->text_scale = text_scale;
-    out->suffix_x = text_x + prefix_w + gap + tri_w + gap;
+    out->show_snap = show_snap;
     out->crossed = !shell || !shell->osnap_on || shell->osnap_modes == 0;
+    if (!show_snap) {
+        out->suffix_x = text_x + prefix_w;
+        return 1;
+    }
+    {
+        float hx = text_x + prefix_w;
+        float after = text_x + prefix_w;
+        float status_cy = layout->status.y + layout->status.h * 0.5f;
+        float height = arm * 1.75f;
+        float top = status_cy - height * 0.5f;
+        float bot = top + height;
+        float side = layout->status.h;
+        float hit_x;
+        if (out->prefix[0]) {
+            hx += gap;
+            after += gap;
+        }
+        hx += arm;
+        after += tri_w;
+        if (out->suffix[0]) {
+            after += gap;
+        }
+        hit_x = hx - side * 0.5f;
+        if (hit_x < layout->status.x) {
+            hit_x = layout->status.x;
+        }
+        if (hit_x + side > layout->status.x + layout->status.w) {
+            hit_x = layout->status.x + layout->status.w - side;
+        }
+        out->x = hit_x;
+        out->y = layout->status.y;
+        out->w = side;
+        out->h = side;
+        out->ax = hx;
+        out->ay = top;
+        out->bx = hx - arm;
+        out->by = bot;
+        out->cx = hx + arm;
+        out->cy = bot;
+        out->suffix_x = after;
+    }
     return 1;
 }
 
-int ucad_status_osnap_click(UcadShell *shell, const UcadLayout *layout, const UcadView *view, float scale,
-                            int cursor_inside, double cursor_x, double cursor_y, const char *backend, double fps,
-                            float x, float y)
+int ucad_status_osnap_click(UcadShell *shell, const UcadLayout *layout, const UcadView *view,
+                            const UcadDrawing *drawing, float scale, int cursor_inside, double cursor_x,
+                            double cursor_y, const char *backend, double fps, float x, float y)
 {
     UcadOsnapIcon icon;
-    if (!shell || !ucad_osnap_icon(layout, view, shell, scale, cursor_inside, cursor_x, cursor_y, backend, fps,
-                                   &icon)) {
+    if (!shell || !ucad_osnap_icon(layout, view, shell, drawing, scale, cursor_inside, cursor_x, cursor_y, backend,
+                                   fps, &icon)) {
+        return 0;
+    }
+    if (!icon.show_snap) {
         return 0;
     }
     if (x < icon.x || y < icon.y || x >= icon.x + icon.w || y >= icon.y + icon.h) {

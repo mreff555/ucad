@@ -945,18 +945,24 @@ static void draw_shell(UcadFrame *frame, const UcadLayout *layout, const UcadShe
     text(frame, layout->status.x + 10.0f * scale, sy, text_scale, text_fg, shell->status);
 
     UcadOsnapIcon osnap_icon;
-    if (ucad_osnap_icon(layout, view, shell, scale, cursor_inside, cursor_wx, cursor_wy, backend, fps,
+    if (ucad_osnap_icon(layout, view, shell, drawing, scale, cursor_inside, cursor_wx, cursor_wy, backend, fps,
                         &osnap_icon)) {
-        text(frame, osnap_icon.text_x, sy, osnap_icon.text_scale, text_fg, osnap_icon.prefix);
-        text(frame, osnap_icon.suffix_x, sy, osnap_icon.text_scale, text_fg, osnap_icon.suffix);
-        UcadColor yellow = hex(0xF0E040);
-        ui_line(frame, osnap_icon.ax, osnap_icon.ay, osnap_icon.bx, osnap_icon.by, yellow);
-        ui_line(frame, osnap_icon.bx, osnap_icon.by, osnap_icon.cx, osnap_icon.cy, yellow);
-        ui_line(frame, osnap_icon.cx, osnap_icon.cy, osnap_icon.ax, osnap_icon.ay, yellow);
-        if (osnap_icon.crossed) {
-            UcadColor cross = hex(0xCCCCCC);
-            ui_line(frame, osnap_icon.bx, osnap_icon.ay, osnap_icon.cx, osnap_icon.by, cross);
-            ui_line(frame, osnap_icon.cx, osnap_icon.ay, osnap_icon.bx, osnap_icon.by, cross);
+        if (osnap_icon.prefix[0]) {
+            text(frame, osnap_icon.text_x, sy, osnap_icon.text_scale, text_fg, osnap_icon.prefix);
+        }
+        if (osnap_icon.suffix[0]) {
+            text(frame, osnap_icon.suffix_x, sy, osnap_icon.text_scale, text_fg, osnap_icon.suffix);
+        }
+        if (osnap_icon.show_snap) {
+            UcadColor yellow = hex(0xF0E040);
+            ui_line(frame, osnap_icon.ax, osnap_icon.ay, osnap_icon.bx, osnap_icon.by, yellow);
+            ui_line(frame, osnap_icon.bx, osnap_icon.by, osnap_icon.cx, osnap_icon.cy, yellow);
+            ui_line(frame, osnap_icon.cx, osnap_icon.cy, osnap_icon.ax, osnap_icon.ay, yellow);
+            if (osnap_icon.crossed) {
+                UcadColor cross = hex(0xCCCCCC);
+                ui_line(frame, osnap_icon.bx, osnap_icon.ay, osnap_icon.cx, osnap_icon.by, cross);
+                ui_line(frame, osnap_icon.cx, osnap_icon.ay, osnap_icon.bx, osnap_icon.by, cross);
+            }
         }
     }
 
